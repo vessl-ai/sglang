@@ -666,5 +666,23 @@ class TestTPShardedMambaRoundTrip(HiCacheFileLRUTestBase):
         self.assertEqual(mha._get_component_key("h", PoolName.MAMBA), "h.mamba_a-b_2_4")
 
 
+class TestUncachedBatchExists(HiCacheFileLRUTestBase):
+    def test_lookup_only_checks_requested_component_files(self):
+        b = self.make_backend(enable_metadata_cache=False)
+        for key in ("k1", "k2", "k1.mamba"):
+            self.assertTrue(b.set(key, _t(50)))
+        # A directory named like a cache page must not count as a hit.
+        os.mkdir(os.path.join(b.file_path, f"{b._get_component_key('k3')}.bin"))
+        keys = ["k1", "k2", "k3"]
+        with mock.patch("os.scandir", side_effect=AssertionError("full-store scan")):
+            self.assertEqual(b.batch_exists_v2(keys).kv_hit_pages, 2)
+            result = b.batch_exists_v2(keys, [PoolTransfer(name=PoolName.MAMBA)])
+            self.assertEqual(result.kv_hit_pages, 1)
+            self.assertEqual(result.extra_pool_hit_pages[PoolName.MAMBA], 1)
+            os.remove(os.path.join(b.file_path, f"{b._get_component_key('k1')}.bin"))
+            self.assertEqual(b.batch_exists_v2(keys).kv_hit_pages, 0)
+            self.assertEqual(b.batch_exists_v2([]).kv_hit_pages, 0)
+
+
 if __name__ == "__main__":
     unittest.main(verbosity=2)
