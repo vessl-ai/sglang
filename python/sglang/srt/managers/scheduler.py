@@ -212,6 +212,7 @@ from sglang.srt.managers.schedule_policy import (
     AddReqResult,
     PrefillAdder,
     SchedulePolicy,
+    log_hc_chunked_req_budget_share,
 )
 from sglang.srt.managers.scheduler_components.batch_result_processor import (
     SchedulerBatchResultProcessor,
@@ -685,6 +686,7 @@ class Scheduler(
         # Init prefill kv split size when deterministic inference is enabled with various attention backends
         self.init_deterministic_inference_config()
         self.init_dsa_kpool_truncation_align()
+        log_hc_chunked_req_budget_share()
 
         self.init_weight_updater()
 
@@ -3797,7 +3799,9 @@ class Scheduler(
 
         if self.chunked_req is not None:
             self.chunked_req.init_next_round_input()
-            self.chunked_req = adder.add_chunked_req(self.chunked_req)
+            self.chunked_req = adder.add_chunked_req(
+                self.chunked_req, truncation_align_size=self.truncation_align_size
+            )
 
         if self.enable_lora:
             running_loras = {
@@ -3892,7 +3896,7 @@ class Scheduler(
                 truncation_align_size=self.truncation_align_size,
             )
 
-            if self.enable_lora:
+            if self.enable_lora and res != AddReqResult.SKIP:
                 running_loras.add(req.lora_id)
 
             if res != AddReqResult.CONTINUE:
@@ -3922,6 +3926,8 @@ class Scheduler(
                             req.kv.mamba_pool_idx.unsqueeze(-1)
                         )
                         req.kv.mamba_pool_idx = None
+                if res == AddReqResult.SKIP:
+                    continue
                 break
 
         if mamba_allocator is not None:

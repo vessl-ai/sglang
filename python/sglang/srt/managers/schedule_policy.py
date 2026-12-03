@@ -29,6 +29,7 @@ logger = logging.getLogger(__name__)
 # ==============================================================================
 """Request scheduler policy"""
 
+import math
 import os
 import random
 from collections import Counter
@@ -107,6 +108,40 @@ if PREFILL_TILE_BUDGET_MODE not in {"legacy", "compact"}:
         PREFILL_TILE_BUDGET_MODE,
     )
     PREFILL_TILE_BUDGET_MODE = "compact"
+
+
+def _hc_chunked_req_budget_share() -> Optional[float]:
+    """hc (INF-1008): the share of the chunk budget a continuing chunked request
+    may take while other requests wait. None (off) when unset or 1; any value
+    outside (0, 1] fails the start instead of running with an unknown share."""
+    raw = os.environ.get("SGLANG_HC_CHUNKED_REQ_BUDGET_SHARE")
+    if raw is None:
+        return None
+    try:
+        share = float(raw)
+    except ValueError:
+        share = math.nan
+    if not 0 < share <= 1:
+        raise ValueError(
+            "SGLANG_HC_CHUNKED_REQ_BUDGET_SHARE must be a number in (0, 1], "
+            f"got {raw!r}"
+        )
+    return None if share == 1 else share
+
+
+HC_CHUNKED_REQ_BUDGET_SHARE = _hc_chunked_req_budget_share()
+
+
+def log_hc_chunked_req_budget_share() -> None:
+    """Called once at Scheduler start; the issue's `applied` regex reads it."""
+    if HC_CHUNKED_REQ_BUDGET_SHARE is not None:
+        logger.info(f"chunked request budget share: {HC_CHUNKED_REQ_BUDGET_SHARE}")
+
+
+def _hc_mamba_checkpoint_grid(tree_page: int) -> int:
+    from sglang.srt.runtime_context import mamba_checkpoint_grid
+
+    return mamba_checkpoint_grid(tree_page)
 
 
 def _ceil_div(value: int, divisor: int) -> int:
@@ -532,6 +567,8 @@ class AddReqResult(Enum):
     CONTINUE = auto()  # Continue to add requests
     NO_TOKEN = auto()  # No token left
     OTHER = auto()  # Other reasons to stop adding requests
+    # hc (INF-1008): this request is not added, but keep looking at the next one
+    SKIP = auto()
 
 
 class PrefillAdder:
@@ -1062,7 +1099,40 @@ class PrefillAdder:
             else AddReqResult.CONTINUE
         )
 
-    def add_chunked_req(self, req: Req):
+    def _hc_chunked_req_cap(self, truncation_align_size: Optional[int]) -> int:
+        """hc (INF-1008): the chunk budget a continuing chunked request may take
+        while requests wait, floored to every alignment a chunk boundary keeps:
+        the page, `truncation_align_size`, and the mamba checkpoint grid (which
+        is a multiple of `mamba_cache_chunk_size`). Never below one such unit."""
+        align = self.page_size
+        if truncation_align_size is not None:
+            align = math.lcm(align, truncation_align_size)
+        if self.is_hybrid_ssm_cache:
+            align = math.lcm(
+                align,
+                _hc_mamba_checkpoint_grid(
+                    getattr(self.tree_cache, "page_size", self.page_size)
+                ),
+            )
+        cap = int(self.rem_chunk_tokens * HC_CHUNKED_REQ_BUDGET_SHARE)
+        return max(cap // align * align, align)
+
+    def _hc_needs_second_chunked_req(
+        self, has_chunked_req: bool, input_tokens: int, chunk_tokens_limit
+    ) -> bool:
+        """hc (INF-1008): whether adding this request would truncate it while a
+        continuing chunked request is still unfinished in this batch. There is
+        one chunked request slot, so such a request is skipped (a shorter one
+        behind it may still fit). Off unless the budget share is set."""
+        return (
+            HC_CHUNKED_REQ_BUDGET_SHARE is not None
+            and has_chunked_req
+            and self.dllm_config is None
+            and chunk_tokens_limit is not None
+            and 0 < chunk_tokens_limit < input_tokens
+        )
+
+    def add_chunked_req(self, req: Req, truncation_align_size: Optional[int] = None):
         if self.dllm_config is not None:
             _rem_tokens = self._get_dllm_remain_tokens()
         else:
@@ -1080,6 +1150,11 @@ class PrefillAdder:
                 if self.is_hybrid_swa:
                     return req
                 _rem_tokens = self.rem_chunk_tokens
+            # hc (INF-1008): leave part of the budget to the waiting requests.
+            if HC_CHUNKED_REQ_BUDGET_SHARE is not None and self.waiting_queue_len > 0:
+                _rem_tokens = min(
+                    _rem_tokens, self._hc_chunked_req_cap(truncation_align_size)
+                )
 
         # A mid-chunk rank prefills this pass regardless of the delayer
         # verdict, so report prefillable=True and ignore the result.
@@ -1275,6 +1350,12 @@ class PrefillAdder:
             return AddReqResult.OTHER
 
         if req.sampling_params.ignore_eos and getattr(self.tree_cache, "disable", True):
+            if self._hc_needs_second_chunked_req(
+                has_chunked_req,
+                len(req.full_untruncated_fill_ids) - len(req.prefix_indices),
+                self.rem_chunk_tokens,
+            ):
+                return AddReqResult.SKIP
             return self.add_one_req_ignore_eos(req)
 
         # Reserve page_size for page-alignment overhead: the paged allocator may
@@ -1373,6 +1454,13 @@ class PrefillAdder:
                         return AddReqResult.NO_TOKEN
                     chunk_tokens_limit = min(self.rem_chunk_tokens, swa_cap)
 
+            # hc (INF-1008): skip before any host load-back; `real_input_tokens`
+            # is a lower bound of the tokens left after it.
+            if self._hc_needs_second_chunked_req(
+                has_chunked_req, real_input_tokens, chunk_tokens_limit
+            ):
+                return AddReqResult.SKIP
+
             # Negotiate only after every KV-budget gate (a NO_TOKEN rank must
             # report not-prefillable via finalize()) and before init_load_back
             # (a delay verdict must not start KV load-back).
@@ -1454,6 +1542,11 @@ class PrefillAdder:
                 )
                 self._account_prefill_cache_admission(req, prefix_len)
             else:
+                if self._hc_needs_second_chunked_req(
+                    has_chunked_req, input_tokens, chunk_tokens_limit
+                ):
+                    return AddReqResult.SKIP
+
                 # Make sure at least one page is available
                 trunc_len = chunk_tokens_limit // self.page_size * self.page_size
 
