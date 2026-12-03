@@ -35,7 +35,6 @@ from typing import TYPE_CHECKING, Any, Optional
 
 from sglang.srt.environ import envs
 from sglang.srt.runtime_context import (
-    get_device,
     get_disagg,
     get_exec,
     get_memory,
@@ -120,7 +119,8 @@ def validate_checkpoint_deferral(cfg: Any) -> None:
             refuse(flag, "requires --checkpoint-prepare-on-startup")
         if cfg.disaggregation_transfer_backend != "mooncake":
             refuse(flag, "supports only --disaggregation-transfer-backend mooncake")
-        if cfg.enable_pd_role_switch:
+        # This tree has no --enable-pd-role-switch.
+        if getattr(cfg, "enable_pd_role_switch", False):
             refuse(flag, "does not support --enable-pd-role-switch")
         if envs.SGLANG_DISAGG_STAGING_BUFFER.get():
             refuse(flag, "does not support SGLANG_DISAGG_STAGING_BUFFER")
@@ -516,7 +516,9 @@ def _build_pd_transport(scheduler: Scheduler, host_ip: str) -> None:
     tic = time.perf_counter()
     engine = init_mooncake_transfer_engine(
         hostname=host_ip,
-        gpu_id=get_device().gpu_id,
+        # This tree has no get_device().gpu_id; the scheduler keeps the GPU id
+        # it gives the model runner, which builds the boot-time engine with it.
+        gpu_id=scheduler.ps.gpu_id,
         ib_device=(
             get_disagg().disaggregation_ib_device or get_exec().moe.mooncake_ib_device
         ),

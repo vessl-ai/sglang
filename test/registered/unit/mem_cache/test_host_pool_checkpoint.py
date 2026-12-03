@@ -29,9 +29,6 @@ from sglang.srt.mem_cache import host_pool_checkpoint as hp
 from sglang.srt.mem_cache.pool_host.common import (
     _CUDA_HOST_REGISTERED_RANGES_ATTR as ATTR,
 )
-from sglang.srt.mem_cache.pool_host.common import (
-    make_kernel_ptr_table,
-)
 from sglang.test.ci.ci_register import register_cpu_ci
 
 register_cpu_ci(est_time=3, suite="base-a-test-cpu")
@@ -191,8 +188,8 @@ class FakePool:
                 ops.map(t, kind)
                 ops.register_like_boot(t)
             self.data_refs = [self.kv_buffer[i] for i in range(layers)]
-            self.data_ptrs = make_kernel_ptr_table(
-                self.data_refs, "cpu", host_memory_registered=True
+            self.data_ptrs = torch.tensor(
+                [x.data_ptr() for x in self.data_refs], dtype=torch.uint64
             )
         else:
             self.kv_buffer = _page_aligned(layers * layer_bytes)

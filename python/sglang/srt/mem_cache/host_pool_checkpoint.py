@@ -51,10 +51,7 @@ from typing import TYPE_CHECKING, Any, Callable, Optional
 import torch
 
 from sglang.srt.environ import envs
-from sglang.srt.mem_cache.pool_host.common import (
-    _CUDA_HOST_REGISTERED_RANGES_ATTR,
-    make_kernel_ptr_table,
-)
+from sglang.srt.mem_cache.pool_host.common import _CUDA_HOST_REGISTERED_RANGES_ATTR
 
 if TYPE_CHECKING:
     from sglang.srt.managers.scheduler import Scheduler
@@ -490,10 +487,10 @@ def _check_pointer_tables(pools: list) -> int:
         refs = getattr(pool, "data_refs", None)
         if not isinstance(table, torch.Tensor) or not refs:
             continue
-        fresh = make_kernel_ptr_table(
-            refs,
-            table.device,
-            host_memory_registered=bool(getattr(pool, "pin_memory", True)),
+        # This tree builds the table from the raw host addresses
+        # (pool_host/mla.py); it has no make_kernel_ptr_table.
+        fresh = torch.tensor(
+            [t.data_ptr() for t in refs], dtype=torch.uint64, device=table.device
         )
         # As int64 views: comparison kernels do not cover uint64 everywhere.
         if not torch.equal(

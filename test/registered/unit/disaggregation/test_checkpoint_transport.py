@@ -105,7 +105,6 @@ class _EnvCase(unittest.TestCase):
             "get_serving",
             "get_disagg",
             "get_memory",
-            "get_device",
             "get_exec",
         ):
             p = patch.object(ct, name, return_value=bag)
@@ -285,6 +284,7 @@ def _scheduler(mode, queue, *, defer_pd=True, defer_l3=False):
         hicache_storage_deferred=defer_l3,
         disagg_decode_prealloc_queue=None,
         disagg_prefill_bootstrap_queue=None,
+        ps=SimpleNamespace(gpu_id=3),
     )
     if mode == DisaggregationMode.DECODE:
         s.disagg_decode_prealloc_queue = queue
@@ -868,7 +868,10 @@ class TestSchedulerRefusesRealRequestsWhileDeferred(unittest.TestCase):
 
     def test_real_request_is_rejected_and_warmup_passes(self):
         s = self._scheduler()
-        real = SimpleNamespace(bootstrap_host="10.0.0.5", time_stats=MagicMock())
+        # rid: this tree's _release_aborted_request takes the request id.
+        real = SimpleNamespace(
+            rid="r1", bootstrap_host="10.0.0.5", time_stats=MagicMock()
+        )
         Scheduler._add_request_to_queue(s, real)
         s._reject_while_pd_transport_deferred.assert_called_once_with(real)
         s.disagg_decode_prealloc_queue.add.assert_not_called()
