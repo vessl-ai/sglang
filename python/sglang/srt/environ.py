@@ -777,6 +777,16 @@ class Envs:
     # the image would exceed the cap (a region that has served requests).
     SGLANG_CHECKPOINT_KV_REGION_IMAGE = EnvBool(True)
     SGLANG_CHECKPOINT_KV_REGION_IMAGE_MAX_MB = EnvInt(4096)
+    # The first /checkpoint/prepare flushes the cache, unregisters the HiCache
+    # host pool from CUDA and returns its pages (the checkpoint then carries
+    # none); /checkpoint/restore faults them in and registers them again
+    # (mem_cache/host_pool_checkpoint.py). Needs the deferred L3 client.
+    SGLANG_CHECKPOINT_RELEASE_HOST_POOL = EnvBool(False)
+    # Threads per scheduler for the restore's host pool populate and register.
+    SGLANG_CHECKPOINT_HOST_POOL_THREADS = EnvInt(8)
+    # /checkpoint/restore attaches the L3 client on a second thread while the
+    # PD transport is built (the request's overlap_l3 overrides this).
+    SGLANG_CHECKPOINT_RESTORE_OVERLAP_L3 = EnvBool(False)
 
     # ===================================================================
     # Mooncake store
@@ -1348,9 +1358,9 @@ class Envs:
     # With --enable-memory-saver, load the weights outside torch_memory_saver's
     # "weights" region. The region is a private MemPool, so every temporary of the
     # load (dequant, repack, prewarm scratch) stays reserved in it after the load
-    # (INF-840 q-pd-rig: +24.8 GB per GPU on the TP4 prefill, +31 GB on the EP8
-    # decoder). For a server that only ever releases the KV cache (the process
-    # checkpoint routes), the weights need no region.
+    # (measured on DeepSeek-V4.1-Flash on H200: 24.8 GB per GPU on a TP4 prefill,
+    # 31 GB on an EP8 decoder). For a server that only ever releases the
+    # KV cache (the process checkpoint routes), the weights need no region.
     SGLANG_MEMORY_SAVER_SKIP_WEIGHTS = EnvBool(False)
     # Reuse wholly-free graph-pool segments for step-local eager allocations.
     SGLANG_ENABLE_GRAPH_POOL_BORROW = EnvBool(False)
