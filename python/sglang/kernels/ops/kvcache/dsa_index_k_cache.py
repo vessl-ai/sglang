@@ -382,10 +382,11 @@ def _get_k_and_s_triton_kernel(
     token_offset_in_page = token_ids % page_size
     page_indices_base = batch_id * page_indice_batch_offset
     page_idx_valid_mask = page_idx < page_indice_batch_offset
+    # int64: page_index * buf_numel_per_page overflows int32 past 2 GiB of buffer.
     page_index = tl.load(
         page_indices_ptr + page_idx + page_indices_base,
         mask=token_valid_mask & page_idx_valid_mask,
-    )
+    ).to(tl.int64)
 
     # ===== Load K data =====
     # The address calculation logic for K: page_index * total number of elements in a single page + K offset of the token within the page.

@@ -324,6 +324,59 @@ class TestEdgeCases:
         torch.testing.assert_close(k_triton, k_torch, rtol=0, atol=0)
         torch.testing.assert_close(s_triton, s_torch, rtol=0, atol=0)
 
+    def test_page_offset_past_int32(self):
+        """Read pages whose byte offset passes 2 GiB through an int32 page table.
+
+        The buffer starts 2 GiB + 2 MiB into one allocation whose head is filled with
+        0xA5, so an offset computed in int32 wraps to an address inside that head and
+        returns 0xA5 bytes instead of faulting. Needs about 4.3 GB of GPU memory.
+        """
+        device = torch.device("cuda")
+        page_size = 64
+        index_head_dim = 128
+        page_bytes = page_size * (index_head_dim + 4)  # 8448
+        # Page 254200 starts below 2 GiB; its later K rows and all its scales lie above.
+        boundary_page = (2**31 - 1) // page_bytes
+        num_pages = boundary_page + 64
+        head_bytes = 2**31 + 2**21
+        whole = torch.full(
+            (head_bytes + num_pages * page_bytes,),
+            0xA5,
+            dtype=torch.uint8,
+            device=device,
+        )
+        buf = whole[head_bytes:].view(num_pages, page_bytes)
+        pages = [3, boundary_page - 1, boundary_page, boundary_page + 1, num_pages - 1]
+        page_ids = torch.tensor(pages, dtype=torch.int64, device=device)
+        gen = torch.Generator(device=device).manual_seed(0)
+        buf[page_ids] = torch.randint(
+            0,
+            256,
+            (len(pages), page_bytes),
+            dtype=torch.uint8,
+            device=device,
+            generator=gen,
+        )
+
+        pool = MockDSATokenToKVPool(
+            page_size=page_size, index_head_dim=index_head_dim, device=device
+        )
+        seq_len = len(pages) * page_size
+        k_triton, s_triton = GetKAndS.triton(
+            pool,
+            buf,
+            torch.tensor([pages], dtype=torch.int32, device=device),
+            torch.tensor([seq_len], dtype=torch.int64, device=device),
+            seq_len,
+            seq_len,
+        )
+        # torch indexes with int64, so these are the bytes the kernel must return.
+        rows = buf[page_ids]
+        k_ref = rows[:, : page_size * index_head_dim].reshape(seq_len, index_head_dim)
+        s_ref = rows[:, page_size * index_head_dim :].reshape(seq_len, 4)
+        torch.testing.assert_close(k_triton, k_ref, rtol=0, atol=0)
+        torch.testing.assert_close(s_triton, s_ref, rtol=0, atol=0)
+
 
 def print_test_summary():
     """Print a summary message about the test suite."""
@@ -371,6 +424,7 @@ if __name__ == "__main__":
     test_edge.test_single_token()
     test_edge.test_exact_page_boundary()
     test_edge.test_large_seq_len()
+    test_edge.test_page_offset_past_int32()
     print("✓ Edge case tests passed\n")
 
     print("=" * 80)
