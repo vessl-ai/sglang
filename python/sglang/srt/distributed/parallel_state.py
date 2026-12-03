@@ -2703,7 +2703,14 @@ def create_custom_parallel_group(
     local_config = sorted(list(set(group_ranks)))
     gathered_configs = [None for _ in range(world_size)]
 
-    torch.distributed.all_gather_object(gathered_configs, local_config)
+    # Collect every rank's group via all_gather_object over the world group's
+    # CPU (gloo) group. On the default process group it is a device
+    # collective, which may create a device communicator just for this
+    # exchange; that fails after a process checkpoint is restored onto other
+    # GPUs, since CUDA still reports the checkpointed PCI bus ids.
+    torch.distributed.all_gather_object(
+        gathered_configs, local_config, group=get_world_group().cpu_group
+    )
 
     unique_groups = []
     seen_signatures = set()
