@@ -74,6 +74,7 @@ from sglang.srt.configs.model_config import (
 )
 from sglang.srt.constrained.grammar_manager import GrammarManager
 from sglang.srt.debug_utils.pr_fix_toggle import maybe_revert_pr_fix
+from sglang.srt.disaggregation import checkpoint_transport
 from sglang.srt.disaggregation.decode import (
     DecodePreallocQueue,
     DecodeTransferQueue,
@@ -89,6 +90,7 @@ from sglang.srt.disaggregation.prefill import (
     maybe_release_metadata_buffer,
 )
 from sglang.srt.disaggregation.utils import (
+    FAKE_BOOTSTRAP_HOST,
     DisaggregationMode,
     MetadataBuffers,
     ReqToMetadataIdxAllocator,
@@ -439,6 +441,10 @@ class Scheduler(
     # Class-level default so on_idle's stall gate works even if a fork
     # overrides init_load_publisher (which would otherwise not set it).
     _last_stall_publish_ts: float = float("-inf")
+    # Set at boot when a process checkpoint must not hold them; cleared once
+    # /checkpoint/restore builds them (disaggregation/checkpoint_transport.py).
+    pd_transport_deferred: bool = False
+    hicache_storage_deferred: bool = False
 
     def __init__(
         self,
@@ -497,7 +503,12 @@ class Scheduler(
         self.page_size = get_schedule().page_size
         self.enable_hierarchical_cache = get_memory().enable_hierarchical_cache
         self.enable_session_radix_cache = get_memory().enable_session_radix_cache
-        self.enable_hicache_storage = get_memory().hicache_storage_backend is not None
+        # Deferred: the L3 client is attached by /checkpoint/restore.
+        self.hicache_storage_deferred = checkpoint_transport.defers_hicache_storage()
+        self.enable_hicache_storage = (
+            get_memory().hicache_storage_backend is not None
+            and not self.hicache_storage_deferred
+        )
         self.enable_unified_cache_external_linker = (
             get_memory().enable_unified_cache_external_linker
         )
@@ -1449,6 +1460,14 @@ class Scheduler(
         self.transfer_backend = TransferBackend(
             get_disagg().disaggregation_transfer_backend
         )
+        # Deferred: KV managers run on the fake backend until /checkpoint/restore
+        # builds the configured one (disaggregation/checkpoint_transport.py).
+        self.pd_transport_deferred = (
+            self.disaggregation_mode != DisaggregationMode.NULL
+            and checkpoint_transport.defers_pd_transport()
+        )
+        if self.pd_transport_deferred:
+            self.transfer_backend = TransferBackend.FAKE
 
         # In rust-server mode the KV bootstrap registry is already serving on
         # the rust api listener (maybe_init_rust_server runs before this
@@ -1581,6 +1600,14 @@ class Scheduler(
             self.disagg_prefill_pending_chunk_rids: Set[str] = set()
 
             self.enable_staging = envs.SGLANG_DISAGG_STAGING_BUFFER.get()
+
+        if self.pd_transport_deferred:
+            queue = (
+                self.disagg_decode_prealloc_queue or self.disagg_prefill_bootstrap_queue
+            )
+            checkpoint_transport.log_kv_regions(
+                "boot-deferred", getattr(queue.kv_manager, "kv_args", None)
+            )
 
         if (
             self.enable_unified_memory
@@ -2225,6 +2252,10 @@ class Scheduler(
             release_memory_occupation=self.weight_updater.release_memory_occupation,
             resume_memory_occupation=self.weight_updater.resume_memory_occupation,
             all_gather_object=self.dp_tp_group.all_gather_object,
+            after_restore=lambda req: checkpoint_transport.build_transport_on_restore(
+                self, req.host_ip, req.kv_fill
+            ),
+            before_release=lambda: checkpoint_transport.capture_kv_region_image(self),
         )
 
     def init_lora_drainer(self) -> None:
@@ -3167,6 +3198,20 @@ class Scheduler(
     def _add_request_to_queue(self, req: Req, is_retracted: bool = False):
         if not self._set_or_validate_priority(req):
             return
+        # getattr: callers outside a full Scheduler pass stand-ins without it.
+        if (
+            getattr(self, "pd_transport_deferred", False)
+            and req.bootstrap_host != FAKE_BOOTSTRAP_HOST
+        ):
+            self._reject_while_pd_transport_deferred(req)
+            self._release_aborted_request(req.rid)
+            return
+        if checkpoint_transport.checkpoint_refuses_new_requests(self):
+            self._reject_while_pd_transport_deferred(
+                req, checkpoint_transport.CHECKPOINT_REJECT_MESSAGE
+            )
+            self._release_aborted_request(req.rid)
+            return
         if self.disaggregation_mode == DisaggregationMode.NULL:
             if self._abort_on_queued_limit(req):
                 return
@@ -3188,6 +3233,22 @@ class Scheduler(
                 req.time_stats.set_retract_time()
         else:
             raise ValueError(f"Invalid {self.disaggregation_mode=}")
+
+    def _reject_while_pd_transport_deferred(
+        self,
+        req: Req,
+        message: str = checkpoint_transport.DEFERRED_TRANSPORT_REJECT_MESSAGE,
+    ) -> None:
+        abort_req = _make_abort_req(
+            req,
+            finished_reason={
+                "type": "abort",
+                "status_code": HTTPStatus.SERVICE_UNAVAILABLE,
+                "message": message,
+            },
+        )
+        req.time_stats.trace_ctx.abort(abort_info=abort_req.finished_reason)
+        self.ipc_channels.send_to_tokenizer.send_output(abort_req, req)
 
     def _set_or_validate_priority(self, req: Req) -> bool:
         """Set the default priority value, or abort the request based on the priority scheduling mode."""
