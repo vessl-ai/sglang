@@ -77,6 +77,10 @@ def check_server_args(server_args: Any):
             "pp-max-micro-batch-size, so the threshold may never be reached"
         )
 
+    assert not cfg.checkpoint_prepare_on_startup or cfg.enable_memory_saver, (
+        "--checkpoint-prepare-on-startup requires --enable-memory-saver"
+    )
+
     assert not (cfg.dp_size > 1 and cfg.nnodes != 1 and not cfg.enable_dp_attention), (
         "multi-node data parallel is not supported unless dp attention!"
     )
