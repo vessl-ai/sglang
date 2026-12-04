@@ -1,5 +1,7 @@
 use std::{
     borrow::Cow,
+    future::Future,
+    pin::Pin,
     sync::Arc,
     time::{Duration, Instant},
 };
@@ -20,7 +22,7 @@ use reqwest::Client;
 use serde::Serialize;
 use serde_json::{json, Value};
 use tokio_stream::wrappers::UnboundedReceiverStream;
-use tracing::{debug, error, warn};
+use tracing::{debug, error, info, warn};
 
 use super::{
     decode_gate::{DecodeGate, DecodeSlot},
@@ -67,7 +69,61 @@ pub struct PDRouter {
     pub enable_igw: bool,
     pub decode_gate: Option<Arc<DecodeGate>>,
     pub request_timeout: Duration,
+    /// `SGLANG_ROUTER_PD_DECODE_FIRST=1`: for streaming `/generate` and
+    /// `/v1/chat/completions` requests without logprobs, forward decode's stream from its first data event instead of
+    /// waiting for prefill's response to finish.
+    pub pd_decode_first: bool,
 }
+
+pub const PD_DECODE_FIRST_ENV: &str = "SGLANG_ROUTER_PD_DECODE_FIRST";
+
+/// Reads the decode-first switch from the value of `PD_DECODE_FIRST_ENV` and
+/// logs the startup line that proves the switch took effect.
+pub fn pd_decode_first_from_env(value: Option<&str>) -> bool {
+    let enabled = value == Some("1");
+    if enabled {
+        info!("pd decode-first streaming: enabled");
+    }
+    enabled
+}
+
+/// What the first SSE event that carries data says about the stream.
+#[derive(Debug, PartialEq, Eq)]
+enum FirstSseEvent {
+    /// A JSON object without an `error` field: generation is under way.
+    Data,
+    /// An error object, `[DONE]`, or a payload that is not a JSON object.
+    NotData,
+}
+
+/// Classifies the first complete SSE event in `buf` that has `data:` lines.
+/// Events without data (comments, keep-alives) are skipped. Returns `None`
+/// until such an event has fully arrived.
+fn classify_first_sse_event(buf: &[u8]) -> Option<FirstSseEvent> {
+    let mut rest = buf;
+    while let Some(end) = memmem::find(rest, b"\n\n") {
+        let event = &rest[..end];
+        rest = &rest[end + 2..];
+        let data: Vec<&[u8]> = event
+            .split(|&b| b == b'\n')
+            .filter_map(|line| line.strip_prefix(b"data:"))
+            .map(|value| value.strip_prefix(b" ").unwrap_or(value))
+            .collect();
+        if data.is_empty() {
+            continue;
+        }
+        let payload = data.join(&b'\n');
+        return Some(match serde_json::from_slice::<Value>(&payload) {
+            Ok(Value::Object(obj)) if !obj.contains_key("error") => FirstSseEvent::Data,
+            _ => FirstSseEvent::NotData,
+        });
+    }
+    None
+}
+
+type PrefillResult = Result<reqwest::Response, reqwest::Error>;
+type ByteStream =
+    Pin<Box<dyn futures_util::Stream<Item = Result<bytes::Bytes, reqwest::Error>> + Send>>;
 
 struct PreparedWorkerRequest<'a> {
     endpoint_url: String,
@@ -203,6 +259,9 @@ impl PDRouter {
                 .decode_dispatch_limit
                 .map(|limit| Arc::new(DecodeGate::new(limit))),
             request_timeout: Duration::from_secs(ctx.router_config.request_timeout_secs),
+            pd_decode_first: pd_decode_first_from_env(
+                std::env::var(PD_DECODE_FIRST_ENV).ok().as_deref(),
+            ),
         })
     }
 
@@ -779,69 +838,80 @@ impl PDRouter {
 
         // Run both in this handler task (not a detached tokio::spawn) so a client
         // disconnect cancels the pending decode request too, keeping the
-        // upstream-cancel behavior from #19524.
-        let prefill_fut = prefill_request.send();
-        tokio::pin!(prefill_fut);
+        // upstream-cancel behavior from #19524. Prefill's future is boxed so the
+        // decode-first path can hand it to the response stream.
+        let mut prefill_fut = Box::pin(prefill_request.send());
         tokio::pin!(decode_leg);
 
-        // Poll both until prefill resolves; decode normally resolves later, but
-        // may resolve first if it rejects the request outright.
-        let prefill_result;
+        let mut prefill_early = None;
         let mut decode_early = None;
-        loop {
-            tokio::select! {
-                biased;
-                pr = &mut prefill_fut => {
-                    prefill_result = pr;
-                    break;
-                }
-                dr = &mut decode_leg, if decode_early.is_none() => {
-                    decode_early = Some(dr);
+        if self.pd_decode_first
+            && context.is_stream
+            && !context.return_logprob
+            && matches!(context.route, "/generate" | "/v1/chat/completions")
+        {
+            // Wait for decode's response head while watching prefill for a
+            // failure. A 2xx decode goes on to the decode-first path; anything
+            // else takes the path below, unchanged.
+            loop {
+                tokio::select! {
+                    biased;
+                    pr = &mut prefill_fut, if prefill_early.is_none() => {
+                        if let Some(slot) = &slot {
+                            slot.release();
+                        }
+                        let failed = Self::prefill_failed(&pr);
+                        prefill_early = Some(pr);
+                        if failed {
+                            break;
+                        }
+                    }
+                    leg = &mut decode_leg => {
+                        match leg {
+                            Ok((decode, _decode_guard, Ok(res))) if res.status().is_success() => {
+                                return self
+                                    .decode_first_dispatch(
+                                        Arc::clone(&prefill),
+                                        decode,
+                                        res,
+                                        prefill_fut,
+                                        prefill_early,
+                                    )
+                                    .await;
+                            }
+                            other => {
+                                decode_early = Some(other);
+                                break;
+                            }
+                        }
+                    }
                 }
             }
         }
+
+        // Poll both until prefill resolves; decode normally resolves later, but
+        // may resolve first if it rejects the request outright.
+        let prefill_result = match prefill_early {
+            Some(pr) => pr,
+            None => loop {
+                tokio::select! {
+                    biased;
+                    pr = &mut prefill_fut => break pr,
+                    dr = &mut decode_leg, if decode_early.is_none() => {
+                        decode_early = Some(dr);
+                    }
+                }
+            },
+        };
         if let Some(slot) = &slot {
             slot.release();
         }
 
-        // Decode can't generate without prefill's KV, so any prefill failure
-        // (non-2xx / transport error) dooms the paired decode request, which would
-        // otherwise block in WaitingForInput until the 300s disaggregation
-        // timeout. Drop the decode future to close its connection; the decode
-        // engine then detects the disconnect and aborts the request in ~4-8s.
-        let prefill_failed = match &prefill_result {
-            Ok(resp) => !resp.status().is_success(),
-            Err(_) => true,
-        };
-
-        if prefill_failed {
-            warn!(
-                "Prefill failed, aborting paired decode request prefill_url={}",
-                prefill.url()
+        if Self::prefill_failed(&prefill_result) {
+            return (
+                Self::prefill_failure_response(&prefill, prefill_result).await,
+                None,
             );
-
-            // Tick prefill by its real status (4xx = client fault). Don't record
-            // decode: it was cancelled due to a prefill fault, not its own, so a
-            // prefill error storm can't trip healthy decode breakers.
-            let prefill_ok = match &prefill_result {
-                Ok(r) => r.status().is_client_error(),
-                Err(_) => false,
-            };
-            prefill.record_outcome(prefill_ok);
-
-            // Status-faithful error shaping (4xx forwarded, transport/5xx -> 502).
-            let mut response = match self
-                .process_prefill_response(prefill_result, prefill.url(), false)
-                .await
-            {
-                Err(error_response) => error_response,
-                Ok(_) => error::bad_gateway(
-                    "prefill_server_error",
-                    "Prefill reported failure but returned a success response".to_string(),
-                ),
-            };
-            response.extensions_mut().insert(BreakerOutcomesRecorded);
-            return (response, None);
         }
 
         // Prefill ok: take decode's result, awaiting it if still pending.
@@ -866,6 +936,261 @@ impl PDRouter {
             )
             .await;
         (response, Some(decode))
+    }
+
+    fn prefill_failed(prefill_result: &PrefillResult) -> bool {
+        match prefill_result {
+            Ok(resp) => !resp.status().is_success(),
+            Err(_) => true,
+        }
+    }
+
+    async fn prefill_failure_response(
+        prefill: &Arc<dyn Worker>,
+        prefill_result: PrefillResult,
+    ) -> Response {
+        // Decode can't generate without prefill's KV, so any prefill failure
+        // (non-2xx / transport error) dooms the paired decode request, which would
+        // otherwise block in WaitingForInput until the 300s disaggregation
+        // timeout. Drop the decode future to close its connection; the decode
+        // engine then detects the disconnect and aborts the request in ~4-8s.
+        warn!(
+            "Prefill failed, aborting paired decode request prefill_url={}",
+            prefill.url()
+        );
+
+        // Tick prefill by its real status (4xx = client fault). Don't record
+        // decode: it was cancelled due to a prefill fault, not its own, so a
+        // prefill error storm can't trip healthy decode breakers.
+        let prefill_ok = match &prefill_result {
+            Ok(r) => r.status().is_client_error(),
+            Err(_) => false,
+        };
+        prefill.record_outcome(prefill_ok);
+
+        // Status-faithful error shaping (4xx forwarded, transport/5xx -> 502).
+        let mut response =
+            match Self::process_prefill_response(prefill_result, prefill.url(), false).await {
+                Err(error_response) => error_response,
+                Ok(_) => error::bad_gateway(
+                    "prefill_server_error",
+                    "Prefill reported failure but returned a success response".to_string(),
+                ),
+            };
+        response.extensions_mut().insert(BreakerOutcomesRecorded);
+        response
+    }
+
+    /// Decode-first streaming: decode answered 2xx to a streaming request
+    /// without logprobs. Reads decode's stream until its first SSE event that
+    /// carries data, still watching prefill for a failure. A normal data event
+    /// is forwarded at once together with the rest of the stream, and prefill's
+    /// response is read to the end alongside it (see `prefill_guarded_stream`).
+    /// An error event, `[DONE]`, a stream error or the end of the stream first
+    /// falls back to the default order: wait for prefill, then stream what
+    /// decode sent.
+    async fn decode_first_dispatch<F>(
+        &self,
+        prefill: Arc<dyn Worker>,
+        decode: Arc<dyn Worker>,
+        res: reqwest::Response,
+        mut prefill_fut: Pin<Box<F>>,
+        mut prefill_early: Option<PrefillResult>,
+    ) -> (Response, Option<Arc<dyn Worker>>)
+    where
+        F: Future<Output = PrefillResult> + Send + 'static,
+    {
+        let status = StatusCode::from_u16(res.status().as_u16())
+            .unwrap_or(StatusCode::INTERNAL_SERVER_ERROR);
+        let response_headers = header_utils::preserve_response_headers(res.headers());
+        let mut decode_stream = res.bytes_stream().fuse();
+        let mut seen = Vec::new();
+        let mut buffered = Vec::new();
+
+        let first_is_data = loop {
+            tokio::select! {
+                biased;
+                pr = &mut prefill_fut, if prefill_early.is_none() => {
+                    if Self::prefill_failed(&pr) {
+                        return (Self::prefill_failure_response(&prefill, pr).await, None);
+                    }
+                    prefill_early = Some(pr);
+                }
+                chunk = decode_stream.next() => match chunk {
+                    Some(Ok(bytes)) => {
+                        seen.extend_from_slice(&bytes);
+                        buffered.push(Ok(bytes));
+                        if let Some(kind) = classify_first_sse_event(&seen) {
+                            break kind == FirstSseEvent::Data;
+                        }
+                    }
+                    Some(Err(e)) => {
+                        buffered.push(Err(e));
+                        break false;
+                    }
+                    None => break false,
+                },
+            }
+        };
+
+        events::RequestReceivedEvent {}.emit();
+        let replay: ByteStream =
+            Box::pin(futures_util::stream::iter(buffered).chain(decode_stream));
+
+        if !first_is_data {
+            let prefill_result = match prefill_early {
+                Some(pr) => pr,
+                None => prefill_fut.await,
+            };
+            if Self::prefill_failed(&prefill_result) {
+                return (
+                    Self::prefill_failure_response(&prefill, prefill_result).await,
+                    None,
+                );
+            }
+            if let Err(response) =
+                Self::process_prefill_response(prefill_result, prefill.url(), false).await
+            {
+                return (response, Some(decode));
+            }
+            let response = self.create_streaming_response(
+                replay,
+                status,
+                None,
+                false,
+                Some(response_headers),
+                prefill,
+                Arc::clone(&decode),
+            );
+            return (response, Some(decode));
+        }
+
+        let prefill_worker = Arc::clone(&prefill);
+        let prefill_done = async move {
+            let prefill_result = match prefill_early {
+                Some(pr) => pr,
+                None => prefill_fut.await,
+            };
+            let prefill_ok = match &prefill_result {
+                Ok(r) => r.status().is_success() || r.status().is_client_error(),
+                Err(_) => false,
+            };
+            let url = prefill_worker.url().to_string();
+            let outcome = Self::process_prefill_response(prefill_result, &url, false)
+                .await
+                .map(|_| ());
+            prefill_worker.record_outcome(prefill_ok);
+            outcome
+        };
+        let stream =
+            Self::prefill_guarded_stream(replay, Box::pin(prefill_done), prefill.url().to_string());
+        let mut response = self.create_streaming_response(
+            stream,
+            status,
+            None,
+            false,
+            Some(response_headers),
+            prefill,
+            Arc::clone(&decode),
+        );
+        // Prefill's outcome is recorded when its response ends (above), and
+        // decode's by the stream wrapper, so the outer dispatcher records neither.
+        response.extensions_mut().insert(BreakerOutcomesRecorded);
+        (response, Some(decode))
+    }
+
+    /// Passes decode's stream through while prefill's response is still being
+    /// read. Decode's last chunk (`[DONE]`, or the end of the stream) is held
+    /// until prefill has finished, so a prefill failure is never followed by a
+    /// clean end. If prefill fails, the client gets one SSE error event and the
+    /// stream ends there, which also closes the decode connection.
+    fn prefill_guarded_stream(
+        decode: ByteStream,
+        prefill: Pin<Box<dyn Future<Output = Result<(), Response>> + Send>>,
+        prefill_url: String,
+    ) -> ByteStream {
+        enum Next {
+            Prefill(Result<(), Response>),
+            Decode(Option<Result<bytes::Bytes, reqwest::Error>>),
+        }
+        struct State {
+            decode: ByteStream,
+            prefill: Option<Pin<Box<dyn Future<Output = Result<(), Response>> + Send>>>,
+            prefill_url: String,
+            finished: bool,
+        }
+
+        let state = State {
+            decode,
+            prefill: Some(prefill),
+            prefill_url,
+            finished: false,
+        };
+        Box::pin(futures_util::stream::unfold(
+            state,
+            |mut state| async move {
+                if state.finished {
+                    return None;
+                }
+                loop {
+                    let next = match state.prefill.as_mut() {
+                        Some(prefill) => tokio::select! {
+                            biased;
+                            outcome = prefill => Next::Prefill(outcome),
+                            item = state.decode.next() => Next::Decode(item),
+                        },
+                        None => Next::Decode(state.decode.next().await),
+                    };
+                    let item = match next {
+                        Next::Prefill(Ok(())) => {
+                            state.prefill = None;
+                            continue;
+                        }
+                        Next::Prefill(Err(response)) => {
+                            state.finished = true;
+                            let event =
+                                Self::prefill_error_event(response, &state.prefill_url).await;
+                            return Some((Ok(event), state));
+                        }
+                        Next::Decode(item) => item,
+                    };
+                    let is_last = match &item {
+                        None => true,
+                        Some(Ok(chunk)) => memmem::find(chunk, b"data: [DONE]").is_some(),
+                        Some(Err(_)) => false,
+                    };
+                    if is_last {
+                        if let Some(prefill) = state.prefill.take() {
+                            if let Err(response) = prefill.await {
+                                state.finished = true;
+                                let event =
+                                    Self::prefill_error_event(response, &state.prefill_url).await;
+                                return Some((Ok(event), state));
+                            }
+                        }
+                    }
+                    return item.map(|item| (item, state));
+                }
+            },
+        ))
+    }
+
+    /// Turns prefill's error response into the SSE error event sent to a
+    /// client whose decode-first stream has already started.
+    async fn prefill_error_event(response: Response, prefill_url: &str) -> bytes::Bytes {
+        let status = response.status();
+        error!(
+            "Prefill server failed after the decode-first stream started; \
+             ending the client stream with an error event prefill_url={} status={}",
+            prefill_url, status
+        );
+        let message = match axum::body::to_bytes(response.into_body(), 64 * 1024).await {
+            Ok(body) => serde_json::from_slice::<Value>(&body)
+                .unwrap_or_else(|_| Value::String(String::from_utf8_lossy(&body).into_owned())),
+            Err(e) => Value::String(format!("Prefill server error: {}", e)),
+        };
+        let payload = json!({ "error": { "message": message, "status": status.as_u16() } });
+        bytes::Bytes::from(format!("data: {}\n\n", payload))
     }
 
     async fn process_pd_responses(
@@ -927,22 +1252,19 @@ impl PDRouter {
 
                 // Process prefill response
                 let prefill_body = if context.return_logprob {
-                    match self
-                        .process_prefill_response(
-                            prefill_result,
-                            prefill.url(),
-                            context.return_logprob,
-                        )
-                        .await
+                    match Self::process_prefill_response(
+                        prefill_result,
+                        prefill.url(),
+                        context.return_logprob,
+                    )
+                    .await
                     {
                         Ok((_, body)) => body,
                         Err(error_response) => return error_response,
                     }
                 } else {
                     // Even if we don't need logprobs, we should check prefill status
-                    match self
-                        .process_prefill_response(prefill_result, prefill.url(), false)
-                        .await
+                    match Self::process_prefill_response(prefill_result, prefill.url(), false).await
                     {
                         Ok((_, body)) => body,
                         Err(error_response) => return error_response,
@@ -1367,7 +1689,6 @@ impl PDRouter {
 
     // Helper to process prefill response and extract body if needed for logprobs
     async fn process_prefill_response(
-        &self,
         prefill_result: Result<reqwest::Response, reqwest::Error>,
         prefill_url: &str,
         return_logprob: bool,
@@ -1882,6 +2203,7 @@ mod tests {
             enable_igw: false,
             decode_gate: None,
             request_timeout: Duration::from_secs(600),
+            pd_decode_first: false,
         }
     }
 
@@ -2173,5 +2495,73 @@ mod tests {
         // Guards dropped when response dropped
         assert_eq!(prefill_ref.load(), 0);
         assert_eq!(decode_ref.load(), 0);
+    }
+
+    #[test]
+    fn test_classify_first_sse_event() {
+        use FirstSseEvent::{Data, NotData};
+        let cases: &[(&[u8], Option<FirstSseEvent>)] = &[
+            (b"", None),
+            (b"data: {\"text\":\"a\"}", None),
+            (b"data: {\"text\":\"a\"}\n\n", Some(Data)),
+            (
+                b": keep-alive\n\nevent: ping\n\ndata: {\"id\":1}\n\n",
+                Some(Data),
+            ),
+            (b"data:{\"id\":1}\n\n", Some(Data)),
+            (b"data: {\"error\":{\"message\":\"x\"}}\n\n", Some(NotData)),
+            (b"data: [DONE]\n\n", Some(NotData)),
+            (b"data: not json\n\n", Some(NotData)),
+            (b"data: [1,2]\n\n", Some(NotData)),
+            (b"event: x\ndata: {\"a\":\ndata: 1}\n\n", Some(Data)),
+        ];
+        for (input, expected) in cases {
+            assert_eq!(
+                &classify_first_sse_event(input),
+                expected,
+                "input {:?}",
+                String::from_utf8_lossy(input)
+            );
+        }
+    }
+
+    #[test]
+    fn test_pd_decode_first_from_env_logs_only_when_enabled() {
+        #[derive(Clone, Default)]
+        struct Buf(Arc<std::sync::Mutex<Vec<u8>>>);
+        impl std::io::Write for Buf {
+            fn write(&mut self, data: &[u8]) -> std::io::Result<usize> {
+                self.0.lock().unwrap().extend_from_slice(data);
+                Ok(data.len())
+            }
+            fn flush(&mut self) -> std::io::Result<()> {
+                Ok(())
+            }
+        }
+        for (value, enabled) in [
+            (None, false),
+            (Some("0"), false),
+            (Some(""), false),
+            (Some("true"), false),
+            (Some("1"), true),
+        ] {
+            let buf = Buf::default();
+            let writer = buf.clone();
+            let subscriber = tracing_subscriber::fmt()
+                .with_writer(move || writer.clone())
+                .with_ansi(false)
+                .finish();
+            let got =
+                tracing::subscriber::with_default(subscriber, || pd_decode_first_from_env(value));
+            let log = String::from_utf8(buf.0.lock().unwrap().clone()).unwrap();
+            assert_eq!(got, enabled, "value {:?}", value);
+            assert_eq!(
+                log.contains("pd decode-first streaming: enabled"),
+                enabled,
+                "value {:?} log {:?}",
+                value,
+                log
+            );
+        }
     }
 }

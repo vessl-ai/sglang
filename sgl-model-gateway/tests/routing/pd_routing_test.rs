@@ -404,6 +404,7 @@ mod pd_responses_routing_tests {
             enable_igw: false,
             decode_gate: None,
             request_timeout: Duration::from_secs(600),
+            pd_decode_first: false,
         }
     }
 
@@ -790,5 +791,384 @@ mod pd_responses_routing_tests {
                 .and_then(|v| v.to_str().ok()),
             Some("pd_unsupported_background_responses")
         );
+    }
+}
+
+/// `SGLANG_ROUTER_PD_DECODE_FIRST`: the router forwards decode's stream from
+/// its first data event instead of waiting for prefill's response to finish.
+/// Prefill's reply is held behind a gate the test opens, so each case can
+/// observe what the client sees while prefill is still running.
+#[cfg(test)]
+mod pd_decode_first_tests {
+    use std::{sync::Arc, time::Duration};
+
+    use axum::routing::post;
+    use bytes::Bytes;
+    use http_body_util::BodyExt;
+    use smg::{
+        config::{PolicyConfig, RetryConfig},
+        core::{BasicWorkerBuilder, Worker, WorkerRegistry, WorkerType as CoreWorkerType},
+        policies::PolicyRegistry,
+        protocols::{chat::ChatCompletionRequest, generate::GenerateRequest},
+        routers::{pd_router::PDRouter, RouterTrait},
+    };
+    use tokio::{net::TcpListener, sync::watch, task::JoinHandle, time::timeout};
+
+    use super::*;
+
+    const E1: &str = "data: {\"text\":\"Hel\"}\n\n";
+    const E2: &str = "data: {\"text\":\"lo\"}\n\n";
+    const DONE: &str = "data: [DONE]\n\n";
+    const ERROR_EVENT: &str = "data: {\"error\":{\"message\":\"decode failed\"}}\n\n";
+    /// How long a case waits to conclude that nothing more is coming yet.
+    const QUIET: Duration = Duration::from_millis(300);
+
+    #[derive(Clone, Copy, PartialEq)]
+    enum Route {
+        Generate,
+        Chat,
+    }
+
+    #[derive(Clone)]
+    enum Step {
+        Send(&'static str),
+        /// Waits until the prefill gate opens.
+        WaitPrefill,
+        Sleep(Duration),
+    }
+
+    struct Rig {
+        router: PDRouter,
+        prefill_gate: watch::Sender<bool>,
+        tasks: Vec<JoinHandle<()>>,
+    }
+
+    impl Rig {
+        /// Prefill answers `prefill_status` once the gate opens; decode answers
+        /// 200 at once and streams `decode` as scripted.
+        async fn new(decode_first: bool, prefill_status: StatusCode, decode: Vec<Step>) -> Self {
+            let (prefill_gate, gate_rx) = watch::channel(false);
+            let prefill_rx = gate_rx.clone();
+            let prefill = axum::Router::new()
+                .route(
+                    "/generate",
+                    post(move || prefill_reply(prefill_rx.clone(), prefill_status)),
+                )
+                .route(
+                    "/v1/chat/completions",
+                    post({
+                        let rx = gate_rx.clone();
+                        move || prefill_reply(rx.clone(), prefill_status)
+                    }),
+                );
+            let decode_app = axum::Router::new()
+                .route(
+                    "/generate",
+                    post({
+                        let (rx, steps) = (gate_rx.clone(), decode.clone());
+                        move || decode_reply(rx.clone(), steps.clone())
+                    }),
+                )
+                .route(
+                    "/v1/chat/completions",
+                    post({
+                        let (rx, steps) = (gate_rx.clone(), decode.clone());
+                        move || decode_reply(rx.clone(), steps.clone())
+                    }),
+                );
+            let (prefill_url, prefill_task) = serve(prefill).await;
+            let (decode_url, decode_task) = serve(decode_app).await;
+
+            let router = PDRouter {
+                worker_registry: Arc::new(WorkerRegistry::new()),
+                policy_registry: Arc::new(PolicyRegistry::new(PolicyConfig::RoundRobin)),
+                client: reqwest::Client::new(),
+                retry_config: RetryConfig::default(),
+                api_key: None,
+                enable_igw: false,
+                decode_gate: None,
+                request_timeout: Duration::from_secs(600),
+                pd_decode_first: decode_first,
+            };
+            let prefill = BasicWorkerBuilder::new(prefill_url)
+                .worker_type(CoreWorkerType::Prefill {
+                    bootstrap_port: Some(8998),
+                })
+                .build();
+            prefill.set_healthy(true);
+            let decode = BasicWorkerBuilder::new(decode_url)
+                .worker_type(CoreWorkerType::Decode)
+                .build();
+            decode.set_healthy(true);
+            router.worker_registry.register(Arc::new(prefill));
+            router.worker_registry.register(Arc::new(decode));
+            Rig {
+                router,
+                prefill_gate,
+                tasks: vec![prefill_task, decode_task],
+            }
+        }
+
+        async fn send(&self, route: Route, logprobs: bool) -> axum::response::Response {
+            match route {
+                Route::Generate => {
+                    let body: GenerateRequest = serde_json::from_value(json!({
+                        "text": "hi", "stream": true, "return_logprob": logprobs
+                    }))
+                    .unwrap();
+                    self.router.route_generate(None, &body, None).await
+                }
+                Route::Chat => {
+                    let body: ChatCompletionRequest = serde_json::from_value(json!({
+                        "model": "mock-model",
+                        "messages": [{"role": "user", "content": "hi"}],
+                        "stream": true,
+                        "logprobs": logprobs
+                    }))
+                    .unwrap();
+                    self.router.route_chat(None, &body, None).await
+                }
+            }
+        }
+
+        fn open_prefill(&self) {
+            self.prefill_gate.send(true).unwrap();
+        }
+    }
+
+    impl Drop for Rig {
+        fn drop(&mut self) {
+            for task in &self.tasks {
+                task.abort();
+            }
+        }
+    }
+
+    async fn serve(app: axum::Router) -> (String, JoinHandle<()>) {
+        let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let addr = listener.local_addr().unwrap();
+        let task = tokio::spawn(async move {
+            axum::serve(listener, app).await.unwrap();
+        });
+        (format!("http://{addr}"), task)
+    }
+
+    async fn prefill_reply(
+        mut gate: watch::Receiver<bool>,
+        status: StatusCode,
+    ) -> axum::response::Response {
+        gate.wait_for(|open| *open).await.unwrap();
+        let body = if status.is_success() {
+            r#"{"text":"","meta_info":{"input_token_logprobs":[[-0.5,1,null]]}}"#
+        } else {
+            r#"{"error":{"message":"prefill exploded"}}"#
+        };
+        axum::response::Response::builder()
+            .status(status)
+            .header(CONTENT_TYPE, "application/json")
+            .body(Body::from(body))
+            .unwrap()
+    }
+
+    async fn decode_reply(
+        gate: watch::Receiver<bool>,
+        steps: Vec<Step>,
+    ) -> axum::response::Response {
+        let stream = futures_util::stream::unfold(
+            (gate, steps.into_iter()),
+            |(mut gate, mut steps)| async move {
+                loop {
+                    match steps.next()? {
+                        Step::Send(chunk) => {
+                            return Some((
+                                Ok::<_, std::convert::Infallible>(Bytes::from(chunk)),
+                                (gate, steps),
+                            ))
+                        }
+                        Step::WaitPrefill => {
+                            let _ = gate.wait_for(|open| *open).await;
+                        }
+                        Step::Sleep(duration) => tokio::time::sleep(duration).await,
+                    }
+                }
+            },
+        );
+        axum::response::Response::builder()
+            .status(StatusCode::OK)
+            .header(CONTENT_TYPE, "text/event-stream")
+            .body(Body::from_stream(stream))
+            .unwrap()
+    }
+
+    /// Reads the body until it ends or stays quiet for `QUIET`. Returns the
+    /// bytes read and whether the body ended.
+    async fn read_until_quiet(body: &mut Body, out: &mut Vec<u8>) -> bool {
+        loop {
+            match timeout(QUIET, body.frame()).await {
+                Err(_) => return false,
+                Ok(None) => return true,
+                Ok(Some(frame)) => {
+                    if let Ok(data) = frame.unwrap().into_data() {
+                        out.extend_from_slice(&data);
+                    }
+                }
+            }
+        }
+    }
+
+    /// Sends the request and asserts that no response is returned while the
+    /// prefill gate is closed; then opens it and returns the whole body.
+    async fn response_waits_for_prefill(
+        rig: &Rig,
+        route: Route,
+        logprobs: bool,
+    ) -> (StatusCode, String) {
+        let pending = rig.send(route, logprobs);
+        tokio::pin!(pending);
+        assert!(
+            timeout(QUIET, &mut pending).await.is_err(),
+            "the response must wait for prefill"
+        );
+        rig.open_prefill();
+        let response = timeout(Duration::from_secs(5), pending).await.unwrap();
+        let status = response.status();
+        let body = timeout(Duration::from_secs(5), response.into_body().collect())
+            .await
+            .unwrap()
+            .unwrap()
+            .to_bytes();
+        (status, String::from_utf8(body.to_vec()).unwrap())
+    }
+
+    /// ① Switch off: the client sees nothing until prefill has finished, and
+    /// then decode's stream unchanged.
+    #[tokio::test]
+    async fn test_off_waits_for_prefill() {
+        for route in [Route::Generate, Route::Chat] {
+            let rig = Rig::new(
+                false,
+                StatusCode::OK,
+                vec![Step::Send(E1), Step::Send(E2), Step::Send(DONE)],
+            )
+            .await;
+            let (status, body) = response_waits_for_prefill(&rig, route, false).await;
+            assert_eq!(status, StatusCode::OK);
+            assert_eq!(body, format!("{E1}{E2}{DONE}"));
+        }
+    }
+
+    /// ② Switch on: decode's events reach the client while prefill is still
+    /// running; `[DONE]` is held until prefill has finished; the bytes are
+    /// decode's stream unchanged.
+    #[tokio::test]
+    async fn test_on_forwards_decode_before_prefill_finishes() {
+        for route in [Route::Generate, Route::Chat] {
+            let rig = Rig::new(
+                true,
+                StatusCode::OK,
+                vec![Step::Send(E1), Step::Send(E2), Step::Send(DONE)],
+            )
+            .await;
+            let response = timeout(Duration::from_secs(5), rig.send(route, false))
+                .await
+                .expect("the response must not wait for prefill");
+            assert_eq!(response.status(), StatusCode::OK);
+            let mut body = response.into_body();
+            let mut seen = Vec::new();
+            let ended = read_until_quiet(&mut body, &mut seen).await;
+            assert!(
+                !ended,
+                "the stream must not end before prefill has finished"
+            );
+            assert_eq!(String::from_utf8_lossy(&seen), format!("{E1}{E2}"));
+
+            rig.open_prefill();
+            assert!(read_until_quiet(&mut body, &mut seen).await);
+            assert_eq!(String::from_utf8(seen).unwrap(), format!("{E1}{E2}{DONE}"));
+        }
+    }
+
+    /// ③ Switch on, prefill fails before decode's first event: an error
+    /// response, as without the switch.
+    #[tokio::test]
+    async fn test_on_prefill_failure_before_first_event_is_an_error() {
+        for route in [Route::Generate, Route::Chat] {
+            let rig = Rig::new(
+                true,
+                StatusCode::INTERNAL_SERVER_ERROR,
+                vec![
+                    Step::WaitPrefill,
+                    Step::Sleep(QUIET),
+                    Step::Send(E1),
+                    Step::Send(DONE),
+                ],
+            )
+            .await;
+            let pending = rig.send(route, false);
+            tokio::pin!(pending);
+            assert!(timeout(QUIET, &mut pending).await.is_err());
+            rig.open_prefill();
+            let response = timeout(Duration::from_secs(5), pending).await.unwrap();
+            assert!(
+                response.status().is_server_error(),
+                "status {}",
+                response.status()
+            );
+        }
+    }
+
+    /// Switch on, prefill fails after the stream has started: the client gets
+    /// one SSE error event and the stream ends without `[DONE]`.
+    #[tokio::test]
+    async fn test_on_prefill_failure_after_first_event_ends_with_error_event() {
+        let rig = Rig::new(
+            true,
+            StatusCode::INTERNAL_SERVER_ERROR,
+            vec![Step::Send(E1), Step::Send(E2), Step::Send(DONE)],
+        )
+        .await;
+        let response = timeout(Duration::from_secs(5), rig.send(Route::Generate, false))
+            .await
+            .unwrap();
+        assert_eq!(response.status(), StatusCode::OK);
+        let mut body = response.into_body();
+        let mut seen = Vec::new();
+        assert!(!read_until_quiet(&mut body, &mut seen).await);
+        assert_eq!(String::from_utf8_lossy(&seen), format!("{E1}{E2}"));
+
+        rig.open_prefill();
+        assert!(read_until_quiet(&mut body, &mut seen).await);
+        let seen = String::from_utf8(seen).unwrap();
+        let last = seen
+            .strip_prefix(&format!("{E1}{E2}"))
+            .unwrap()
+            .strip_prefix("data: ")
+            .and_then(|event| event.strip_suffix("\n\n"))
+            .unwrap_or_else(|| panic!("one SSE event after decode's events: {seen:?}"));
+        let last: serde_json::Value = serde_json::from_str(last).unwrap();
+        assert!(last["error"]["status"].as_u64().unwrap() >= 500, "{last}");
+        assert!(!seen.contains("[DONE]"));
+    }
+
+    /// ④ Switch on, decode's first event is an error: it is not forwarded
+    /// ahead of prefill; the response waits for prefill as without the switch.
+    #[tokio::test]
+    async fn test_on_decode_error_event_waits_for_prefill() {
+        for route in [Route::Generate, Route::Chat] {
+            let rig = Rig::new(true, StatusCode::OK, vec![Step::Send(ERROR_EVENT)]).await;
+            let (status, body) = response_waits_for_prefill(&rig, route, false).await;
+            assert_eq!(status, StatusCode::OK);
+            assert_eq!(body, ERROR_EVENT);
+        }
+    }
+
+    /// ⑤ Switch on, logprobs requested: the response waits for prefill.
+    #[tokio::test]
+    async fn test_on_logprob_request_waits_for_prefill() {
+        for route in [Route::Generate, Route::Chat] {
+            let rig = Rig::new(true, StatusCode::OK, vec![Step::Send(E1), Step::Send(DONE)]).await;
+            let (status, _) = response_waits_for_prefill(&rig, route, true).await;
+            assert_eq!(status, StatusCode::OK);
+        }
     }
 }
