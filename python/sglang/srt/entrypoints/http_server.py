@@ -924,6 +924,22 @@ async def server_info(request: Request):
                 "frontend": "python",
                 # sgl-router's /v1/messages reads it to place inline system turns.
                 "supports_inline_system": request.app.state.openai_serving_chat.supports_inline_system,
+                # Which source revision this process was launched from, as declared
+                # by the supervisor that started it. A dev rig serves an editable
+                # tree whose commit moves under a fixed image, so the image digest
+                # does not identify the running code; this is what makes a
+                # measurement taken against a rig attributable. `None` in a normal
+                # deployment, where the digest is the answer.
+                "rig": {
+                    field: os.environ[variable]
+                    for field, variable in (
+                        ("generation", "RIG_GENERATION"),
+                        ("head_sha", "RIG_HEAD_SHA"),
+                        ("source_dir", "RIG_SOURCE_DIR"),
+                    )
+                    if variable in os.environ
+                }
+                or None,
             }
         )
     )

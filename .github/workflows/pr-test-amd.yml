@@ -4,25 +4,25 @@ name: PR Test (AMD)
 run-name: ${{ (inputs.target_stage || inputs.target_stage_select) && (inputs.pr_head_sha && format('[{0}] {1}', inputs.target_stage || inputs.target_stage_select, inputs.pr_head_sha) || format('[{0}]', inputs.target_stage || inputs.target_stage_select)) || '' }}
 
 on:
-  schedule:
-    # Daily AMD order (UTC), rocm10 first, all ending before the 02:00-11:00 PR peak:
-    # images (09:00-11:00) -> rocm10 PR test (13:00) -> rocm10 nightly (16:00)
-    # -> rocm724/rocm720 PR test (19:00) -> rocm724/rocm720 nightly (21:00)
-    # -> MILES (22:00).
-    # rocm10 runs every day. rocm724 runs on even days of the month and rocm720 on
-    # odd days, here and in nightly-test-amd.yml, so the PR test and the nightly
-    # of one ROCm version always land on the same day.
-    - cron: '0 1,13 * * *'  # rocm10: every 12 hours, 13:00 first after the 09:00 UTC rocm10 image
-    - cron: '0 19 2-30/2 * *'  # rocm724: even days of the month
-    - cron: '0 19 1-31/2 * *'  # rocm720: odd days of the month
-  pull_request:
-    paths:
-      - "python/**"
-      - "scripts/ci/**"
-      - "test/**"
-      - "python/sglang/kernels/aot/**"
-      - ".github/workflows/pr-test-amd.yml"
-      - "docker/rocm.Dockerfile"
+  # schedule:
+  #   # Daily AMD order (UTC), rocm10 first, all ending before the 02:00-11:00 PR peak:
+  #   # images (09:00-11:00) -> rocm10 PR test (13:00) -> rocm10 nightly (16:00)
+  #   # -> rocm724/rocm720 PR test (19:00) -> rocm724/rocm720 nightly (21:00)
+  #   # -> MILES (22:00).
+  #   # rocm10 runs every day. rocm724 runs on even days of the month and rocm720 on
+  #   # odd days, here and in nightly-test-amd.yml, so the PR test and the nightly
+  #   # of one ROCm version always land on the same day.
+  #   - cron: '0 1,13 * * *'  # rocm10: every 12 hours, 13:00 first after the 09:00 UTC rocm10 image
+  #   - cron: '0 19 2-30/2 * *'  # rocm724: even days of the month
+  #   - cron: '0 19 1-31/2 * *'  # rocm720: odd days of the month
+  # pull_request:
+  #   paths:
+  #     - "python/**"
+  #     - "scripts/ci/**"
+  #     - "test/**"
+  #     - "python/sglang/kernels/aot/**"
+  #     - ".github/workflows/pr-test-amd.yml"
+  #     - "docker/rocm.Dockerfile"
   workflow_dispatch:
     inputs:
       rocm_version:

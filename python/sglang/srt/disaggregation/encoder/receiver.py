@@ -1888,6 +1888,7 @@ class MMReceiverBase(ABC):
         # context alive for the process instead of creating a temporary context
         # whose destruction also closes its per-request socket.
         self.scheduler_context = zmq.Context()
+        self.server_args = server_args
         self.encoder_transfer_backend = get_disagg().encoder_transfer_backend
         # When ``encode_urls`` is shared with an :class:`EncoderBootstrapServer`
         # (tokenizer manager process), it grows / shrinks in place as encoders
@@ -2527,8 +2528,15 @@ class MMReceiverBase(ABC):
             on_dispatch_error(dispatch_error)
 
     def create_req(self, recv_req: TokenizedGenerateReqInput):
-        from sglang.srt.managers.schedule_batch import Req
+        from sglang.srt.managers.schedule_batch import (
+            Req,
+            apply_repetition_detection_gate,
+        )
 
+        # This path bypasses Scheduler.handle_generate_request (the encode
+        # side hands the Req straight to Req(...) below), so it needs its own
+        # intake gate rather than relying on the scheduler's.
+        apply_repetition_detection_gate(self.server_args, recv_req.sampling_params)
         req = Req(
             recv_req.rid,
             recv_req.input_text,

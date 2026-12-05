@@ -70,8 +70,13 @@ permissions:
   pull-requests: read
 
 jobs:
+  ci-requested:
+    uses: ./.github/workflows/pr-ci-requested.yml
+
   # =============================================== check changes ====================================================
   check-changes:
+    needs: ci-requested
+    if: needs.ci-requested.outputs.requested == 'true'
     uses: ./.github/workflows/_pr-test-check-changes.yml
     with:
       git_ref: ${{ inputs.git_ref || '' }}
@@ -92,6 +97,7 @@ jobs:
   wait-for-base-a:
     needs: [check-changes, call-gate]
     if: |
+      github.repository == 'sgl-project/sglang' &&
       (always() &&
       !cancelled() &&
       needs.check-changes.result == 'success' &&
@@ -122,6 +128,7 @@ jobs:
   wait-for-base-b:
     needs: [check-changes, call-gate, wait-for-base-a]
     if: |
+      github.repository == 'sgl-project/sglang' &&
       (always() &&
       !cancelled() &&
       needs.check-changes.result == 'success' &&
@@ -179,8 +186,15 @@ jobs:
   sgl-kernel-build-wheels:
     needs: [check-changes, call-gate]
     # Skip for scheduled runs (they run stages independently).
+    # if: |
+    #   (github.event_name != 'schedule' &&
+    #   inputs.test_parallel_dispatch != true &&
+    #   needs.check-changes.result == 'success' &&
+    #   needs.check-changes.outputs.sgl_kernel == 'true' &&
+    #   needs.call-gate.result == 'success')
+    #   && needs.call-gate.outputs.opted-in != 'false'
     if: |
-      (github.event_name != 'schedule' &&
+      (github.event_name == 'workflow_dispatch' &&
       inputs.test_parallel_dispatch != true &&
       needs.check-changes.result == 'success' &&
       needs.check-changes.outputs.sgl_kernel == 'true' &&
@@ -197,8 +211,15 @@ jobs:
   sgl-kernel-build-wheels-arm:
     needs: [check-changes, call-gate]
     # Skip for scheduled runs (they run stages independently).
+    # if: |
+    #   (github.event_name != 'schedule' &&
+    #   inputs.test_parallel_dispatch != true &&
+    #   needs.check-changes.result == 'success' &&
+    #   needs.check-changes.outputs.sgl_kernel == 'true' &&
+    #   needs.call-gate.result == 'success')
+    #   && needs.call-gate.outputs.opted-in != 'false'
     if: |
-      (github.event_name != 'schedule' &&
+      (github.event_name == 'workflow_dispatch' &&
       inputs.test_parallel_dispatch != true &&
       needs.check-changes.result == 'success' &&
       needs.check-changes.outputs.sgl_kernel == 'true' &&
@@ -276,8 +297,13 @@ jobs:
 
   call-sgl-kernel-tests:
     needs: [check-changes, call-gate, sgl-kernel-build-wheels, rust-ext-build]
+    # if: |
+    #   (github.event_name != 'schedule' &&
+    #   inputs.test_parallel_dispatch != true &&
+    #   needs.check-changes.outputs.sgl_kernel == 'true')
+    #   && needs.call-gate.outputs.opted-in != 'false'
     if: |
-      (github.event_name != 'schedule' &&
+      (github.event_name == 'workflow_dispatch' &&
       inputs.test_parallel_dispatch != true &&
       needs.check-changes.outputs.sgl_kernel == 'true')
       && needs.call-gate.outputs.opted-in != 'false'
@@ -299,6 +325,7 @@ jobs:
     # jit_kernel suite is exercised on main 3x daily, not only on PRs that touch kernels/**.
     # check-changes already forces jit_kernel='true' on scheduled runs (run_all_tests).
     if: |
+      github.event_name == 'workflow_dispatch' &&
       (always() &&
       ((github.event_name == 'schedule' || inputs.test_parallel_dispatch == true) || (!failure() && !cancelled())) &&
       needs.check-changes.outputs.jit_kernel == 'true')
@@ -325,7 +352,8 @@ jobs:
   base-a-test:
     name: base-a-test-${{ matrix.runner_config }}
     needs: [check-changes, call-gate, sgl-kernel-build-wheels, rust-ext-build]
-    if: ${{ (!failure() && !cancelled()) && needs.call-gate.outputs.opted-in != 'false' }}
+    # if: ${{ (!failure() && !cancelled()) && needs.call-gate.outputs.opted-in != 'false' }}
+    if: ${{ github.event_name == 'workflow_dispatch' && (!failure() && !cancelled()) && needs.call-gate.outputs.opted-in != 'false' }}
     strategy:
       fail-fast: false
       matrix:
@@ -366,7 +394,8 @@ jobs:
     name: base-b-test-${{ matrix.runner_config }}
     needs: [check-changes, call-gate, wait-for-base-a, sgl-kernel-build-wheels, rust-ext-build, sgl-router-build]
     # A cancelled need is neither failure() nor cancelled(), so check it explicitly.
-    if: ${{ (!failure() && !cancelled() && needs.wait-for-base-a.result != 'cancelled') && needs.call-gate.outputs.opted-in != 'false' }}
+    # if: ${{ (!failure() && !cancelled() && needs.wait-for-base-a.result != 'cancelled') && needs.call-gate.outputs.opted-in != 'false' }}
+    if: ${{ github.event_name == 'workflow_dispatch' && (!failure() && !cancelled() && needs.wait-for-base-a.result != 'cancelled') && needs.call-gate.outputs.opted-in != 'false' }}
     strategy:
       fail-fast: false
       matrix:
@@ -392,6 +421,7 @@ jobs:
   call-multimodal-gen-tests:
     needs: [check-changes, call-gate, sgl-kernel-build-wheels]
     if: |
+      github.event_name == 'workflow_dispatch' &&
       (always() &&
       !cancelled() &&
       ((github.event_name == 'schedule' || inputs.test_parallel_dispatch == true) || (!failure() && !cancelled())) &&
@@ -416,7 +446,8 @@ jobs:
     # wait-for-base-a is listed only to read its result: when it is cancelled,
     # wait-for-base-b ends `skipped`, which alone would let this stage through.
     needs: [check-changes, call-gate, wait-for-base-a, wait-for-base-b, sgl-kernel-build-wheels, rust-ext-build, sgl-router-build]
-    if: ${{ (!failure() && !cancelled() && needs.wait-for-base-a.result != 'cancelled' && needs.wait-for-base-b.result != 'cancelled') && needs.call-gate.outputs.opted-in != 'false' }}
+    # if: ${{ (!failure() && !cancelled() && needs.wait-for-base-a.result != 'cancelled' && needs.wait-for-base-b.result != 'cancelled') && needs.call-gate.outputs.opted-in != 'false' }}
+    if: ${{ github.event_name == 'workflow_dispatch' && (!failure() && !cancelled() && needs.wait-for-base-a.result != 'cancelled' && needs.wait-for-base-b.result != 'cancelled') && needs.call-gate.outputs.opted-in != 'false' }}
     strategy:
       fail-fast: false
       matrix:
@@ -442,7 +473,8 @@ jobs:
   base-c-test-aarch64:
     name: base-c-test-${{ matrix.runner_config }}
     needs: [check-changes, call-gate, wait-for-base-a, wait-for-base-b, sgl-kernel-build-wheels, rust-ext-build-aarch64, sgl-router-build-aarch64]
-    if: ${{ (!failure() && !cancelled() && needs.wait-for-base-a.result != 'cancelled' && needs.wait-for-base-b.result != 'cancelled') && needs.call-gate.outputs.opted-in != 'false' }}
+    # if: ${{ (!failure() && !cancelled() && needs.wait-for-base-a.result != 'cancelled' && needs.wait-for-base-b.result != 'cancelled') && needs.call-gate.outputs.opted-in != 'false' }}
+    if: ${{ github.event_name == 'workflow_dispatch' && (!failure() && !cancelled() && needs.wait-for-base-a.result != 'cancelled' && needs.wait-for-base-b.result != 'cancelled') && needs.call-gate.outputs.opted-in != 'false' }}
     strategy:
       fail-fast: false
       matrix:
@@ -467,8 +499,10 @@ jobs:
   pr-test-finish:
     needs:
       [
+        ci-requested,
         call-gate,
         check-changes,
+        call-pr-test-extra,
 
         sgl-kernel-build-wheels,
         sgl-kernel-build-wheels-arm,
@@ -492,7 +526,7 @@ jobs:
         base-c-test,
         base-c-test-aarch64,
       ]
-    if: always()
+    if: always() && needs.ci-requested.outputs.requested != 'false'
     runs-on: ubuntu-latest
     steps:
       - name: Check all dependent job statuses

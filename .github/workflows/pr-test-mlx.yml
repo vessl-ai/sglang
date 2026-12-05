@@ -26,8 +26,13 @@ concurrency:
   cancel-in-progress: true
 
 jobs:
+  ci-requested:
+    uses: ./.github/workflows/pr-ci-requested.yml
+
   # ==================== Check Changes ==================== #
   check-changes:
+    needs: ci-requested
+    if: needs.ci-requested.outputs.requested == 'true'
     runs-on: ubuntu-latest
     outputs:
       changes_exist: ${{ steps.filter.outputs.main_package == 'true'
@@ -267,6 +272,7 @@ jobs:
   pr-test-mlx-finish:
     needs:
       [
+        ci-requested,
         pr-gate,
         check-changes,
         extra-unit-test-mlx,
@@ -274,7 +280,7 @@ jobs:
         extra-unit-test-mps,
         extra-e2e-test-mps,
       ]
-    if: always() && needs.pr-gate.outputs.opted-in != 'false'
+    if: always() && needs.ci-requested.outputs.requested != 'false' && needs.pr-gate.outputs.opted-in != 'false'
     runs-on: ubuntu-latest
     steps:
       - name: Check all dependent job statuses

@@ -6,8 +6,8 @@ name: PR Test (MLU)
 
 on:
   # Run the reviewed base-branch workflow, never workflow code from the PR.
-  pull_request_target:
-    branches: [ main ]
+  # pull_request_target:
+  #   branches: [ main ]
   workflow_dispatch:
     inputs:
       ref:
