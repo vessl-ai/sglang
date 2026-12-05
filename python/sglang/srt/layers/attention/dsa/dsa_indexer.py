@@ -1,7 +1,10 @@
 from __future__ import annotations
 
 import contextlib
+import datetime
+import json
 import logging
+import os
 from typing import TYPE_CHECKING, Any, Dict, List, NamedTuple, Optional, Tuple, Union
 
 import torch
@@ -188,6 +191,321 @@ DUAL_STREAM_TOKEN_THRESHOLD = 1024 if _is_cuda else 0
 # decode rows up to which the merged [wk | weights_proj] GEMM uses tiny_gemm
 # (cuBLAS beyond: same at 32 rows, faster at 48+ on B300)
 _MERGED_K_GATE_MAX_M = 16
+
+# --- hc INF-958 top-k compare (begin) ---
+# Diagnostic, off unless SGLANG_HC_TOPK_COMPARE_DIR names a directory. Each
+# rank appends JSON lines to <dir>/rank<r>.jsonl: per forward, which prefill
+# top-k path (sampled-threshold lite top-k or the dense DeepGEMM path) each DSA
+# layer took; on chosen layers that took the lite path, the keys it selected
+# checked against DeepGEMM logits of sampled rows (test_fp8_indexer_topk's rule).
+HC_TOPK_COMPARE_DIR_ENV = "SGLANG_HC_TOPK_COMPARE_DIR"
+HC_TOPK_COMPARE_LAYERS_ENV = "SGLANG_HC_TOPK_COMPARE_LAYERS"
+HC_TOPK_TOL_REL = 1e-5  # of the row's max |finite logit|, as in the kernel test
+HC_TOPK_TAIL_ROWS = 32
+HC_TOPK_SPREAD_ROWS = 32
+HC_TOPK_CHUNK_ROWS = 16
+
+
+def hc_sample_rows(num_rows: int) -> List[int]:
+    """The last HC_TOPK_TAIL_ROWS rows and HC_TOPK_SPREAD_ROWS rows evenly spaced
+    over the rest; every row when there are at most their sum."""
+    if num_rows <= HC_TOPK_TAIL_ROWS + HC_TOPK_SPREAD_ROWS:
+        return list(range(num_rows))
+    head = num_rows - HC_TOPK_TAIL_ROWS
+    spread = [i * head // HC_TOPK_SPREAD_ROWS for i in range(HC_TOPK_SPREAD_ROWS)]
+    return spread + list(range(head, num_rows))
+
+
+def hc_topk_check(
+    logits: torch.Tensor,
+    selected: torch.Tensor,
+    ks: torch.Tensor,
+    ke: torch.Tensor,
+    topk: int,
+) -> Tuple[torch.Tensor, torch.Tensor, torch.Tensor]:
+    """Checks selected keys against reference logits, per row.
+
+    ``logits`` fp32 ``[rows, keys]`` (-inf outside ``[ks, ke)``), ``selected``
+    int ``[rows, topk]`` absolute key indices with -1 past
+    ``n = min(topk, ke - ks)``. A row violates when a slot below ``n`` is
+    outside ``[ks, ke)``, a slot at or past ``n`` is not -1, a key repeats, a
+    selected key's logit is below the n-th largest minus ``tol``, or a key above
+    the n-th largest plus ``tol`` is not selected, with ``tol`` = 1e-5 x the
+    row's max |finite logit|. Returns per row: violating (bool), the number of
+    selected keys outside the exact top-n (int64), and the largest distance from
+    the n-th logit of a key in either set but not both, over ``tol`` (fp32, 0
+    when the sets match)."""
+    rows, keys = logits.shape
+    device = logits.device
+    sel = selected.long()
+    ks = ks.long()[:, None]
+    ke = ke.long()[:, None]
+    n = (ke - ks).clamp(min=0, max=topk)
+    slot = torch.arange(topk, device=device)[None, :]
+    valid = slot < n
+    inside = (sel >= ks) & (sel < ke)
+    bad = (valid & ~inside).any(1) | (~valid & (sel != -1)).any(1)
+    srt = torch.where(valid, sel, torch.full_like(sel, -1)).sort(dim=1).values
+    bad |= ((srt[:, 1:] == srt[:, :-1]) & (srt[:, 1:] >= 0)).any(1)
+
+    finite = torch.isfinite(logits)
+    tol = HC_TOPK_TOL_REL * logits.masked_fill(~finite, 0).abs().amax(1, keepdim=True)
+    k = min(topk, keys)
+    ref_vals, ref_idx = logits.topk(k, dim=1)
+    if k < topk:
+        pad = topk - k
+        ref_vals = torch.cat([ref_vals, ref_vals.new_full((rows, pad), -float("inf"))], 1)
+        ref_idx = torch.cat([ref_idx, ref_idx.new_zeros((rows, pad))], 1)
+    kth = ref_vals.gather(1, (n - 1).clamp(min=0))
+    sel_ok = valid & inside
+    safe = torch.where(sel_ok, sel, torch.zeros_like(sel))
+    got = torch.where(
+        sel_ok,
+        logits.gather(1, safe),
+        torch.full(sel.shape, float("inf"), dtype=logits.dtype, device=device),
+    )
+    bad |= ((got < kth - tol) & sel_ok).any(1)
+    above = (finite & (logits > kth + tol)).sum(1)
+    bad |= ((got > kth + tol) & sel_ok).sum(1) != above
+    has_keys = n[:, 0] > 0
+
+    ref_in = valid & has_keys[:, None]
+    ref_safe = torch.where(ref_in, ref_idx, torch.zeros_like(ref_idx))
+    # Membership by counting: masked-out slots add 0 at key 0 instead of overwriting it.
+    ref_mask = torch.zeros((rows, keys), dtype=torch.int32, device=device)
+    ref_mask.scatter_add_(1, ref_safe, ref_in.int())
+    sel_mask = torch.zeros((rows, keys), dtype=torch.int32, device=device)
+    sel_mask.scatter_add_(1, safe, sel_ok.int())
+    sel_out = sel_ok & (ref_mask.gather(1, safe) == 0)
+    ref_out = ref_in & (sel_mask.gather(1, ref_safe) == 0)
+    swapped = sel_out.sum(1)
+    zero = torch.zeros_like(got)
+    gap = torch.maximum(
+        torch.where(sel_out, (got - kth).abs(), zero).amax(1),
+        torch.where(ref_out, (ref_vals - kth).abs(), zero).amax(1),
+    )
+    gap_over_tol = gap / tol[:, 0].clamp(min=torch.finfo(torch.float32).tiny)
+    return bad, swapped, gap_over_tol
+
+
+def _hc_finite_or_none(x: float) -> Optional[float]:
+    return x if x == x and abs(x) != float("inf") else None
+
+
+class _HcForward:
+    __slots__ = ("seq", "key", "last_layer", "max_seq_len", "extend_rows", "num_keys", "lite", "dense", "rids")
+
+    def __init__(self, seq: int, key: int, rids: List[str]):
+        self.seq, self.key, self.rids = seq, key, rids
+        self.last_layer = -1
+        self.max_seq_len = self.extend_rows = self.num_keys = 0
+        self.lite = self.dense = 0
+
+
+class HcTopkCompare:
+    """Per-process recorder; built once at import from the environment."""
+
+    def __init__(self, directory: str, layers_env: Optional[str], lite_env: Optional[str]):
+        self.directory = directory
+        self.layers_env = layers_env
+        self.lite_env = lite_env
+        self.dsa_layers: List[int] = []  # layer ids of the Indexers built in this process
+        self.compare_layers: Optional[frozenset] = None
+        self.last_dsa_layer: Optional[int] = None
+        self.index_topk: Optional[int] = None
+        self.stopped = False
+        self._file = None
+        self._seq = 0
+        self._fwd: Optional[_HcForward] = None
+        self._fwd_info = (0, 0, 0)  # forward_seq, max_seq_len, num_keys of the last call
+
+    @classmethod
+    def from_env(cls) -> Optional["HcTopkCompare"]:
+        directory = os.environ.get(HC_TOPK_COMPARE_DIR_ENV)
+        if not directory:
+            return None
+        return cls(
+            directory,
+            os.environ.get(HC_TOPK_COMPARE_LAYERS_ENV),
+            os.environ.get("SGLANG_OPT_USE_PREFILL_LITE_TOPK"),
+        )
+
+    def register_layer(self, layer_id: int) -> None:
+        self.dsa_layers.append(layer_id)
+
+    def _resolve_compare_layers(self) -> frozenset:
+        if self.layers_env:
+            return frozenset(int(x) for x in self.layers_env.replace(",", " ").split())
+        layers = sorted(set(self.dsa_layers))
+        if not layers:
+            return frozenset()
+        return frozenset((layers[0], layers[len(layers) // 2], layers[-1]))
+
+    @staticmethod
+    def _rank() -> Tuple[int, int]:
+        try:
+            from sglang.srt.distributed import (
+                get_tensor_model_parallel_rank,
+                get_tensor_model_parallel_world_size,
+            )
+
+            return get_tensor_model_parallel_rank(), get_tensor_model_parallel_world_size()
+        except Exception:
+            return 0, 1
+
+    def _write(self, record: dict) -> None:
+        if self.stopped:
+            return
+        try:
+            if self._file is None:
+                rank, tp_size = self._rank()
+                os.makedirs(self.directory, exist_ok=True)
+                path = os.path.join(self.directory, f"rank{rank}.jsonl")
+                self._file = open(path, "a", encoding="utf-8")
+                self._file.write(json.dumps({
+                    "kind": "meta",
+                    "rank": rank,
+                    "tp_size": tp_size,
+                    "index_topk": self.index_topk,
+                    "dsa_layers": sorted(set(self.dsa_layers)),
+                    "compare_layers": sorted(self.compare_layers or ()),
+                    "lite_env": self.lite_env,
+                }) + "\n")
+                logger.info("%s applied: prefill top-k paths of rank %d go to %s", HC_TOPK_COMPARE_DIR_ENV, rank, path)
+            self._file.write(json.dumps(record) + "\n")
+            self._file.flush()
+        except Exception as exc:
+            self.stopped = True
+            logger.warning("%s: recording stopped: %r", HC_TOPK_COMPARE_DIR_ENV, exc)
+
+    @staticmethod
+    def _now() -> str:
+        return datetime.datetime.now(datetime.timezone.utc).isoformat(timespec="milliseconds")
+
+    def _flush_forward(self) -> None:
+        f, self._fwd = self._fwd, None
+        if f is None:
+            return
+        self._write({
+            "kind": "forward",
+            "t": self._now(),
+            "forward_seq": f.seq,
+            "max_seq_len": f.max_seq_len,
+            "extend_rows": f.extend_rows,
+            "num_keys": f.num_keys,
+            "lite_calls": f.lite,
+            "dense_calls": f.dense,
+            "rids": f.rids,
+        })
+
+    def on_call(self, forward_batch, layer_id: int, lite: bool, max_seq_len: int,
+                q_offset: int, k_offset: int, index_topk: int) -> bool:
+        """Counts one EXTEND top-k call; True when this call should be compared."""
+        if self.stopped or get_is_capture_mode():
+            return False
+        if self.compare_layers is None:
+            self.compare_layers = self._resolve_compare_layers()
+            self.last_dsa_layer = max(self.dsa_layers) if self.dsa_layers else None
+            self.index_topk = index_topk
+        key = id(forward_batch)
+        f = self._fwd
+        if f is not None and (f.key != key or layer_id <= f.last_layer):
+            self._flush_forward()
+            f = None
+        if f is None:
+            self._seq += 1
+            f = self._fwd = _HcForward(self._seq, key, list(getattr(forward_batch, "rids", None) or []))
+        f.last_layer = layer_id
+        f.max_seq_len = max(f.max_seq_len, int(max_seq_len))
+        f.extend_rows = max(f.extend_rows, int(q_offset))
+        f.num_keys = max(f.num_keys, int(k_offset))
+        if lite:
+            f.lite += 1
+        else:
+            f.dense += 1
+        compare = lite and layer_id in self.compare_layers
+        self._fwd_info = (f.seq, int(max_seq_len), int(k_offset))
+        if layer_id == self.last_dsa_layer:
+            self._flush_forward()
+        return compare
+
+    def compare(self, indexer, layer_id: int, q_fp8, weights, k_fp8, k_scale,
+                ks, ke, metadata, out: torch.Tensor) -> None:
+        """``out`` is the lite path's top-k rows of this call (read only)."""
+        seq, max_seq_len, k_offset = self._fwd_info
+        rows_list = hc_sample_rows(out.shape[0])
+        if not rows_list:
+            return
+        try:
+            paged = metadata.topk_transform_method == TopkTransformMethod.PAGED
+            rows = torch.tensor(rows_list, dtype=torch.long, device=out.device)
+            q, w = q_fp8[rows], weights[rows]
+            ks_r, ke_r = ks[rows], ke[rows]
+            mismatch = None
+            if paged:
+                # The output went through the page table, which does not invert:
+                # select the sampled rows again (the kernel works per row), map
+                # them the same way, and count rows whose keys differ from the output.
+                raw = fp8_indexer_topk(q, w, k_fp8, k_scale, ks_r, ke_r, indexer.index_topk)
+                mapped = raw.clone()
+                topk_page_table_transform_(
+                    mapped,
+                    metadata.get_page_table_64(),
+                    metadata.get_token_to_batch_idx()[rows],
+                    metadata.attn_metadata.page_size,
+                )
+                mismatch = (mapped.sort(dim=1).values != out[rows].sort(dim=1).values).any(1).sum()
+                raw = raw.long()
+            else:
+                raw = out[rows].long()
+                offsets = metadata.attn_metadata.topk_indices_offset
+                if offsets is not None:
+                    raw = torch.where(raw >= 0, raw - offsets[rows].long()[:, None], raw)
+            selected = torch.where(raw >= 0, raw + ks_r.long()[:, None], raw)
+            q_pad, w_pad, _ = indexer._pad_heads_for_deep_gemm(q, w)
+            parts = []
+            # A few rows at a time: logits and key masks are [rows, keys].
+            for lo in range(0, len(rows_list), HC_TOPK_CHUNK_ROWS):
+                hi = lo + HC_TOPK_CHUNK_ROWS
+                logits = resolve_fp8_mqa_logits_fn()(
+                    q_pad[lo:hi], (k_fp8, k_scale), w_pad[lo:hi], ks_r[lo:hi], ke_r[lo:hi],
+                    clean_logits=True,
+                ).float()
+                parts.append(hc_topk_check(
+                    logits, selected[lo:hi], ks_r[lo:hi], ke_r[lo:hi], indexer.index_topk
+                ))
+                del logits
+            bad, swapped, gap = (torch.cat(x) for x in zip(*parts))
+            stats = torch.stack([
+                bad.sum().float(),
+                (swapped > 0).sum().float(),
+                swapped.max().float(),
+                gap.max().float(),
+                (mismatch if mismatch is not None else bad.new_zeros(())).float(),
+            ]).tolist()
+        except Exception as exc:
+            self.compare_layers = frozenset()
+            logger.warning("%s: compare failed, no more compares: %r", HC_TOPK_COMPARE_DIR_ENV, exc)
+            return
+        self._write({
+            "kind": "compare",
+            "t": self._now(),
+            "forward_seq": seq,
+            "layer": layer_id,
+            "rows_checked": len(rows_list),
+            "rows_violating": int(stats[0]),
+            "rows_swapped": int(stats[1]),
+            "swapped_max": int(stats[2]),
+            "max_gap_over_tol": _hc_finite_or_none(stats[3]),
+            "num_keys": k_offset,
+            "max_seq_len": max_seq_len,
+            # PAGED only: rows whose re-selected keys, page-mapped, differ from the output.
+            "rows_output_mismatch": int(stats[4]) if paged else None,
+        })
+
+
+_HC_TOPK_COMPARE: Optional[HcTopkCompare] = HcTopkCompare.from_env()
+# --- hc INF-958 top-k compare (end) ---
 
 
 class _IndexerTpSplit(NamedTuple):
@@ -498,6 +816,8 @@ class Indexer(DSANPUIndexerMixin, BaseFusedOp):
             and self.num_init_tokens == 0
             and self.num_local_tokens == 0
         )
+        if _HC_TOPK_COMPARE is not None:
+            _HC_TOPK_COMPARE.register_layer(layer_id)
         if dsa_shards_index_k() and (self.num_init_tokens or self.num_local_tokens):
             raise ValueError(
                 "DSA with --dcp-size > 1 does not support index_init_tokens / "
@@ -1994,12 +2314,16 @@ class Indexer(DSANPUIndexerMixin, BaseFusedOp):
         k_offset = kv_fp8.num_keys if self.fp4_index_k else k_fp8.shape[0]
         # Short contexts keep the dense path: with fewer than ~8 x topk keys the sampled filter keeps most keys
         # and loses to DeepGEMM logits + top-k (measured on B200 / B300).
-        if (
+        use_lite = (
             self.use_prefill_lite_topk
             and max_seq_len >= 8 * self.index_topk
             and isinstance(metadata, DSAIndexerMetadata)
             and not metadata.force_unfused_topk
-        ):
+        )
+        hc_compare = _HC_TOPK_COMPARE is not None and _HC_TOPK_COMPARE.on_call(
+            forward_batch, layer_id, use_lite, max_seq_len, q_offset, k_offset, self.index_topk
+        )
+        if use_lite:
             self._prefill_lite_topk(
                 q_fp8[:q_offset],
                 weights[:q_offset],
@@ -2010,6 +2334,11 @@ class Indexer(DSANPUIndexerMixin, BaseFusedOp):
                 metadata,
                 topk_result[:q_offset],
             )
+            if hc_compare:
+                _HC_TOPK_COMPARE.compare(
+                    self, layer_id, q_fp8[:q_offset], weights[:q_offset],
+                    k_fp8, k_scale, ks, ke, metadata, topk_result[:q_offset],
+                )  # fmt: skip
             return topk_result
         # Every DCP rank holds the whole index K: score 1/W of the rows each, then
         # all-gather the top-k.
