@@ -456,6 +456,7 @@ class TestMooncakeEarlySend(CustomTestCase):
             check_status=lambda room: KVPoll.WaitingForInput,
             transfer_infos={1: {"127.0.0.1:80": object()}},
             transfer_queues=[queue],
+            transfer_shard_by_room=False,
         )
         indices_ready = MagicMock()
         MooncakeKVManager.add_transfer_request(
