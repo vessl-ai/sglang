@@ -14,6 +14,7 @@ from sglang.srt.disaggregation.base.conn import StateType
 from sglang.srt.disaggregation.checksum import (
     KvChecksumComputer,
     KvChunkDiag,
+    adler32_combine,
     is_health_check_req,
     per_state_indices_for_request,
 )
@@ -314,6 +315,7 @@ def _fake_prefill_computer():
         state_indices_for_request=lambda *args, **kwargs: None,
         per_state_indices=False,
         chunk_diag=None,
+        chunk_expected=False,
     )
 
 
@@ -877,6 +879,7 @@ class _DiagPrefillScheduler(SchedulerDisaggregationPrefillMixin):
             state_indices_for_request=lambda *args, **kwargs: None,
             per_state_indices=False,
             chunk_diag=diag,
+            chunk_expected=False,
         )
         self.disagg_metadata_buffers = SimpleNamespace(
             set_kv_checksum=Mock(), set_buf=Mock()
@@ -1088,6 +1091,257 @@ class TestKvChunkDiag(unittest.TestCase):
 
 
 _SENTINEL = object()
+
+
+class TestAdler32Combine(unittest.TestCase):
+    def test_matches_adler32_of_the_concatenation(self):
+        rng = random.Random(0)
+        for left_len, right_len in ((0, 0), (0, 5), (5, 0), (1, 1), (70000, 3)):
+            left = bytes(rng.randrange(256) for _ in range(left_len))
+            right = bytes(rng.randrange(256) for _ in range(right_len))
+            with self.subTest(left_len=left_len, right_len=right_len):
+                self.assertEqual(
+                    adler32_combine(zlib.adler32(left), zlib.adler32(right), right_len),
+                    zlib.adler32(left + right),
+                )
+
+
+class _ChunkSender:
+    """Counts pages like CommonKVSender; `skip` names chunks it never sends."""
+
+    supports_host_tensor_indices = False
+
+    def __init__(self, skip=()):
+        self.calls, self.skip = 0, set(skip)
+
+    def get_max_transfer_tokens(self):
+        return None
+
+    def should_send_kv_chunk(self, num_pages, is_last):
+        self.calls += 1
+        return self.calls - 1 not in self.skip
+
+    def send(self, page_indices, state_indices, num_kv_tokens=None):
+        pass
+
+
+class _ChunkPrefillScheduler(SchedulerDisaggregationPrefillMixin):
+    def __init__(self, computer, req_to_token, pool, mamba_slots):
+        self.kv_checksum_computer = computer
+        self.disagg_metadata_buffers = SimpleNamespace(
+            set_kv_checksum=Mock(), set_buf=Mock()
+        )
+        self.disagg_prefill_bootstrap_queue = SimpleNamespace(
+            kv_checksum_signature=0x1234,
+            kv_manager=SimpleNamespace(kv_args=SimpleNamespace(state_types=[])),
+        )
+        self.token_to_kv_pool_allocator = SimpleNamespace(
+            page_size=_DIAG_PS,
+            translate_kv_indices_for_transfer=lambda x: x,
+            get_kvcache=lambda: pool,
+        )
+        self.req_to_token_pool = SimpleNamespace(
+            req_to_token=req_to_token,
+            req_index_to_mamba_index_mapping=mamba_slots,
+        )
+        self.enable_staging = False
+        self.disagg_prefill_pending_chunk_rids = set()
+
+
+class TestChunkExpected(unittest.TestCase):
+    """SGLANG_KV_CHECKSUM_CHUNK_EXPECTED. One request of 21 tokens: logical
+    pages 0..5, the last holding 1 token and 3 unused rows, sent in chunks
+    [0, 8), [8, 16), [16, 21), plus one mamba-like state slot. Decode holds
+    the same contents at other pages and another slot; its digest is the
+    general KV of each buffer over its pages, then the state bytes."""
+
+    TOKENS = 21
+    PREFILL_PAGES = [7, 3, 9, 1, 12, 5]
+    DECODE_PAGES = [2, 4, 6, 8, 10, 11]
+    PREFILL_SLOT, DECODE_SLOT = 1, 2
+
+    def setUp(self):
+        self.prefill = _DiagPool(num_pages=16, seed=1)
+        self.decode = _DiagPool(num_pages=16, seed=2)
+        gen = torch.Generator().manual_seed(3)
+        self.prefill_state = torch.randint(0, 256, (4, 24), generator=gen).to(
+            torch.uint8
+        )
+        self.decode_state = torch.randint(0, 256, (4, 24), generator=gen).to(
+            torch.uint8
+        )
+        for src, dst in zip(self.PREFILL_PAGES, self.DECODE_PAGES):
+            self.prefill.copy_page_to(self.decode, src, dst)
+        self.decode_state[self.DECODE_SLOT] = self.prefill_state[self.PREFILL_SLOT]
+        self.req_to_token = TestKvChunkDiag._row(self.PREFILL_PAGES)
+        self.req = _make_req(0, self.TOKENS)
+        self.req.start_send_idx = 0
+        patcher = patch(
+            "sglang.srt.disaggregation.checksum.adler32_strided_checksum",
+            Mock(side_effect=_ref_items_adler32),
+        )
+        self.adler = patcher.start()
+        self.addCleanup(patcher.stop)
+
+    def _computer(self, chunk_expected=True):
+        with envs.SGLANG_KV_CHECKSUM_CHUNK_EXPECTED.override(chunk_expected):
+            computer = KvChecksumComputer(
+                torch.device("cpu"),
+                kv_data_ptrs=[b.data_ptr() for b in self.prefill.buffers],
+                kv_item_lens=[b.shape[1] for b in self.prefill.buffers],
+                state_data_ptrs=[self.prefill_state.data_ptr()],
+                state_item_lens=[self.prefill_state.shape[1]],
+            )
+        if not chunk_expected:
+            # compute() on CPU tensors: the same bytes, without the CUDA asserts.
+            def compute(kv_pages, state):
+                n = len(self.prefill.buffers)
+                return _ref_items_adler32(
+                    computer._kv_data_ptrs + computer._state_data_ptrs,
+                    computer._kv_item_lens + computer._state_item_lens,
+                    [kv_pages] * n + [state],
+                )
+
+            computer.compute = compute
+        return computer
+
+    def _send(self, computer, before_last=None, skip=()) -> int:
+        pool = Mock(spec=HybridLinearKVPool)
+        sched = _ChunkPrefillScheduler(
+            computer,
+            self.req_to_token,
+            pool,
+            torch.tensor([self.PREFILL_SLOT]),
+        )
+        self.req.disagg_kv_sender = _ChunkSender(skip)
+        sched.send_kv_chunk(self.req, last_chunk=False, end_idx=8)
+        sched.send_kv_chunk(self.req, last_chunk=False, end_idx=16)
+        if before_last is not None:
+            before_last()
+        sched.send_kv_chunk(self.req, last_chunk=True)
+        ((_, digest, signature), _) = (
+            sched.disagg_metadata_buffers.set_kv_checksum.call_args
+        )
+        self.assertEqual(signature, 0x1234)
+        return digest
+
+    def _decode_digest(self) -> int:
+        bufs = self.decode.buffers
+        pages = torch.tensor(self.DECODE_PAGES)
+        return _ref_items_adler32(
+            [b.data_ptr() for b in bufs] + [self.decode_state.data_ptr()],
+            [b.shape[1] for b in bufs] + [self.decode_state.shape[1]],
+            [pages] * len(bufs) + [torch.tensor([self.DECODE_SLOT])],
+        )
+
+    def _replace_page(self):
+        # Logical page 1 (in chunk 0) now points at page 14, other contents.
+        self.req_to_token[0, 4:8] = TestKvChunkDiag._row([14])[0]
+
+    def test_received_as_sent_passes_and_changed_bytes_fail(self):
+        for name, before_last in (
+            ("pages unchanged", None),
+            ("page replaced between send and last chunk", self._replace_page),
+        ):
+            with self.subTest(name):
+                self.setUp()
+                expected = self._send(self._computer(), before_last)
+                self.assertEqual(expected, self._decode_digest())
+                corruptions = {
+                    "held row": self.decode.row(0, self.DECODE_PAGES[1], 2),
+                    "held row, last page": self.decode.row(2, self.DECODE_PAGES[5], 0),
+                    "state byte": self.decode_state[self.DECODE_SLOT, 5:6],
+                }
+                for what, cell in corruptions.items():
+                    with self.subTest(what):
+                        cell[0] ^= 0xFF
+                        self.assertNotEqual(expected, self._decode_digest())
+                        cell[0] ^= 0xFF
+
+    def test_page_replacement_alarmed_before_and_passes_now(self):
+        old = self._send(self._computer(chunk_expected=False), self._replace_page)
+        self.assertNotEqual(old, self._decode_digest())
+        self.setUp()
+        new = self._send(self._computer(), self._replace_page)
+        self.assertEqual(new, self._decode_digest())
+
+    def test_a_missing_chunk_never_passes(self):
+        for name, before_last in (
+            ("pages unchanged", None),
+            ("page replaced between send and last chunk", self._replace_page),
+        ):
+            with self.subTest(name):
+                self.setUp()
+                # Decode never received chunk 1: its pages keep their contents.
+                self.decode = _DiagPool(num_pages=16, seed=2)
+                for i in (0, 1, 4, 5):
+                    self.prefill.copy_page_to(
+                        self.decode, self.PREFILL_PAGES[i], self.DECODE_PAGES[i]
+                    )
+                self.assertNotEqual(
+                    self._send(self._computer(), before_last), self._decode_digest()
+                )
+
+    def test_with_per_state_indices_equals_compute_over_the_same_pages(self):
+        cell = _HybridDsaCell()
+        with (
+            envs.SGLANG_KV_CHECKSUM_PER_STATE_INDICES.override(True),
+            envs.SGLANG_KV_CHECKSUM_CHUNK_EXPECTED.override(True),
+        ):
+            computer = cell.computer()
+        row = cell.scheduler.req_to_token_pool.req_to_token[1]
+        states = cell.states(515)
+        req = SimpleNamespace()
+        computer.record_chunk(req, 0, 256, row[0:256], cell.page_size)
+        computer.record_chunk(req, 256, 515, row[256:515], cell.page_size)
+        kv_sum = computer.kv_sum_of_chunks(req.kv_checksum_chunks, 0, 515)
+        items = computer._per_state_items(torch.tensor([2, 0, 3]), states)
+        self.assertEqual(
+            computer.compute_with_kv_sum(kv_sum, states),
+            _ref_items_adler32(*zip(*[item[1:] for item in items])),
+        )
+        self.assertEqual(kv_sum[1], 3 * 64)
+
+    def test_a_chunk_never_handed_to_the_sender_is_logged_and_fails(self):
+        with self.assertLogs(_DIAG_LOGGER, level="WARNING") as logs:
+            expected = self._send(self._computer(), skip={1})
+        self.assertEqual(
+            [r.getMessage() for r in logs.records],
+            ["KV checksum chunks 0:8,16:21 do not tile 0:21"],
+        )
+        self.assertNotEqual(expected, self._decode_digest())
+
+    def test_suffix_after_decode_cached_prefix(self):
+        self.req = _make_req(0, self.TOKENS, start_idx=8)
+        self.req.start_send_idx = 8
+        computer = self._computer()
+        pool = Mock(spec=HybridLinearKVPool)
+        sched = _ChunkPrefillScheduler(
+            computer, self.req_to_token, pool, torch.tensor([self.PREFILL_SLOT])
+        )
+        self.req.disagg_kv_sender = _ChunkSender()
+        sched.send_kv_chunk(self.req, last_chunk=False, end_idx=16)
+        sched.send_kv_chunk(self.req, last_chunk=True)
+        ((_, expected, _), _) = sched.disagg_metadata_buffers.set_kv_checksum.call_args
+        self.DECODE_PAGES = self.DECODE_PAGES[2:]
+        self.assertEqual(expected, self._decode_digest())
+
+    def test_switch_off_adds_no_reads_or_lines(self):
+        logger = "sglang.srt.disaggregation.checksum"
+        computer = self._computer(chunk_expected=False)
+        pool = Mock(spec=HybridLinearKVPool)
+        sched = _ChunkPrefillScheduler(
+            computer, self.req_to_token, pool, torch.tensor([self.PREFILL_SLOT])
+        )
+        self.req.disagg_kv_sender = _ChunkSender()
+        with self.assertNoLogs(logger, level="INFO"):
+            sched.send_kv_chunk(self.req, last_chunk=False, end_idx=8)
+            sched.send_kv_chunk(self.req, last_chunk=False, end_idx=16)
+        self.adler.assert_not_called()
+        self.assertFalse(hasattr(self.req, "kv_checksum_chunks"))
+        with self.assertLogs(logger, level="INFO") as logs:
+            self._computer()
+        self.assertEqual(logs.output, [f"INFO:{logger}:kv checksum: per-chunk expected"])
 
 
 if __name__ == "__main__":
