@@ -34,6 +34,7 @@ from sglang.srt.disaggregation.base import KVPoll
 from sglang.srt.disaggregation.base.conn import StateType
 from sglang.srt.disaggregation.checksum import (
     KvChecksumComputer,
+    KvChunkDiag,
     is_health_check_req,
     page_indices_for_request,
 )
@@ -251,6 +252,13 @@ class PrefillBootstrapQueue:
                 state_item_lens=kv_args.state_item_lens,
                 state_types=kv_args.state_types,
             )
+            diag = KvChunkDiag.from_kv_args(
+                kv_args,
+                device=torch.device(f"cuda:{get_device().gpu_id}"),
+                page_size=self.scheduler.token_to_kv_pool_allocator.page_size,
+            )
+            self.scheduler.kv_checksum_computer.chunk_diag = diag
+            self.kv_manager.kv_chunk_diag = diag
         else:
             self.scheduler.kv_checksum_computer = None
 
@@ -1534,6 +1542,13 @@ class SchedulerDisaggregationPrefillMixin:
                     )
             self.disagg_metadata_buffers.set_kv_checksum(req, digest, signature)
         self._send_kv_chunk(req, last_chunk=last_chunk, end_idx=end_idx)
+        if (
+            last_chunk
+            and computer is not None
+            and not is_health_check_req(req)
+            and computer.chunk_diag is not None
+        ):
+            computer.chunk_diag.log_final(self, req)
 
     def _send_kv_chunk(
         self: Scheduler,
@@ -1774,6 +1789,9 @@ class SchedulerDisaggregationPrefillMixin:
             segment_is_last = last_chunk and is_final_segment
             if not sender.should_send_kv_chunk(len(page_indices), segment_is_last):
                 continue
+            computer = self.kv_checksum_computer
+            if computer is not None and computer.chunk_diag is not None:
+                computer.chunk_diag.record_sent(req, seg_start, seg_end, kv_indices)
             send_state_indices = state_indices if segment_is_last else None
             if indices_event is not None:
                 sender.send(

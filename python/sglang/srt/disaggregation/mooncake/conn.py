@@ -2561,6 +2561,19 @@ class MooncakeKVManager(StagingManagerMixin, CommonKVManager):
                         self._maybe_ack_drained_abort(kv_chunk.room)
                     continue
 
+                # Set by the prefill bootstrap queue when
+                # SGLANG_KV_CHECKSUM_CHUNK_DIAG is on with the KV checksum.
+                diag = getattr(self, "kv_chunk_diag", None)
+                if diag is not None and not kv_chunk.diag_logged:
+                    kv_chunk.diag_logged = True
+                    diag.log_worker(
+                        kv_chunk.room,
+                        kv_chunk.index_slice,
+                        kv_chunk.prefill_kv_indices,
+                        kv_chunk.num_kv_tokens,
+                        kv_chunk.is_last_chunk,
+                    )
+
                 if (
                     self.enable_staging
                     and staging_strategy is None

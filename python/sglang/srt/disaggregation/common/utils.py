@@ -35,6 +35,9 @@ class TransferKVChunk:
     wait_event: Optional[object] = None
     # Must complete before reading asynchronously copied host indices.
     indices_event: Optional[object] = None
+    # SGLANG_KV_CHECKSUM_CHUNK_DIAG: set once the worker logged this chunk, so
+    # a staging re-enqueue does not log it again.
+    diag_logged: bool = False
 
 
 def pack_list_of_buffers(buffers: List[bytes]) -> bytes:
