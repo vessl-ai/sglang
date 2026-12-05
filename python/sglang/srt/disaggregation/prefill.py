@@ -1528,7 +1528,28 @@ class SchedulerDisaggregationPrefillMixin:
                 state_indices = computer.state_indices_for_request(
                     self, req, end_idx, start_idx=start_idx
                 )
-                digest = computer.compute(page_indices_gpu, state_indices)
+                kv_sum = None
+                if computer.chunk_expected:
+                    # The rest of the range is what _send_kv_chunk below hands
+                    # the sender, at the pages the request holds now.
+                    if end_idx > req.start_send_idx:
+                        computer.record_chunk(
+                            req,
+                            req.start_send_idx,
+                            end_idx,
+                            self.token_to_kv_pool_allocator.translate_kv_indices_for_transfer(
+                                self.req_to_token_pool.req_to_token[
+                                    req.kv.req_pool_idx, req.start_send_idx : end_idx
+                                ]
+                            ),
+                            self.token_to_kv_pool_allocator.page_size,
+                        )
+                    chunks = getattr(req, "kv_checksum_chunks", None) or []
+                    req.kv_checksum_chunks = None
+                    kv_sum = computer.kv_sum_of_chunks(chunks, start_idx, end_idx)
+                    digest = computer.compute_with_kv_sum(kv_sum, state_indices)
+                else:
+                    digest = computer.compute(page_indices_gpu, state_indices)
                 signature = self.disagg_prefill_bootstrap_queue.kv_checksum_signature
                 if computer.per_state_indices:
                     # Prefill cannot see a mismatch, so log every request for
@@ -1538,7 +1559,7 @@ class SchedulerDisaggregationPrefillMixin:
                         req.rid,
                         req.bootstrap_room,
                         digest,
-                        computer.describe(page_indices_gpu, state_indices),
+                        computer.describe(page_indices_gpu, state_indices, kv_sum),
                     )
             self.disagg_metadata_buffers.set_kv_checksum(req, digest, signature)
         self._send_kv_chunk(req, last_chunk=last_chunk, end_idx=end_idx)
@@ -1792,6 +1813,21 @@ class SchedulerDisaggregationPrefillMixin:
             computer = self.kv_checksum_computer
             if computer is not None and computer.chunk_diag is not None:
                 computer.chunk_diag.record_sent(req, seg_start, seg_end, kv_indices)
+            if (
+                computer is not None
+                and computer.chunk_expected
+                and not last_chunk
+                and not is_health_check_req(req)
+            ):
+                # send_kv_chunk records the last chunk before setting the digest.
+                computer.record_chunk(
+                    req,
+                    seg_start,
+                    seg_end,
+                    kv_indices,
+                    page_size,
+                    getattr(sender, "_early_send_wait_event", None),
+                )
             send_state_indices = state_indices if segment_is_last else None
             if indices_event is not None:
                 sender.send(
@@ -1840,6 +1876,7 @@ class SchedulerDisaggregationPrefillMixin:
         req.reset_for_retract()
         req.output_ids = array("q")
         req.start_send_idx = 0
+        req.kv_checksum_chunks = None
         self.clear_pending_chunk_send(req)  # re-sends from scratch
         req.tmp_end_idx = -1
         req.disagg_decode_prefix_len = 0
