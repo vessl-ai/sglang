@@ -1,11 +1,15 @@
 from __future__ import annotations
 
-from typing import List, Optional, Sequence
+import logging
+from typing import List, NamedTuple, Optional, Sequence
 
 import torch
 
 from sglang.kernels.ops.memory.adler32 import adler32_strided_checksum
 from sglang.srt.constants import HEALTH_CHECK_RID_PREFIX
+from sglang.srt.disaggregation.base.conn import StateType
+from sglang.srt.disaggregation.utils import get_dsa_tail_state_indices
+from sglang.srt.environ import envs
 from sglang.srt.managers.schedule_batch import Req
 from sglang.srt.mem_cache.memory_pool import (
     DSATokenToKVPool,
@@ -13,6 +17,8 @@ from sglang.srt.mem_cache.memory_pool import (
     MiniMaxSparseKVPool,
 )
 from sglang.srt.mem_cache.swa_memory_pool import SWAKVPool
+
+logger = logging.getLogger(__name__)
 
 NestedInts = Sequence[int] | Sequence[Sequence[int]]
 
@@ -87,6 +93,81 @@ def state_indices_for_request(
     return None
 
 
+class StateIndices(NamedTuple):
+    """What a checksum reads from one state type's buffers.
+
+    Each index addresses `item_len // slots_per_item` bytes: whole items when
+    slots_per_item is 1, single ring slots of a DSA tail row otherwise.
+    """
+
+    kind: str
+    indices: torch.Tensor
+    slots_per_item: int = 1
+
+
+def dsa_tail_slot_indices(descriptor: Sequence[int]) -> List[int]:
+    """Flat slot ids (row * ring + slot) of the live tail slots named by a
+    get_dsa_tail_state_indices descriptor, in the order the transfer copies
+    them."""
+    if not descriptor:
+        return []
+    row, off1, n1, off2, n2, ring = (int(v) for v in descriptor)
+    base = row * ring
+    return [base + off1 + i for i in range(n1)] + [base + off2 + i for i in range(n2)]
+
+
+def per_state_indices_for_request(
+    scheduler,
+    req: Req,
+    seq_len: int,
+    start_idx: int,
+    state_types: Sequence[StateType],
+    device: torch.device,
+) -> List[StateIndices]:
+    """One StateIndices per state type, at the addresses that type's transfer
+    uses (prefill/decode _mamba_payload, _dsa_pages_payload,
+    _dsa_tail_payload). Other types keep the single shared index."""
+    pool = scheduler.token_to_kv_pool_allocator.get_kvcache()
+    req_pool_idx = req.kv.req_pool_idx
+    shared: Optional[torch.Tensor] = None
+    result: List[StateIndices] = []
+    for state_type in state_types:
+        if state_type == StateType.MAMBA:
+            indices = (
+                scheduler.req_to_token_pool.req_index_to_mamba_index_mapping[
+                    req_pool_idx
+                ]
+                .to(torch.int64)
+                .contiguous()
+                .reshape(-1)
+            )
+            result.append(StateIndices("mamba", indices))
+        elif state_type == StateType.DSA:
+            kv_suffix = scheduler.req_to_token_pool.req_to_token[
+                req_pool_idx, start_idx:seq_len
+            ]
+            result.append(
+                StateIndices(
+                    "dsa_page", _to_page_indices_gpu(kv_suffix, pool.page_size)
+                )
+            )
+        elif state_type == StateType.DSA_TAIL:
+            descriptor = get_dsa_tail_state_indices(pool, int(req_pool_idx), seq_len)
+            slots = torch.tensor(
+                dsa_tail_slot_indices(descriptor), dtype=torch.int64, device=device
+            )
+            ring = int(descriptor[5]) if descriptor else 1
+            result.append(StateIndices("dsa_tail", slots, ring))
+        else:
+            if shared is None:
+                shared = state_indices_for_request(
+                    scheduler, req, seq_len, start_idx=start_idx
+                )
+                assert shared is not None
+            result.append(StateIndices(state_type.value, shared))
+    return result
+
+
 class KvChecksumComputer:
     def __init__(
         self,
@@ -95,6 +176,7 @@ class KvChecksumComputer:
         kv_item_lens: Sequence[int],
         state_data_ptrs: NestedInts = (),
         state_item_lens: NestedInts = (),
+        state_types: Sequence[StateType] = (),
     ):
         assert len(kv_data_ptrs) == len(kv_item_lens)
         self._device = torch.device(device)
@@ -104,13 +186,78 @@ class KvChecksumComputer:
         self._state_item_lens = _flatten_ints(state_item_lens)
         assert len(self._state_data_ptrs) == len(self._state_item_lens)
         assert self._kv_data_ptrs or self._state_data_ptrs
+        self.per_state_indices = envs.SGLANG_KV_CHECKSUM_PER_STATE_INDICES.get()
+        if self.per_state_indices:
+            # Per type: the nested kv_args lists, one entry per state type.
+            assert len(state_types) == len(state_data_ptrs) == len(state_item_lens)
+            self._state_types = list(state_types)
+            self._state_groups = [
+                ([int(p) for p in ptrs], [int(n) for n in lens])
+                for ptrs, lens in zip(state_data_ptrs, state_item_lens)
+            ]
+            logger.info("kv checksum: per-state indices")
+
+    def state_indices_for_request(
+        self, scheduler, req: Req, seq_len: int, start_idx: int = 0
+    ):
+        if not self.per_state_indices:
+            return state_indices_for_request(
+                scheduler, req, seq_len, start_idx=start_idx
+            )
+        return per_state_indices_for_request(
+            scheduler, req, seq_len, start_idx, self._state_types, self._device
+        )
+
+    def _per_state_items(
+        self, kv_page_indices_gpu: torch.Tensor, state_indices: List[StateIndices]
+    ) -> List[tuple[str, int, int, torch.Tensor]]:
+        """(kind, base pointer, bytes per index, indices) in digest order."""
+        items = [
+            ("kv", ptr, item_len, kv_page_indices_gpu)
+            for ptr, item_len in zip(self._kv_data_ptrs, self._kv_item_lens)
+        ]
+        assert len(state_indices) == len(self._state_groups)
+        for (ptrs, lens), state in zip(self._state_groups, state_indices):
+            for ptr, item_len in zip(ptrs, lens):
+                if item_len == 0:
+                    continue
+                items.append(
+                    (state.kind, ptr, item_len // state.slots_per_item, state.indices)
+                )
+        return items
+
+    def describe(
+        self, kv_page_indices_gpu: torch.Tensor, state_indices: List[StateIndices]
+    ) -> str:
+        """Bytes read and digest per buffer kind, to tell which buffer differs."""
+        items = self._per_state_items(kv_page_indices_gpu, state_indices)
+        parts = []
+        for kind in dict.fromkeys(item[0] for item in items):
+            mine = [item for item in items if item[0] == kind]
+            nbytes = sum(stride * indices.numel() for _, _, stride, indices in mine)
+            digest = adler32_strided_checksum(
+                [item[1] for item in mine],
+                [item[2] for item in mine],
+                [item[3] for item in mine],
+            )
+            parts.append(f"{kind}:bytes={nbytes},digest={digest:#x}")
+        return " ".join(parts)
 
     def compute(
         self,
         kv_page_indices_gpu: torch.Tensor,
-        state_indices_gpu: Optional[torch.Tensor] = None,
+        state_indices_gpu: Optional[torch.Tensor] | List[StateIndices] = None,
     ) -> int:
         assert kv_page_indices_gpu.is_cuda and kv_page_indices_gpu.is_contiguous()
+        if self.per_state_indices:
+            items = self._per_state_items(kv_page_indices_gpu, state_indices_gpu)
+            for _, _, _, indices in items:
+                assert indices.is_cuda and indices.is_contiguous()
+            return adler32_strided_checksum(
+                [item[1] for item in items],
+                [item[2] for item in items],
+                [item[3] for item in items],
+            )
         all_ptrs = list(self._kv_data_ptrs)
         all_lens = list(self._kv_item_lens)
         all_indices: List[torch.Tensor] = [kv_page_indices_gpu] * len(

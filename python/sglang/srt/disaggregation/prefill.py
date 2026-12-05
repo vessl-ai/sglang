@@ -36,7 +36,6 @@ from sglang.srt.disaggregation.checksum import (
     KvChecksumComputer,
     is_health_check_req,
     page_indices_for_request,
-    state_indices_for_request,
 )
 from sglang.srt.disaggregation.common.conn import CommonKVManager
 from sglang.srt.disaggregation.common.staging_buffer import (
@@ -250,6 +249,7 @@ class PrefillBootstrapQueue:
                 kv_item_lens=kv_args.kv_item_lens,
                 state_data_ptrs=kv_args.state_data_ptrs,
                 state_item_lens=kv_args.state_item_lens,
+                state_types=kv_args.state_types,
             )
         else:
             self.scheduler.kv_checksum_computer = None
@@ -1517,11 +1517,21 @@ class SchedulerDisaggregationPrefillMixin:
                 page_indices_gpu = page_indices_for_request(
                     self, req, end_idx, start_idx=start_idx
                 )
-                state_indices = state_indices_for_request(
+                state_indices = computer.state_indices_for_request(
                     self, req, end_idx, start_idx=start_idx
                 )
                 digest = computer.compute(page_indices_gpu, state_indices)
                 signature = self.disagg_prefill_bootstrap_queue.kv_checksum_signature
+                if computer.per_state_indices:
+                    # Prefill cannot see a mismatch, so log every request for
+                    # decode's mismatch lines to be matched against.
+                    logger.info(
+                        "KV checksum sent req=%s bootstrap_room=%s digest=%#x %s",
+                        req.rid,
+                        req.bootstrap_room,
+                        digest,
+                        computer.describe(page_indices_gpu, state_indices),
+                    )
             self.disagg_metadata_buffers.set_kv_checksum(req, digest, signature)
         self._send_kv_chunk(req, last_chunk=last_chunk, end_idx=end_idx)
 

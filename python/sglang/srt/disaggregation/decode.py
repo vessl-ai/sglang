@@ -42,7 +42,6 @@ from sglang.srt.disaggregation.checksum import (
     KvChecksumComputer,
     is_health_check_req,
     page_indices_for_request,
-    state_indices_for_request,
 )
 from sglang.srt.disaggregation.common.conn import CommonKVManager, CommonKVReceiver
 from sglang.srt.disaggregation.decode_hicache_mixin import (
@@ -488,6 +487,7 @@ class DecodePreallocQueue(DecodeHiCachePreallocMixin):
                 kv_item_lens=kv_args.kv_item_lens,
                 state_data_ptrs=kv_args.state_data_ptrs,
                 state_item_lens=kv_args.state_item_lens,
+                state_types=kv_args.state_types,
             )
         else:
             self.scheduler.kv_checksum_computer = None
@@ -3316,7 +3316,7 @@ class SchedulerDisaggregationDecodeMixin:
             page_indices_gpu = page_indices_for_request(
                 self, req, seq_len, start_idx=start_idx
             )
-            state_indices = state_indices_for_request(
+            state_indices = computer.state_indices_for_request(
                 self, req, seq_len, start_idx=start_idx
             )
             actual = computer.compute(page_indices_gpu, state_indices)
@@ -3333,6 +3333,10 @@ class SchedulerDisaggregationDecodeMixin:
                     f"bootstrap_room={req.bootstrap_room} "
                     f"expected={expected:#x} got={actual:#x}"
                 )
+                if computer.per_state_indices:
+                    messages[i] += " " + computer.describe(
+                        page_indices_gpu, state_indices
+                    )
 
         # Corruption is per rank. Agree on the drop set first, or the TP ranks
         # run different batches and hang on the next collective.
