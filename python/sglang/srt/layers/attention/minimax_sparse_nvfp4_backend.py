@@ -38,7 +38,7 @@ class MiniMaxSparseNvfp4AttnBackend(AttentionBackend):
         self.token_to_kv_pool = self.kv_pool
         self.req_to_token_pool = runner.req_to_token_pool
         self.req_to_token = runner.req_to_token_pool.req_to_token
-        self.max_context_len = int(runner.model_config.context_len)
+        self.max_context_len = runner.req_to_token_pool.max_context_len
         self.page_size = self.kv_pool.page_size
         self.idx_head_dim = 128
         sparse_cfg = get_minimax_sparse_attention_config(runner.model_config.hf_config)
@@ -172,7 +172,7 @@ class MiniMaxSparseNvfp4AttnBackend(AttentionBackend):
                 self.kv_pool.get_index_k_scale_buffer(layer.layer_id),
                 self.kv_pool.index_k_pool.global_scale,
             )
-            kc, vc = self.kv_pool.get_kv_buffer(layer.layer_id)
+            kc, vc = self.kv_pool.layer_router.read(layer.layer_id).kv()
             out = plan.run_attention(
                 q[:total_q],
                 kc,
@@ -210,7 +210,11 @@ class MiniMaxSparseNvfp4AttnBackend(AttentionBackend):
             if forward_batch.forward_mode.is_target_verify()
             else 1
         )
-        max_pages = max(1, (int(max_seq_len) + self.page_size - 1) // self.page_size)
+        # The MSA-v1 indexer kernels address at most 8192 pages; the req_to_token row
+        # runs past the model context by one decode step's reach, so a 1M row exceeds it.
+        max_pages = min(
+            max(1, (int(max_seq_len) + self.page_size - 1) // self.page_size), 8192
+        )
         key = (
             forward_batch.forward_mode,
             batch_size,
@@ -360,7 +364,7 @@ class MiniMaxSparseNvfp4AttnBackend(AttentionBackend):
             raise RuntimeError(
                 "MSA-v1 decode attention metadata was not prepared before forward."
             )
-        k_cache, v_cache = self.kv_pool.get_kv_buffer(layer.layer_id)
+        k_cache, v_cache = self.kv_pool.layer_router.read(layer.layer_id).kv()
         return plan.run(
             q,
             topk_indices,

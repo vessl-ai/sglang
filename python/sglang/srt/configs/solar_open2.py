@@ -249,7 +249,7 @@ __all__ = ["SolarOpen2Config"]
 
 # ---------------------------------------------------------------------------
 # Register with the hybrid linear-attention model registry. Imported eagerly
-# from srt/utils/hf_transformers/common.py (see solar_patch.py), so this runs in
+# from srt/hf_transformers/common.py (see solar_patch.py), so this runs in
 # every process that loads a config - including spawned TP workers.
 # ---------------------------------------------------------------------------
 def _register() -> None:

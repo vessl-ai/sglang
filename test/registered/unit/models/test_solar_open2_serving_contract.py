@@ -110,7 +110,7 @@ class TestSolarOpen2Registration(CustomTestCase):
 
     def test_config_type_is_registered(self):
         from sglang.srt.configs.solar_open2 import SolarOpen2Config
-        from sglang.srt.utils.hf_transformers.common import _CONFIG_REGISTRY
+        from sglang.srt.hf_transformers.common import _CONFIG_REGISTRY
 
         self.assertIs(_CONFIG_REGISTRY.get("solar_open2"), SolarOpen2Config)
 

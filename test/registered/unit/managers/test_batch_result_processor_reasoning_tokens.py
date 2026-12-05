@@ -26,14 +26,14 @@ def _make_processor() -> SchedulerBatchResultProcessor:
     return SchedulerBatchResultProcessor(
         is_generation=True,
         disaggregation_mode=None,
-        enable_overlap=False,
-        enable_overlap_mlx=False,
-        model_config=SimpleNamespace(think_end_ids=THINK_END_IDS),
+        model_config=SimpleNamespace(
+            think_end_ids=THINK_END_IDS, self_opened_think_start_ids=None
+        ),
         token_to_kv_pool_allocator=None,
         tree_cache=None,
         hisparse_coordinator=None,
-        beam_coordinator=None,
         req_to_token_pool=None,
+        kv_weight_version_tracker=None,
         decode_offload_manager=None,
         metrics_collector=None,
         metrics_reporter=SimpleNamespace(),
@@ -41,7 +41,11 @@ def _make_processor() -> SchedulerBatchResultProcessor:
         model_worker=SimpleNamespace(on_verify_complete_cpu=lambda *a, **k: None),
         logprob_result_processor=None,
         output_streamer=SimpleNamespace(),
+        beam_coordinator=None,
+        request_retirer=None,
         abort_request=lambda *a, **k: None,
+        still_in_batch=lambda req: True,
+        prefill_launched_reqs=None,
     )
 
 

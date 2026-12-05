@@ -6,13 +6,12 @@ distinct branch of `_check_repetition_finish` / `_has_repeating_pattern`."""
 import unittest
 from array import array
 
-from sglang.srt.managers.schedule_batch import (
+from sglang.srt.managers.req_types import (
     FINISH_LENGTH,
     FINISH_MATCHED_TOKEN,
     FINISH_REPETITION,
-    Req,
-    apply_repetition_detection_gate,
 )
+from sglang.srt.managers.schedule_batch import Req, apply_repetition_detection_gate
 from sglang.srt.sampling.sampling_params import SamplingParams
 from sglang.test.ci.ci_register import register_cpu_ci
 

@@ -1,4 +1,3 @@
-import logging
 import os
 from functools import lru_cache
 from typing import Optional, Tuple
@@ -8,9 +7,6 @@ import triton
 
 from sglang.srt.environ import envs
 from sglang.srt.utils import ceil_div, is_cuda, is_musa
-
-logger = logging.getLogger(__name__)
-
 
 _is_cuda = is_cuda()
 _is_musa = is_musa()
@@ -1142,7 +1138,6 @@ def post_reorder_triton_kernel_for_cutlass_moe(
             if (expert_id >= 0) & (expert_id < num_local_experts):
                 dst_idx_int32 = tl.load(token_src2dst_ptr + idx)
                 dst_idx = dst_idx_int32.to(tl.int64)
-                dst_idx = dst_idx
                 weight_scale = tl.load(token_topk_weights_ptr + idx).to(tl.float32)
                 # INF-405: fold the row's activation scale skipped in the GEMM.
                 if a2_scale_ptr is not None:
@@ -1234,7 +1229,6 @@ def post_reorder_deepgemm_triton_kernel(
     ):
         src_idx = src_idx_int32.to(tl.int64)
         token_src2dst_ptr = src2dst_ptr + src_idx * topk
-        token_topk_ids_ptr = topk_ids_ptr + src_idx * topk
         token_topk_weights_ptr = topk_weights_ptr + src_idx * topk
 
         sum_vec = tl.zeros([BLOCK_SIZE], dtype=tl.float32)
@@ -1309,10 +1303,12 @@ def _fwd_kernel_ep_scatter_1(
         mask=offset_cumsum < num_experts,
         other=0,
     )
-    cumsum = tl.cumsum(tokens_per_expert) - tokens_per_expert
-    tl.store(expert_start_loc + offset_cumsum, cumsum, mask=offset_cumsum < num_experts)
-
-    cur_expert_start = tl.load(expert_start_loc + cur_expert)
+    # Compute the prefix locally instead of reading back a cross-warp store.
+    cur_expert_start = tl.sum(
+        tl.where(offset_cumsum < cur_expert, tokens_per_expert, 0), axis=0
+    )
+    # Each program owns one entry, consumed by the subsequent scatter kernel.
+    tl.store(expert_start_loc + cur_expert, cur_expert_start)
     cur_expert_padded_token_num = tl.load(num_recv_tokens_per_expert + cur_expert)
     cur_expert_valid_token_num = tl.load(num_valid_tokens_per_expert + cur_expert)
 
@@ -1981,7 +1977,7 @@ def moe_ep_deepgemm_preprocess(
     if block_shape is None:
         block_shape = [128, 128]
     assert len(block_shape) == 2
-    block_n, block_k = block_shape[0], block_shape[1]
+    block_k = block_shape[1]
     is_fp8 = output_dtype == torch.float8_e4m3fn
     # Quantize FP8 values with the UE8M0 scale directly. Rounding only the
     # scale afterward can change the represented activation by up to 2x.
@@ -2105,9 +2101,7 @@ def compute_identity_kernel(
 def zero_experts_compute_triton(
     expert_indices, expert_scales, num_experts, zero_expert_type, hidden_states
 ):
-    N = expert_indices.numel()
     top_k = expert_indices.size(-1)
-    grid = lambda meta: (triton.cdiv(N, meta["BLOCK_SIZE"]),)
 
     if zero_expert_type == "identity":
         zero_expert_mask = expert_indices < num_experts
