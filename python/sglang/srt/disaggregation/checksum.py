@@ -95,6 +95,26 @@ def state_indices_for_request(
     return None
 
 
+_ADLER_MOD = 65521
+
+
+def adler32_combine(left: int, right: int, right_len: int) -> int:
+    """Adler-32 of left's bytes followed by right's (zlib's adler32_combine)."""
+    left_a = left & 0xFFFF
+    a = left_a + (right & 0xFFFF) - 1
+    b = (left >> 16) + (right >> 16) + (right_len % _ADLER_MOD) * (left_a - 1)
+    return ((b % _ADLER_MOD) << 16) | (a % _ADLER_MOD)
+
+
+class KvChunkSums(NamedTuple):
+    """General KV of one chunk prefill handed to the sender: its token range
+    and, per KV buffer in kv_args order, (Adler-32, bytes) of its pages."""
+
+    start: int
+    end: int
+    sums: List[Tuple[int, int]]
+
+
 class StateIndices(NamedTuple):
     """What a checksum reads from one state type's buffers.
 
@@ -200,6 +220,9 @@ class KvChecksumComputer:
                 for ptrs, lens in zip(state_data_ptrs, state_item_lens)
             ]
             logger.info("kv checksum: per-state indices")
+        self.chunk_expected = envs.SGLANG_KV_CHECKSUM_CHUNK_EXPECTED.get()
+        if self.chunk_expected:
+            logger.info("kv checksum: per-chunk expected")
 
     def state_indices_for_request(
         self, scheduler, req: Req, seq_len: int, start_idx: int = 0
@@ -231,12 +254,19 @@ class KvChecksumComputer:
         return items
 
     def describe(
-        self, kv_page_indices_gpu: torch.Tensor, state_indices: List[StateIndices]
+        self,
+        kv_page_indices_gpu: torch.Tensor,
+        state_indices: List[StateIndices],
+        kv_sum: Optional[Tuple[int, int]] = None,
     ) -> str:
-        """Bytes read and digest per buffer kind, to tell which buffer differs."""
+        """Bytes read and digest per buffer kind, to tell which buffer differs.
+        kv_sum, (Adler-32, bytes), replaces reading the general KV."""
         items = self._per_state_items(kv_page_indices_gpu, state_indices)
         parts = []
         for kind in dict.fromkeys(item[0] for item in items):
+            if kind == "kv" and kv_sum is not None:
+                parts.append(f"kv:bytes={kv_sum[1]},digest={kv_sum[0]:#x}")
+                continue
             mine = [item for item in items if item[0] == kind]
             nbytes = sum(stride * indices.numel() for _, _, stride, indices in mine)
             digest = adler32_strided_checksum(
@@ -246,6 +276,95 @@ class KvChecksumComputer:
             )
             parts.append(f"{kind}:bytes={nbytes},digest={digest:#x}")
         return " ".join(parts)
+
+    def record_chunk(
+        self,
+        req: Req,
+        start: int,
+        end: int,
+        kv_indices: torch.Tensor,
+        page_size: int,
+        wait_event=None,
+    ) -> None:
+        """Sums the general KV of tokens [start, end) at kv_indices, the pages
+        prefill hands the sender for them: the request holds them now, and
+        their writes are done (an early send's prefix is still being written
+        on the forward stream until wait_event)."""
+        if wait_event is not None:
+            torch.cuda.current_stream().wait_event(wait_event)
+        page_ids = _to_page_indices_gpu(kv_indices, page_size)
+        sums = [
+            (
+                adler32_strided_checksum([ptr], [item_len], [page_ids]),
+                item_len * page_ids.numel(),
+            )
+            for ptr, item_len in zip(self._kv_data_ptrs, self._kv_item_lens)
+        ]
+        chunks = getattr(req, "kv_checksum_chunks", None)
+        if chunks is None:
+            chunks = req.kv_checksum_chunks = []
+        chunks.append(KvChunkSums(start, end, sums))
+
+    def kv_sum_of_chunks(
+        self, chunks: Sequence[KvChunkSums], start: int, end: int
+    ) -> Tuple[int, int]:
+        """(Adler-32, bytes) of the general KV in compute's order (each buffer
+        over all pages, buffers in kv_args order) from the recorded chunks.
+        Chunks that do not tile [start, end) are logged and summed as they
+        are, so a chunk never handed to the sender cannot match decode."""
+        covered = start
+        for chunk in chunks:
+            if chunk.start != covered:
+                break
+            covered = chunk.end
+        if covered != end or len(chunks) != len({c.start for c in chunks}):
+            logger.warning(
+                "KV checksum chunks %s do not tile %d:%d",
+                ",".join(f"{c.start}:{c.end}" for c in chunks) or "-",
+                start,
+                end,
+            )
+        digest, nbytes = 1, 0
+        for i in range(len(self._kv_data_ptrs)):
+            for chunk in chunks:
+                value, length = chunk.sums[i]
+                digest = adler32_combine(digest, value, length)
+                nbytes += length
+        return digest, nbytes
+
+    def compute_with_kv_sum(
+        self,
+        kv_sum: Tuple[int, int],
+        state_indices_gpu: Optional[torch.Tensor] | List[StateIndices] = None,
+    ) -> int:
+        """compute(), with the general KV given as kv_sum."""
+        if self.per_state_indices:
+            items = [
+                item[1:]
+                for item in self._per_state_items(
+                    torch.empty(0, dtype=torch.int64), state_indices_gpu
+                )
+                if item[0] != "kv"
+            ]
+        elif self._state_data_ptrs:
+            assert state_indices_gpu is not None
+            items = [
+                (ptr, item_len, state_indices_gpu)
+                for ptr, item_len in zip(self._state_data_ptrs, self._state_item_lens)
+            ]
+        else:
+            items = []
+        state_bytes = sum(stride * indices.numel() for _, stride, indices in items)
+        state = (
+            adler32_strided_checksum(
+                [item[0] for item in items],
+                [item[1] for item in items],
+                [item[2] for item in items],
+            )
+            if items
+            else 1
+        )
+        return adler32_combine(kv_sum[0], state, state_bytes)
 
     def compute(
         self,
