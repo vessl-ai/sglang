@@ -258,6 +258,8 @@ class MooncakeKVManager(StagingManagerMixin, CommonKVManager):
     supports_role_switch = True
     # Bootstrap thread defers the ABORT ack until the transfer worker drains.
     supports_deferred_decode_kv_release = True
+    # Set from SGLANG_DISAGG_TRANSFER_SHARD_BY_ROOM in a PREFILL __init__.
+    transfer_shard_by_room = False
 
     def __init__(
         self,
@@ -330,6 +332,11 @@ class MooncakeKVManager(StagingManagerMixin, CommonKVManager):
             if transfer_thread_pool_size is None:
                 transfer_thread_pool_size = min(max(4, int(0.5 * cpu_count) // 8), 12)
             transfer_queue_size = envs.SGLANG_DISAGGREGATION_QUEUE_SIZE.get()
+            self.transfer_shard_by_room = (
+                envs.SGLANG_DISAGG_TRANSFER_SHARD_BY_ROOM.get()
+            )
+            if self.transfer_shard_by_room:
+                logger.info("kv transfer: shard by room")
             self.transfer_queues: List[FastQueue] = [
                 FastQueue() for _ in range(transfer_queue_size)
             ]
@@ -3110,12 +3117,18 @@ class MooncakeKVManager(StagingManagerMixin, CommonKVManager):
             # add further chunks into the transfer queue.
             return
 
-        # NOTE(shangming): sharding according to the dst_infos to make sure
-        # requests with the same dst_sessions will be added into the same
-        # queue, which enables early abort with failed sessions.
-        dst_infos = self.transfer_infos[bootstrap_room].keys()
-        session_port_sum = sum(int(session.rsplit(":", 1)[1]) for session in dst_infos)
-        shard_idx = session_port_sum % len(self.transfer_queues)
+        if self.transfer_shard_by_room:
+            # All chunks of a room stay in one queue, so they keep their order.
+            shard_idx = bootstrap_room % len(self.transfer_queues)
+        else:
+            # NOTE(shangming): sharding according to the dst_infos to make sure
+            # requests with the same dst_sessions will be added into the same
+            # queue, which enables early abort with failed sessions.
+            dst_infos = self.transfer_infos[bootstrap_room].keys()
+            session_port_sum = sum(
+                int(session.rsplit(":", 1)[1]) for session in dst_infos
+            )
+            shard_idx = session_port_sum % len(self.transfer_queues)
 
         if trace_ctx is None:
             trace_ctx = TraceNullContext()

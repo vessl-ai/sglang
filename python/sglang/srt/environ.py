@@ -754,6 +754,9 @@ class Envs:
     # computed dynamically at runtime based on cpu_count; see disaggregation backends.
     SGLANG_DISAGGREGATION_THREAD_POOL_SIZE = EnvInt(None)
     SGLANG_DISAGGREGATION_QUEUE_SIZE = EnvInt(4)
+    # Pick a prefill transfer queue by bootstrap room instead of by destination
+    # sessions, so requests to one decode server spread over all queues.
+    SGLANG_DISAGG_TRANSFER_SHARD_BY_ROOM = EnvBool(False)
     # Enable on both P and D with the same --sampling-mask-max-tokens value.
     SGLANG_ENABLE_DISAGG_SAMPLING_MASK = EnvBool(False)
     # Retained only to reject the removed setting during startup.
