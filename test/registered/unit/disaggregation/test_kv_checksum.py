@@ -1,5 +1,6 @@
 """Tests for KV checksum integration in PD disaggregation."""
 
+import ctypes
 import random
 import unittest
 import zlib
@@ -12,14 +13,22 @@ from sglang.srt.disaggregation.base.conn import StateType
 from sglang.srt.disaggregation.checksum import (
     KvChecksumComputer,
     is_health_check_req,
+    per_state_indices_for_request,
 )
 from sglang.srt.disaggregation.decode import (
     DecodeTransferQueue,
     SchedulerDisaggregationDecodeMixin,
 )
 from sglang.srt.disaggregation.prefill import SchedulerDisaggregationPrefillMixin
-from sglang.srt.disaggregation.utils import MetadataBuffers, kv_layout_signature
+from sglang.srt.disaggregation.utils import (
+    MetadataBuffers,
+    build_dsa_tail_transfer_blocks,
+    get_dsa_tail_state_indices,
+    kv_layout_signature,
+)
 from sglang.srt.environ import envs
+from sglang.srt.mem_cache.common import suffix_page_indices
+from sglang.srt.mem_cache.memory_pool import HybridLinearKVPool
 from sglang.test.ci.ci_register import register_cuda_ci
 
 register_cuda_ci(est_time=15, stage="base-b-kernel-unit", runner_config="1-gpu-large")
@@ -297,6 +306,14 @@ def _make_req(
     )
 
 
+def _fake_prefill_computer():
+    return SimpleNamespace(
+        compute=lambda *args: 0x55,
+        state_indices_for_request=lambda *args, **kwargs: None,
+        per_state_indices=False,
+    )
+
+
 class TestPrefillChecksum(unittest.TestCase):
     def _send_last_chunk(self, sched, req):
         page_indices = Mock(return_value=None)
@@ -310,10 +327,6 @@ class TestPrefillChecksum(unittest.TestCase):
                 "sglang.srt.disaggregation.prefill.page_indices_for_request",
                 page_indices,
             ),
-            patch(
-                "sglang.srt.disaggregation.prefill.state_indices_for_request",
-                lambda *args, **kwargs: None,
-            ),
         ):
             sched.send_kv_chunk(req, last_chunk=True)
         return page_indices
@@ -325,7 +338,7 @@ class TestPrefillChecksum(unittest.TestCase):
         sched.disagg_metadata_buffers.set_kv_checksum.assert_called_once_with(req, 0, 0)
 
     def test_last_chunk_ships_digest_with_layout_signature(self):
-        sched = _FakePrefillScheduler(SimpleNamespace(compute=lambda *args: 0x55))
+        sched = _FakePrefillScheduler(_fake_prefill_computer())
         req = _make_req(0, 7)
         self._send_last_chunk(sched, req)
         sched.disagg_metadata_buffers.set_kv_checksum.assert_called_once_with(
@@ -335,7 +348,7 @@ class TestPrefillChecksum(unittest.TestCase):
     def test_digest_starts_where_the_decode_cached_prefix_ends(self):
         """A decode-side radix hit makes prefill send only the suffix; the
         digest must cover that suffix, not the whole prompt."""
-        sched = _FakePrefillScheduler(SimpleNamespace(compute=lambda *args: 0x55))
+        sched = _FakePrefillScheduler(_fake_prefill_computer())
         req = _make_req(0, 7, start_idx=4)
         page_indices = self._send_last_chunk(sched, req)
         page_indices.assert_called_once_with(sched, req, 7, start_idx=4)
@@ -568,6 +581,194 @@ class TestGetNewPrebuiltBatchChecksum(unittest.TestCase):
         self.assertEqual(batch.reqs, [skipped])
         self.assertEqual(sched.streamed_aborts, [aborted])
         mock_abort.assert_called_once()
+
+
+def _ref_items_adler32(ptrs, strides, indices) -> int:
+    """CPU stand-in for adler32_strided_checksum: bytes at base + i * stride."""
+    parts = []
+    for base, stride, idx in zip(ptrs, strides, indices):
+        for i in idx.tolist():
+            parts.append(ctypes.string_at(base + i * stride, stride))
+    return zlib.adler32(b"".join(parts))
+
+
+_STATE_TYPES = [StateType.MAMBA, StateType.DSA, StateType.DSA_TAIL]
+
+
+class _HybridDsaCell:
+    """A GLM-like hybrid pool on CPU: mamba slots, DSA index pages and a
+    kpool-compress tail ring, with request row 1 on shuffled pages."""
+
+    page_size = 256
+    num_pages = 4
+    tail_rows = 3
+    slot_bytes = 8
+
+    def __init__(self, tail_extra_slots=0):
+        gen = torch.Generator().manual_seed(0)
+
+        def rand(*shape):
+            return torch.randint(0, 256, shape, dtype=torch.uint8, generator=gen)
+
+        self.ring = 4 + tail_extra_slots
+        self.kv = rand(self.num_pages, 64)
+        self.mamba = rand(3, 32)
+        self.dsa = rand(self.num_pages, 48)
+        self.tail = [rand(self.tail_rows, self.ring, self.slot_bytes) for _ in range(2)]
+        page_order = torch.tensor([2, 0, 3, 1])
+        tokens = torch.arange(self.num_pages * self.page_size)
+        row = page_order[tokens // self.page_size] * self.page_size + (
+            tokens % self.page_size
+        )
+        req_to_token = torch.stack([torch.zeros_like(row), row])
+        pool = Mock(spec=HybridLinearKVPool)
+        pool.page_size = self.page_size
+        pool.use_dsa = True
+        pool.full_kv_pool = SimpleNamespace(
+            kpool_use_compress=True, index_kpool=4, tail_extra_slots=tail_extra_slots
+        )
+        self.pool = pool
+        self.scheduler = SimpleNamespace(
+            token_to_kv_pool_allocator=SimpleNamespace(
+                page_size=self.page_size, get_kvcache=lambda: pool
+            ),
+            req_to_token_pool=SimpleNamespace(
+                req_to_token=req_to_token,
+                req_index_to_mamba_index_mapping=torch.tensor([0, 2]),
+            ),
+        )
+        self.req = SimpleNamespace(kv=SimpleNamespace(req_pool_idx=1))
+
+    def computer(self):
+        row_bytes = self.ring * self.slot_bytes
+        return KvChecksumComputer(
+            torch.device("cpu"),
+            kv_data_ptrs=[self.kv.data_ptr()],
+            kv_item_lens=[64],
+            # The zero-length DSA entry stands for an indexShare layer.
+            state_data_ptrs=[
+                [self.mamba.data_ptr()],
+                [self.dsa.data_ptr(), self.dsa.data_ptr()],
+                [t.data_ptr() for t in self.tail],
+            ],
+            state_item_lens=[[32], [48, 0], [row_bytes, row_bytes]],
+            state_types=_STATE_TYPES,
+        )
+
+    def states(self, seq_len, start_idx=0):
+        return per_state_indices_for_request(
+            self.scheduler,
+            self.req,
+            seq_len,
+            start_idx,
+            _STATE_TYPES,
+            torch.device("cpu"),
+        )
+
+
+class TestPerStateIndices(unittest.TestCase):
+    def _tail_ranges_of_transfer(self, cell, seq_len):
+        descriptor = get_dsa_tail_state_indices(cell.pool, 1, seq_len)
+        row_bytes = cell.ring * cell.slot_bytes
+        ptr = cell.tail[0].data_ptr()
+        blocks = build_dsa_tail_transfer_blocks(
+            [ptr], [row_bytes], [0], descriptor, descriptor, [row_bytes]
+        )
+        return [
+            (src + k, cell.slot_bytes)
+            for src, _, nbytes in blocks
+            for k in range(0, nbytes, cell.slot_bytes)
+        ]
+
+    def test_addresses_match_what_the_transfer_sends(self):
+        # (seq_len, start_idx, ring extra slots, DSA pages, live tail slots)
+        cases = [
+            (256, 0, 0, 1, 0),
+            (257, 0, 0, 2, 1),
+            (515, 256, 0, 2, 3),
+            (19, 0, 2, 1, 3),  # live tail wraps the 6-slot ring
+        ]
+        for seq_len, start_idx, extra, pages, live in cases:
+            with self.subTest(seq_len=seq_len, start_idx=start_idx, extra=extra):
+                cell = _HybridDsaCell(tail_extra_slots=extra)
+                mamba, dsa, tail = cell.states(seq_len, start_idx)
+                self.assertEqual(
+                    [s.kind for s in (mamba, dsa, tail)],
+                    ["mamba", "dsa_page", "dsa_tail"],
+                )
+                self.assertEqual(mamba.indices.tolist(), [2])
+                self.assertEqual(
+                    dsa.indices.tolist(),
+                    suffix_page_indices(
+                        cell.scheduler.req_to_token_pool.req_to_token,
+                        1,
+                        start_idx,
+                        seq_len,
+                        cell.page_size,
+                    ).tolist(),
+                )
+                self.assertEqual(dsa.indices.numel(), pages)
+                self.assertEqual(tail.indices.numel(), live)
+                slot_bytes = cell.ring * cell.slot_bytes // tail.slots_per_item
+                ptr = cell.tail[0].data_ptr()
+                self.assertEqual(
+                    [(ptr + i * slot_bytes, slot_bytes) for i in tail.indices.tolist()],
+                    self._tail_ranges_of_transfer(cell, seq_len),
+                )
+
+    def test_digest_covers_exactly_the_transferred_state_bytes(self):
+        cell = _HybridDsaCell()
+        with envs.SGLANG_KV_CHECKSUM_PER_STATE_INDICES.override(True):
+            computer = cell.computer()
+        kv_idx = torch.tensor([2, 0])
+        states = cell.states(257)  # live tail: row 1, slot 0
+        with patch(
+            "sglang.srt.disaggregation.checksum.adler32_strided_checksum",
+            _ref_items_adler32,
+        ):
+            before = computer.describe(kv_idx, states)
+            self.assertRegex(
+                before,
+                r"^kv:bytes=128,digest=\S+ mamba:bytes=32,digest=\S+ "
+                r"dsa_page:bytes=96,digest=\S+ dsa_tail:bytes=16,digest=\S+$",
+            )
+            touched = {
+                "mamba slot of the request": (cell.mamba, (2, 0), True),
+                "another mamba slot": (cell.mamba, (0, 0), False),
+                "sent DSA page": (cell.dsa, (0, 5), True),
+                "unsent DSA page": (cell.dsa, (1, 5), False),
+                "live tail slot": (cell.tail[1], (1, 0, 3), True),
+                "dead tail slot of the row": (cell.tail[1], (1, 1, 3), False),
+                "tail of another row": (cell.tail[0], (0, 0, 0), False),
+            }
+            for name, (buf, where, changes) in touched.items():
+                with self.subTest(name):
+                    buf[where] ^= 0xFF
+                    after = computer.describe(kv_idx, states)
+                    buf[where] ^= 0xFF
+                    if changes:
+                        self.assertNotEqual(after, before)
+                    else:
+                        self.assertEqual(after, before)
+
+    def test_switch_gates_the_new_addresses_and_startup_line(self):
+        cell = _HybridDsaCell()
+        logger = "sglang.srt.disaggregation.checksum"
+        with self.assertNoLogs(logger, level="INFO"):
+            off = cell.computer()
+        self.assertFalse(off.per_state_indices)
+        # Off: the single mamba slot shared by every state buffer, as before.
+        self.assertEqual(
+            off.state_indices_for_request(cell.scheduler, cell.req, 257).tolist(), [2]
+        )
+        with (
+            envs.SGLANG_KV_CHECKSUM_PER_STATE_INDICES.override(True),
+            self.assertLogs(logger, level="INFO") as logs,
+        ):
+            on = cell.computer()
+        self.assertEqual(logs.output, [f"INFO:{logger}:kv checksum: per-state indices"])
+        states = on.state_indices_for_request(cell.scheduler, cell.req, 257)
+        self.assertEqual([s.kind for s in states], ["mamba", "dsa_page", "dsa_tail"])
 
 
 _SENTINEL = object()
