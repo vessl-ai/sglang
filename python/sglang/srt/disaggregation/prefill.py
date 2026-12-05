@@ -34,9 +34,9 @@ from sglang.srt.disaggregation.base import KVPoll
 from sglang.srt.disaggregation.base.conn import StateType
 from sglang.srt.disaggregation.checksum import (
     KvChecksumComputer,
+    KvChunkDiag,
     is_health_check_req,
     page_indices_for_request,
-    state_indices_for_request,
 )
 from sglang.srt.disaggregation.common.conn import CommonKVManager
 from sglang.srt.disaggregation.common.staging_buffer import (
@@ -352,6 +352,13 @@ class PrefillBootstrapQueue:
             self.scheduler.kv_checksum_computer = KvChecksumComputer.for_kv_args(
                 kv_args, torch.device(f"cuda:{get_device().gpu_id}")
             )
+            diag = KvChunkDiag.from_kv_args(
+                kv_args,
+                device=torch.device(f"cuda:{get_device().gpu_id}"),
+                page_size=self.scheduler.token_to_kv_pool_allocator.page_size,
+            )
+            self.scheduler.kv_checksum_computer.chunk_diag = diag
+            self.kv_manager.kv_chunk_diag = diag
         else:
             self.scheduler.kv_checksum_computer = None
 
@@ -1686,13 +1693,51 @@ class SchedulerDisaggregationPrefillMixin:
                 page_indices_gpu = page_indices_for_request(
                     self, req, end_idx, start_idx=start_idx
                 )
-                state_indices = state_indices_for_request(
+                state_indices = computer.state_indices_for_request(
                     self, req, end_idx, start_idx=start_idx
                 )
-                digest = computer.compute(page_indices_gpu, state_indices)
+                kv_sum = None
+                if computer.chunk_expected:
+                    # The rest of the range is what _send_kv_chunk below hands
+                    # the sender, at the pages the request holds now.
+                    if end_idx > req.start_send_idx:
+                        computer.record_chunk(
+                            req,
+                            req.start_send_idx,
+                            end_idx,
+                            self.token_to_kv_pool_allocator.translate_kv_indices_for_transfer(
+                                self.req_to_token_pool.req_to_token[
+                                    req.kv.req_pool_idx, req.start_send_idx : end_idx
+                                ]
+                            ),
+                            self.token_to_kv_pool_allocator.page_size,
+                        )
+                    chunks = getattr(req, "kv_checksum_chunks", None) or []
+                    req.kv_checksum_chunks = None
+                    kv_sum = computer.kv_sum_of_chunks(chunks, start_idx, end_idx)
+                    digest = computer.compute_with_kv_sum(kv_sum, state_indices)
+                else:
+                    digest = computer.compute(page_indices_gpu, state_indices)
                 signature = self.disagg_prefill_bootstrap_queue.kv_checksum_signature
+                if computer.per_state_indices:
+                    # Prefill cannot see a mismatch, so log every request for
+                    # decode's mismatch lines to be matched against.
+                    logger.info(
+                        "KV checksum sent req=%s bootstrap_room=%s digest=%#x %s",
+                        req.rid,
+                        req.bootstrap_room,
+                        digest,
+                        computer.describe(page_indices_gpu, state_indices, kv_sum),
+                    )
             self.disagg_metadata_buffers.set_kv_checksum(req, digest, signature)
         self._send_kv_chunk(req, last_chunk=last_chunk, end_idx=end_idx)
+        if (
+            last_chunk
+            and computer is not None
+            and not is_health_check_req(req)
+            and computer.chunk_diag is not None
+        ):
+            computer.chunk_diag.log_final(self, req)
 
     def _send_kv_chunk(
         self: Scheduler,
@@ -1973,6 +2018,24 @@ class SchedulerDisaggregationPrefillMixin:
             segment_is_last = last_chunk and is_final_segment
             if not sender.should_send_kv_chunk(len(page_indices), segment_is_last):
                 continue
+            computer = self.kv_checksum_computer
+            if computer is not None and computer.chunk_diag is not None:
+                computer.chunk_diag.record_sent(req, seg_start, seg_end, kv_indices)
+            if (
+                computer is not None
+                and computer.chunk_expected
+                and not last_chunk
+                and not is_health_check_req(req)
+            ):
+                # send_kv_chunk records the last chunk before setting the digest.
+                computer.record_chunk(
+                    req,
+                    seg_start,
+                    seg_end,
+                    kv_indices,
+                    page_size,
+                    getattr(sender, "_early_send_wait_event", None),
+                )
             send_state_indices = state_indices if segment_is_last else None
             # The engine reads these rows by physical id until it is done.
             record_network_transfer(
@@ -2030,6 +2093,7 @@ class SchedulerDisaggregationPrefillMixin:
         req.output_ids = array("q")
         req.customized_info = None
         req.start_send_idx = 0
+        req.kv_checksum_chunks = None
         req.tmp_end_idx = -1
         req.disagg_decode_prefix_len = 0
         req.early_send_prefix_end = None

@@ -841,6 +841,16 @@ class Envs:
     SGLANG_ENABLE_DISAGG_SAMPLING_MASK = EnvBool(False)
     SGLANG_DISAGGREGATION_BOOTSTRAP_TIMEOUT = EnvInt(300)
     SGLANG_DISAGGREGATION_ZMQ_SEND_TIMEOUT = EnvInt(1)
+    # KV checksum reads each state buffer at the addresses its transfer uses
+    # (mamba slot, DSA suffix pages, live DSA tail slots). Set on P and D.
+    SGLANG_KV_CHECKSUM_PER_STATE_INDICES = EnvBool(False)
+    # With the KV checksum on: log per-chunk digests of the general KV from
+    # the Mooncake worker, prefill's last chunk and decode. Set on P and D.
+    SGLANG_KV_CHECKSUM_CHUNK_DIAG = EnvBool(False)
+    # With the KV checksum on: prefill's expected digest of the general KV is
+    # summed from each chunk as it is handed to the sender, instead of
+    # re-reading the pages the request holds at its last chunk. Set on P.
+    SGLANG_KV_CHECKSUM_CHUNK_EXPECTED = EnvBool(False)
     SGLANG_DISAGGREGATION_HEARTBEAT_INTERVAL = EnvFloat(5.0)
     SGLANG_DISAGGREGATION_HEARTBEAT_MAX_FAILURE = EnvInt(2)
     SGLANG_DISAGGREGATION_WAITING_TIMEOUT = EnvInt(300)

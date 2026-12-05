@@ -51,9 +51,9 @@ from sglang.srt.disaggregation.base import KVPoll
 from sglang.srt.disaggregation.base.conn import KVTransferDestination, StateType
 from sglang.srt.disaggregation.checksum import (
     KvChecksumComputer,
+    KvChunkDiag,
     is_health_check_req,
     page_indices_for_request,
-    state_indices_for_request,
 )
 from sglang.srt.disaggregation.common.conn import CommonKVManager, CommonKVReceiver
 from sglang.srt.disaggregation.decode_hicache_mixin import (
@@ -599,6 +599,17 @@ class DecodePreallocQueue(DecodeHiCachePreallocMixin):
             self.scheduler.kv_checksum_computer = KvChecksumComputer.for_kv_args(
                 kv_args, torch.device(f"cuda:{get_device().gpu_id}")
             )
+            if not self.scheduler.enable_hisparse:
+                self.scheduler.kv_checksum_computer.chunk_diag = (
+                    KvChunkDiag.from_kv_args(
+                        kv_args,
+                        device=torch.device(f"cuda:{get_device().gpu_id}"),
+                        page_size=self.scheduler.token_to_kv_pool_allocator.page_size,
+                    )
+                )
+            elif envs.SGLANG_KV_CHECKSUM_CHUNK_DIAG.get():
+                # HiSparse registers host buffers the diagnostic cannot read.
+                logger.warning("kv checksum: chunk diag off under HiSparse")
         else:
             self.scheduler.kv_checksum_computer = None
 
@@ -4318,10 +4329,14 @@ class SchedulerDisaggregationDecodeMixin:
             page_indices_gpu = page_indices_for_request(
                 self, req, seq_len, start_idx=start_idx
             )
-            state_indices = state_indices_for_request(
+            state_indices = computer.state_indices_for_request(
                 self, req, seq_len, start_idx=start_idx
             )
             actual = computer.compute(page_indices_gpu, state_indices)
+            if computer.chunk_diag is not None:
+                computer.chunk_diag.log_decode(
+                    req, page_indices_gpu, seq_len - start_idx
+                )
             if (
                 mismatch_prob > 0
                 and prealloc_queue.kv_checksum_mismatch_injector.random()
@@ -4335,6 +4350,10 @@ class SchedulerDisaggregationDecodeMixin:
                     f"bootstrap_room={req.bootstrap_room} "
                     f"expected={expected:#x} got={actual:#x}"
                 )
+                if computer.per_state_indices:
+                    messages[i] += " " + computer.describe(
+                        page_indices_gpu, state_indices
+                    )
 
         # Corruption is per rank. Agree on the drop set first, or the TP ranks
         # run different batches and hang on the next collective.

@@ -38,6 +38,9 @@ class TransferKVChunk:
     # The room's send record this chunk was counted in when queued (a
     # `SendRecord`); the worker reports the chunk finished to it only.
     send_record: Optional[object] = None
+    # SGLANG_KV_CHECKSUM_CHUNK_DIAG: set once the worker logged this chunk, so
+    # a staging re-enqueue does not log it again.
+    diag_logged: bool = False
 
 
 def bind_thread_to_device(gpu_id: int) -> None:

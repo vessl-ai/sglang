@@ -1,14 +1,22 @@
 from __future__ import annotations
 
-from typing import List, Optional, Sequence, Union
+import ctypes
+import logging
+import threading
+from typing import Dict, List, NamedTuple, Optional, Sequence, Tuple, Union
 
 import torch
 
 from sglang.kernels.ops.memory.adler32 import adler32_strided_checksum
 from sglang.srt.constants import is_health_check_request
+from sglang.srt.disaggregation.base.conn import StateType
+from sglang.srt.disaggregation.utils import get_dsa_tail_state_indices
+from sglang.srt.environ import envs
 from sglang.srt.managers.schedule_batch import Req
 from sglang.srt.mem_cache.kv.alloc.id_space import IdSpaceKind
 from sglang.srt.mem_cache.memory_pool import DSATokenToKVPool, MiniMaxSparseKVPool
+
+logger = logging.getLogger(__name__)
 
 NestedInts = Sequence[int] | Sequence[Sequence[int]]
 
@@ -126,6 +134,107 @@ def _state_indices(
     return None
 
 
+_ADLER_MOD = 65521
+
+
+def adler32_combine(left: int, right: int, right_len: int) -> int:
+    """Adler-32 of left's bytes followed by right's (zlib's adler32_combine)."""
+    left_a = left & 0xFFFF
+    a = left_a + (right & 0xFFFF) - 1
+    b = (left >> 16) + (right >> 16) + (right_len % _ADLER_MOD) * (left_a - 1)
+    return ((b % _ADLER_MOD) << 16) | (a % _ADLER_MOD)
+
+
+class KvChunkSums(NamedTuple):
+    """General KV of one chunk prefill handed to the sender: its token range
+    and, per KV buffer in kv_args order, (Adler-32, bytes) of its pages."""
+
+    start: int
+    end: int
+    sums: List[Tuple[int, int]]
+
+
+class StateIndices(NamedTuple):
+    """What a checksum reads from one state type's buffers.
+
+    Each index addresses `item_len // slots_per_item` bytes: whole items when
+    slots_per_item is 1, single ring slots of a DSA tail row otherwise.
+    """
+
+    kind: str
+    indices: torch.Tensor
+    slots_per_item: int = 1
+
+
+def dsa_tail_slot_indices(descriptor: Sequence[int]) -> List[int]:
+    """Flat slot ids (row * ring + slot) of the live tail slots named by a
+    get_dsa_tail_state_indices descriptor, in the order the transfer copies
+    them."""
+    if not descriptor:
+        return []
+    row, off1, n1, off2, n2, ring = (int(v) for v in descriptor)
+    base = row * ring
+    return [base + off1 + i for i in range(n1)] + [base + off2 + i for i in range(n2)]
+
+
+def per_state_indices_for_request(
+    scheduler,
+    req: Req,
+    seq_len: int,
+    start_idx: int,
+    state_types: Sequence[StateType],
+    device: torch.device,
+) -> List[StateIndices]:
+    """One StateIndices per state type, at the addresses that type's transfer
+    uses (prefill/decode _mamba_payload, _dsa_pages_payload,
+    _dsa_tail_payload). Other types keep the single shared index."""
+    pool = scheduler.token_to_kv_pool_allocator.get_kvcache()
+    req_pool_idx = req.kv.req_pool_idx
+    shared = None
+    result: List[StateIndices] = []
+    for entry, state_type in enumerate(state_types):
+        if state_type == StateType.MAMBA:
+            state_ids = scheduler.token_to_kv_pool_allocator.state_ids(
+                scheduler.req_to_token_pool.state_sub_pool
+            )
+            indices = (
+                state_ids.ids(
+                    scheduler.req_to_token_pool.req_index_to_mamba_index_mapping[
+                        req_pool_idx
+                    ]
+                )
+                .to(torch.int64)
+                .contiguous()
+                .reshape(-1)
+            )
+            result.append(StateIndices("mamba", indices))
+        elif state_type == StateType.DSA:
+            kv_suffix = scheduler.req_to_token_pool.req_to_token[
+                req_pool_idx, start_idx:seq_len
+            ]
+            result.append(
+                StateIndices(
+                    "dsa_page", _to_page_indices_gpu(kv_suffix, pool.page_size)
+                )
+            )
+        elif state_type == StateType.DSA_TAIL:
+            descriptor = get_dsa_tail_state_indices(pool, int(req_pool_idx), seq_len)
+            slots = torch.tensor(
+                dsa_tail_slot_indices(descriptor), dtype=torch.int64, device=device
+            )
+            ring = int(descriptor[5]) if descriptor else 1
+            result.append(StateIndices("dsa_tail", slots, ring))
+        else:
+            if shared is None:
+                shared = state_indices_for_request(
+                    scheduler, req, seq_len, start_idx=start_idx
+                )
+                assert shared is not None
+            indices = shared if isinstance(shared, torch.Tensor) else shared[entry]
+            result.append(StateIndices(state_type.value, indices))
+    return result
+
+
 class KvChecksumComputer:
     def __init__(
         self,
@@ -134,6 +243,7 @@ class KvChecksumComputer:
         kv_item_lens: Sequence[int],
         state_data_ptrs: NestedInts = (),
         state_item_lens: NestedInts = (),
+        state_types: Sequence[StateType] = (),
     ):
         assert len(kv_data_ptrs) == len(kv_item_lens)
         self._device = torch.device(device)
@@ -148,13 +258,170 @@ class KvChecksumComputer:
         ]
         assert len(self._state_data_ptrs) == len(self._state_item_lens)
         assert self._kv_data_ptrs or self._state_data_ptrs
+        # Set by the caller when SGLANG_KV_CHECKSUM_CHUNK_DIAG is on.
+        self.chunk_diag: Optional[KvChunkDiag] = None
+        self.per_state_indices = envs.SGLANG_KV_CHECKSUM_PER_STATE_INDICES.get()
+        if self.per_state_indices:
+            # Per type: the nested kv_args lists, one entry per state type.
+            assert len(state_types) == len(state_data_ptrs) == len(state_item_lens)
+            self._state_types = list(state_types)
+            self._state_groups = [
+                ([int(p) for p in ptrs], [int(n) for n in lens])
+                for ptrs, lens in zip(state_data_ptrs, state_item_lens)
+            ]
+            logger.info("kv checksum: per-state indices")
+        self.chunk_expected = envs.SGLANG_KV_CHECKSUM_CHUNK_EXPECTED.get()
+        if self.chunk_expected:
+            logger.info("kv checksum: per-chunk expected")
+
+    def state_indices_for_request(
+        self, scheduler, req: Req, seq_len: int, start_idx: int = 0
+    ):
+        if not self.per_state_indices:
+            return state_indices_for_request(
+                scheduler, req, seq_len, start_idx=start_idx
+            )
+        return per_state_indices_for_request(
+            scheduler, req, seq_len, start_idx, self._state_types, self._device
+        )
+
+    def _per_state_items(
+        self, kv_page_indices_gpu: torch.Tensor, state_indices: List[StateIndices]
+    ) -> List[tuple[str, int, int, torch.Tensor]]:
+        """(kind, base pointer, bytes per index, indices) in digest order."""
+        items = [
+            ("kv", ptr, item_len, kv_page_indices_gpu)
+            for ptr, item_len in zip(self._kv_data_ptrs, self._kv_item_lens)
+        ]
+        assert len(state_indices) == len(self._state_groups)
+        for (ptrs, lens), state in zip(self._state_groups, state_indices):
+            for ptr, item_len in zip(ptrs, lens):
+                if item_len == 0:
+                    continue
+                items.append(
+                    (state.kind, ptr, item_len // state.slots_per_item, state.indices)
+                )
+        return items
+
+    def describe(
+        self,
+        kv_page_indices_gpu: torch.Tensor,
+        state_indices: List[StateIndices],
+        kv_sum: Optional[Tuple[int, int]] = None,
+    ) -> str:
+        """Bytes read and digest per buffer kind, to tell which buffer differs.
+        kv_sum, (Adler-32, bytes), replaces reading the general KV."""
+        items = self._per_state_items(kv_page_indices_gpu, state_indices)
+        parts = []
+        for kind in dict.fromkeys(item[0] for item in items):
+            if kind == "kv" and kv_sum is not None:
+                parts.append(f"kv:bytes={kv_sum[1]},digest={kv_sum[0]:#x}")
+                continue
+            mine = [item for item in items if item[0] == kind]
+            nbytes = sum(stride * indices.numel() for _, _, stride, indices in mine)
+            digest = adler32_strided_checksum(
+                [item[1] for item in mine],
+                [item[2] for item in mine],
+                [item[3] for item in mine],
+            )
+            parts.append(f"{kind}:bytes={nbytes},digest={digest:#x}")
+        return " ".join(parts)
+
+    def record_chunk(
+        self,
+        req: Req,
+        start: int,
+        end: int,
+        kv_indices: torch.Tensor,
+        page_size: int,
+        wait_event=None,
+    ) -> None:
+        """Sums the general KV of tokens [start, end) at kv_indices, the pages
+        prefill hands the sender for them: the request holds them now, and
+        their writes are done (an early send's prefix is still being written
+        on the forward stream until wait_event)."""
+        if wait_event is not None:
+            torch.cuda.current_stream().wait_event(wait_event)
+        page_ids = _to_page_indices_gpu(kv_indices, page_size)
+        sums = [
+            (
+                adler32_strided_checksum([ptr], [item_len], [page_ids]),
+                item_len * page_ids.numel(),
+            )
+            for ptr, item_len in zip(self._kv_data_ptrs, self._kv_item_lens)
+        ]
+        chunks = getattr(req, "kv_checksum_chunks", None)
+        if chunks is None:
+            chunks = req.kv_checksum_chunks = []
+        chunks.append(KvChunkSums(start, end, sums))
+
+    def kv_sum_of_chunks(
+        self, chunks: Sequence[KvChunkSums], start: int, end: int
+    ) -> Tuple[int, int]:
+        """(Adler-32, bytes) of the general KV in compute's order (each buffer
+        over all pages, buffers in kv_args order) from the recorded chunks.
+        Chunks that do not tile [start, end) are logged and summed as they
+        are, so a chunk never handed to the sender cannot match decode."""
+        covered = start
+        for chunk in chunks:
+            if chunk.start != covered:
+                break
+            covered = chunk.end
+        if covered != end or len(chunks) != len({c.start for c in chunks}):
+            logger.warning(
+                "KV checksum chunks %s do not tile %d:%d",
+                ",".join(f"{c.start}:{c.end}" for c in chunks) or "-",
+                start,
+                end,
+            )
+        digest, nbytes = 1, 0
+        for i in range(len(self._kv_data_ptrs)):
+            for chunk in chunks:
+                value, length = chunk.sums[i]
+                digest = adler32_combine(digest, value, length)
+                nbytes += length
+        return digest, nbytes
+
+    def compute_with_kv_sum(
+        self,
+        kv_sum: Tuple[int, int],
+        state_indices_gpu: Optional[torch.Tensor] | List[StateIndices] = None,
+    ) -> int:
+        """compute(), with the general KV given as kv_sum."""
+        if self.per_state_indices:
+            items = [
+                item[1:]
+                for item in self._per_state_items(
+                    torch.empty(0, dtype=torch.int64), state_indices_gpu
+                )
+                if item[0] != "kv"
+            ]
+        elif self._state_data_ptrs:
+            items = list(
+                zip(
+                    self._state_data_ptrs,
+                    self._state_item_lens,
+                    self._state_buffer_indices(state_indices_gpu),
+                )
+            )
+        else:
+            items = []
+        state_bytes = sum(stride * indices.numel() for _, stride, indices in items)
+        state = (
+            adler32_strided_checksum(
+                [item[0] for item in items],
+                [item[1] for item in items],
+                [item[2] for item in items],
+            )
+            if items
+            else 1
+        )
+        return adler32_combine(kv_sum[0], state, state_bytes)
 
     @classmethod
     def for_kv_args(cls, kv_args, device: torch.device) -> KvChecksumComputer:
         """Leaves out a DFLASH draft KV ring's two entries (rows and floor): they
         are addressed per position, not by the request's state slots."""
-        from sglang.srt.disaggregation.base.conn import StateType
-
         keep = list(range(len(kv_args.state_types)))
         if StateType.DRAFT_RING in kv_args.state_types:
             ring = kv_args.state_types.index(StateType.DRAFT_RING)
@@ -165,31 +432,401 @@ class KvChecksumComputer:
             kv_item_lens=kv_args.kv_item_lens,
             state_data_ptrs=[kv_args.state_data_ptrs[i] for i in keep],
             state_item_lens=[kv_args.state_item_lens[i] for i in keep],
+            state_types=[kv_args.state_types[i] for i in keep],
         )
 
     def compute(
         self,
         kv_page_indices_gpu: torch.Tensor,
-        state_indices_gpu: Union[None, torch.Tensor, Sequence[torch.Tensor]] = None,
+        state_indices_gpu: Union[
+            None, torch.Tensor, Sequence[torch.Tensor], List[StateIndices]
+        ] = None,
     ) -> int:
         """``state_indices_gpu`` is one tensor for every state buffer, or one
-        per state entry (`state_indices_for_request`)."""
+        per state entry (`state_indices_for_request`), or with
+        SGLANG_KV_CHECKSUM_PER_STATE_INDICES one StateIndices per entry."""
         assert kv_page_indices_gpu.is_cuda and kv_page_indices_gpu.is_contiguous()
+        if self.per_state_indices:
+            items = self._per_state_items(kv_page_indices_gpu, state_indices_gpu)
+            for _, _, _, indices in items:
+                assert indices.is_cuda and indices.is_contiguous()
+            return adler32_strided_checksum(
+                [item[1] for item in items],
+                [item[2] for item in items],
+                [item[3] for item in items],
+            )
         all_ptrs = list(self._kv_data_ptrs)
         all_lens = list(self._kv_item_lens)
         all_indices: List[torch.Tensor] = [kv_page_indices_gpu] * len(
             self._kv_data_ptrs
         )
         if self._state_data_ptrs:
-            assert state_indices_gpu is not None
-            if isinstance(state_indices_gpu, torch.Tensor):
-                per_entry = [state_indices_gpu] * len(self._state_entry_sizes)
-            else:
-                per_entry = list(state_indices_gpu)
-                assert len(per_entry) == len(self._state_entry_sizes)
-            for indices, size in zip(per_entry, self._state_entry_sizes):
+            for indices in self._state_buffer_indices(state_indices_gpu):
                 assert indices.is_cuda and indices.is_contiguous()
-                all_indices += [indices] * size
+                all_indices.append(indices)
             all_ptrs += self._state_data_ptrs
             all_lens += self._state_item_lens
         return adler32_strided_checksum(all_ptrs, all_lens, all_indices)
+
+    def _state_buffer_indices(self, state_indices_gpu) -> List[torch.Tensor]:
+        """The indices of each flattened state buffer: one tensor shared by
+        every buffer, or one per state entry."""
+        assert state_indices_gpu is not None
+        if isinstance(state_indices_gpu, torch.Tensor):
+            per_entry = [state_indices_gpu] * len(self._state_entry_sizes)
+        else:
+            per_entry = list(state_indices_gpu)
+            assert len(per_entry) == len(self._state_entry_sizes)
+        result: List[torch.Tensor] = []
+        for indices, size in zip(per_entry, self._state_entry_sizes):
+            result += [indices] * size
+        return result
+
+
+# --- Opt-in chunk diagnostics (SGLANG_KV_CHECKSUM_CHUNK_DIAG) ---------------
+#
+# Three log lines describe the general KV of one logical page range, so a
+# checksum mismatch can be placed: the Mooncake worker right before it copies
+# a chunk ("worker"), prefill's last chunk re-reading every chunk at the page
+# list the request holds then ("final"), and decode before its first forward
+# ("decode"). Decode never learns prefill's chunk boundaries, so digests are
+# reported per fixed cell of pages counted from the first page the transfer
+# sends (CELL_TOKENS tokens, at least one page), and are sums mod 2**32 over
+# rows: a cell split between two chunks is the sum of the two chunks' values
+# for that cell. A row is one token of one KV buffer; each is hashed with its
+# buffer and logical position, so moving a page changes the digest. Main-model and draft buffers, and the
+# rows a range holds versus the unused rows of its last page, are summed apart.
+# A failure inside the diagnostic is logged and never reaches the request.
+
+_MASK32 = (1 << 32) - 1
+
+
+def _signed64(value: int) -> int:
+    value &= (1 << 64) - 1
+    return value - (1 << 64) if value >= 1 << 63 else value
+
+
+_MIX1 = _signed64(0xBF58476D1CE4E5B9)
+_MIX2 = _signed64(0x94D049BB133111EB)
+_SALT_BUFFER = _signed64(0x9E3779B97F4A7C15)
+_SALT_POSITION = _signed64(0xC2B2AE3D27D4EB4F)
+
+
+def _shr(x: torch.Tensor, bits: int) -> torch.Tensor:
+    """Logical right shift of int64 values."""
+    return (x >> bits) & ((1 << (64 - bits)) - 1)
+
+
+def _mix64(x: torch.Tensor) -> torch.Tensor:
+    """splitmix64 finalizer, wrapping int64 arithmetic."""
+    x = x ^ _shr(x, 30)
+    x = x * _MIX1
+    x = x ^ _shr(x, 27)
+    x = x * _MIX2
+    return x ^ _shr(x, 31)
+
+
+class _DeviceBytes:
+    """Exposes a registered device buffer to torch.as_tensor without a copy."""
+
+    def __init__(self, ptr: int, nbytes: int):
+        self.__cuda_array_interface__ = {
+            "shape": (nbytes,),
+            "typestr": "|u1",
+            "data": (ptr, False),
+            "version": 3,
+        }
+
+
+def _byte_rows(
+    ptr: int, nbytes: int, item_len: int, device: torch.device
+) -> torch.Tensor:
+    """The buffer at ptr as uint8 [items, item_len]."""
+    if device.type == "cuda":
+        flat = torch.as_tensor(_DeviceBytes(ptr, nbytes))
+    else:
+        flat = torch.frombuffer(
+            (ctypes.c_uint8 * nbytes).from_address(ptr), dtype=torch.uint8
+        )
+    return flat[: nbytes // item_len * item_len].view(-1, item_len)
+
+
+def pages_hash(page_ids: Sequence[int] | torch.Tensor, rel_page_start: int) -> int:
+    """Order-sensitive hash of a page id list, computed on CPU."""
+    ids = torch.as_tensor(page_ids, dtype=torch.int64).cpu().reshape(-1)
+    positions = torch.arange(
+        rel_page_start, rel_page_start + ids.numel(), dtype=torch.int64
+    )
+    return int(_mix64(ids + positions * _SALT_POSITION).sum().item()) & _MASK32
+
+
+class RangeDigest(NamedTuple):
+    rows: int
+    unused_rows: int
+    # group ("main" | "draft") -> cell -> digest, for held and unused rows.
+    held: Dict[str, Dict[int, int]]
+    unused: Dict[str, Dict[int, int]]
+
+    def format(self) -> str:
+        def cells(values: Dict[int, int]) -> str:
+            return (
+                ",".join(f"{c}:{v:08x}" for c, v in sorted(values.items())) or "-"
+            )
+
+        parts = [f"rows={self.rows}/{self.unused_rows}"]
+        for group in self.held:
+            parts.append(f"{group}={cells(self.held[group])}")
+            parts.append(f"{group}_unused={cells(self.unused[group])}")
+        return " ".join(parts)
+
+
+class KvChunkDiag:
+    CELL_TOKENS = 4096
+    BATCH_TOKENS = 4096
+
+    def __init__(
+        self,
+        device: torch.device,
+        rank: int,
+        page_size: int,
+        kv_data_ptrs: Sequence[int],
+        kv_data_lens: Sequence[int],
+        kv_item_lens: Sequence[int],
+        num_draft_entries: int,
+    ):
+        self._device = torch.device(device)
+        self._rank = int(rank)
+        self._page_size = int(page_size)
+        self._cell_pages = max(1, self.CELL_TOKENS // self._page_size)
+        self._batch_pages = max(1, self.BATCH_TOKENS // self._page_size)
+        num_main = len(kv_data_ptrs) - int(num_draft_entries)
+        self._groups = ["main"] + (["draft"] if num_draft_entries else [])
+        # (salt from the buffer's ordinal in kv_args, group, uint8 [pages, item_len])
+        self._buffers: List[Tuple[int, str, torch.Tensor]] = []
+        for i, (ptr, nbytes, item_len) in enumerate(
+            zip(kv_data_ptrs, kv_data_lens, kv_item_lens)
+        ):
+            if not item_len or not nbytes:
+                continue
+            assert item_len % self._page_size == 0, (item_len, self._page_size)
+            self._buffers.append(
+                (
+                    _signed64((i + 1) * _SALT_BUFFER),
+                    "draft" if i >= num_main else "main",
+                    _byte_rows(int(ptr), int(nbytes), int(item_len), self._device),
+                )
+            )
+        self._weights: Dict[int, torch.Tensor] = {}
+        self._worker_seq: Dict[int, int] = {}
+        self._worker_lock = threading.Lock()
+        self._stream = (
+            torch.cuda.Stream(self._device) if self._device.type == "cuda" else None
+        )
+        logger.info(
+            "kv checksum: chunk diag cell_pages=%d rank=%d buffers=%d draft=%d",
+            self._cell_pages,
+            self._rank,
+            len(self._buffers),
+            num_draft_entries,
+        )
+
+    @classmethod
+    def from_kv_args(cls, kv_args, device, page_size: int) -> Optional["KvChunkDiag"]:
+        if not envs.SGLANG_KV_CHECKSUM_CHUNK_DIAG.get():
+            return None
+        return cls(
+            device=device,
+            rank=kv_args.engine_rank,
+            page_size=page_size,
+            kv_data_ptrs=kv_args.kv_data_ptrs,
+            kv_data_lens=kv_args.kv_data_lens,
+            kv_item_lens=kv_args.kv_item_lens,
+            num_draft_entries=getattr(kv_args, "num_draft_entries", 0) or 0,
+        )
+
+    def _word_weights(self, words: int) -> torch.Tensor:
+        weights = self._weights.get(words)
+        if weights is None:
+            weights = _mix64(torch.arange(1, words + 1, dtype=torch.int64))
+            weights = weights.to(self._device)
+            if self._stream is not None:
+                # Shared by the worker's side stream and the scheduler's stream.
+                torch.cuda.current_stream(self._device).synchronize()
+            self._weights[words] = weights
+        return weights
+
+    def digest(
+        self, page_ids: torch.Tensor, rel_page_start: int, rows: int
+    ) -> RangeDigest:
+        """Digests of the pages page_ids names, which hold logical pages
+        [rel_page_start, rel_page_start + len) of the transfer; the first
+        `rows` tokens of the range are held, the rest unused."""
+        ps = self._page_size
+        page_ids = page_ids.to(device=self._device, dtype=torch.int64).reshape(-1)
+        num_pages = page_ids.numel()
+        rows = min(int(rows), num_pages * ps)
+        held = {g: {} for g in self._groups}
+        unused = {g: {} for g in self._groups}
+        if num_pages == 0:
+            return RangeDigest(0, 0, held, unused)
+        first_cell = rel_page_start // self._cell_pages
+        num_cells = (
+            rel_page_start + num_pages - 1
+        ) // self._cell_pages - first_cell + 1
+        # Per group, [cells * 2]: held rows at 2c, unused rows at 2c + 1.
+        sums = {
+            g: torch.zeros(num_cells * 2, dtype=torch.int64, device=self._device)
+            for g in self._groups
+        }
+        counts = torch.zeros(num_cells * 2, dtype=torch.int64, device=self._device)
+        row_in_page = torch.arange(ps, dtype=torch.int64, device=self._device)
+        for start in range(0, num_pages, self._batch_pages):
+            ids = page_ids[start : start + self._batch_pages]
+            local = torch.arange(
+                start, start + ids.numel(), dtype=torch.int64, device=self._device
+            )
+            token = local[:, None] * ps + row_in_page[None, :]
+            position = token + rel_page_start * ps
+            cell = (local + rel_page_start) // self._cell_pages - first_cell
+            key = (cell[:, None] * 2 + (token >= rows).to(torch.int64)).reshape(-1)
+            counts.index_add_(0, key, torch.ones_like(key))
+            for salt, group, buf in self._buffers:
+                data = buf.index_select(0, ids).view(ids.numel(), ps, -1)
+                if data.shape[-1] % 4 == 0:
+                    data = data.view(torch.int32)
+                words = data.to(torch.int64)
+                row = (words * self._word_weights(words.shape[-1])).sum(-1)
+                row = _mix64(row + salt + position * _SALT_POSITION)
+                sums[group].index_add_(0, key, row.reshape(-1))
+        present = counts.tolist()
+        for group, values in sums.items():
+            for i, value in enumerate(values.tolist()):
+                if present[i]:
+                    cell, is_unused = divmod(i, 2)
+                    target = unused if is_unused else held
+                    target[group][cell + first_cell] = value & _MASK32
+        return RangeDigest(rows, num_pages * ps - rows, held, unused)
+
+    def _run(self, fn):
+        if self._stream is None:
+            return fn()
+        with torch.cuda.device(self._device), torch.cuda.stream(self._stream):
+            return fn()
+
+    @staticmethod
+    def _guarded(point: str, fn) -> None:
+        try:
+            fn()
+        except Exception as e:  # never fail a request or the sender thread
+            logger.warning("KV diag %s failed: %r", point, e)
+
+    # Mooncake transfer worker, after the chunk's events, before its copies.
+    def log_worker(
+        self,
+        room: int,
+        index_slice,
+        page_ids,
+        num_kv_tokens: Optional[int],
+        is_last_chunk: bool,
+    ) -> None:
+        self._guarded(
+            "worker",
+            lambda: self._log_worker(
+                room, index_slice, page_ids, num_kv_tokens, is_last_chunk
+            ),
+        )
+
+    def _log_worker(
+        self, room, index_slice, page_ids, num_kv_tokens, is_last_chunk
+    ) -> None:
+        # A slice, except under KV sharding (an index array): its first page.
+        if isinstance(index_slice, slice):
+            rel_page_start = index_slice.start or 0
+        else:
+            rel_page_start = int(index_slice[0]) if len(index_slice) else 0
+        with self._worker_lock:
+            seq = self._worker_seq.pop(room, 0)
+            if not is_last_chunk:
+                self._worker_seq[room] = seq + 1
+        ids = torch.as_tensor(page_ids, dtype=torch.int64).reshape(-1)
+        rows = ids.numel() * self._page_size if num_kv_tokens is None else num_kv_tokens
+        digest = self._run(lambda: self.digest(ids, rel_page_start, rows))
+        logger.info(
+            "KV diag worker room=%s rank=%d chunk=%d pages=%d:%d pages_hash=%08x %s",
+            room,
+            self._rank,
+            seq,
+            rel_page_start,
+            rel_page_start + ids.numel(),
+            pages_hash(ids, rel_page_start),
+            digest.format(),
+        )
+
+    # Prefill: each page list the scheduler handed to the sender.
+    def record_sent(
+        self, req: Req, seg_start: int, seg_end: int, kv_indices: torch.Tensor
+    ) -> None:
+        self._guarded(
+            "record", lambda: self._record_sent(req, seg_start, seg_end, kv_indices)
+        )
+
+    def _record_sent(self, req, seg_start, seg_end, kv_indices) -> None:
+        sent = getattr(req, "kv_diag_sent", None)
+        if sent is None:
+            sent = req.kv_diag_sent = []
+        page_ids = _to_page_indices_gpu(kv_indices, self._page_size).clone()
+        sent.append((seg_start, seg_end, page_ids))
+
+    # Prefill's last chunk: every recorded chunk at the page list held now.
+    def log_final(self, scheduler, req: Req) -> None:
+        sent = getattr(req, "kv_diag_sent", None) or []
+        req.kv_diag_sent = None
+        self._guarded("final", lambda: self._log_final(scheduler, req, sent))
+
+    def _log_final(self, scheduler, req: Req, sent) -> None:
+        rel_page_start = 0
+        for seq, (seg_start, seg_end, sent_ids) in enumerate(sent):
+            raw = scheduler.req_to_token_pool.req_to_token[
+                req.kv.req_pool_idx, seg_start:seg_end
+            ]
+            current = _to_page_indices_gpu(
+                scheduler.token_to_kv_pool_allocator.translate_kv_indices_for_transfer(
+                    raw
+                ),
+                self._page_size,
+            )
+            if current.numel() == sent_ids.numel():
+                changed = int((current != sent_ids).sum().item())
+            else:
+                changed = max(current.numel(), sent_ids.numel())
+            digest = self.digest(current, rel_page_start, seg_end - seg_start)
+            logger.info(
+                "KV diag final room=%s rank=%d chunk=%d pages=%d:%d "
+                "pages_hash=%08x sent_pages_hash=%08x pages_same=%d "
+                "changed_pages=%d %s",
+                req.bootstrap_room,
+                self._rank,
+                seq,
+                rel_page_start,
+                rel_page_start + sent_ids.numel(),
+                pages_hash(current, rel_page_start),
+                pages_hash(sent_ids, rel_page_start),
+                int(changed == 0),
+                changed,
+                digest.format(),
+            )
+            rel_page_start += sent_ids.numel()
+
+    # Decode, before the first forward: the whole range it received.
+    def log_decode(self, req: Req, page_ids: torch.Tensor, rows: int) -> None:
+        self._guarded("decode", lambda: self._log_decode(req, page_ids, rows))
+
+    def _log_decode(self, req: Req, page_ids: torch.Tensor, rows: int) -> None:
+        digest = self.digest(page_ids, 0, rows)
+        logger.info(
+            "KV diag decode room=%s rank=%d pages=0:%d %s",
+            req.bootstrap_room,
+            self._rank,
+            page_ids.numel(),
+            digest.format(),
+        )
