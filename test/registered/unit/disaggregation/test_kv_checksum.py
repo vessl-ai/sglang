@@ -1,7 +1,9 @@
 """Tests for KV checksum integration in PD disaggregation."""
 
 import ctypes
+import logging
 import random
+import re
 import unittest
 import zlib
 from types import SimpleNamespace
@@ -14,6 +16,7 @@ from sglang.srt.disaggregation.base.conn import StateType
 from sglang.srt.disaggregation.checksum import (
     KvChecksumComputer,
     KvChunkDiag,
+    KvMatchedLog,
     adler32_combine,
     is_health_check_req,
     per_state_indices_for_request,
@@ -842,8 +845,8 @@ class TestPerStateIndices(unittest.TestCase):
         # The transfer's _mamba_payload sends the request's slot through the
         # state sub-pool's ids; the checksum reads the same slot.
         cell = _HybridDsaCell()
-        cell.scheduler.token_to_kv_pool_allocator.state_ids = lambda sub_pool: (
-            IdSpace(key=(sub_pool, None), write=lambda ids: ids - 1)
+        cell.scheduler.token_to_kv_pool_allocator.state_ids = lambda sub_pool: IdSpace(
+            key=(sub_pool, None), write=lambda ids: ids - 1
         )
         mamba = cell.states(257)[0]
         self.assertEqual(mamba.kind, "mamba")
@@ -1457,7 +1460,309 @@ class TestChunkExpected(unittest.TestCase):
         self.assertFalse(hasattr(self.req, "kv_checksum_chunks"))
         with self.assertLogs(logger, level="INFO") as logs:
             self._computer()
-        self.assertEqual(logs.output, [f"INFO:{logger}:kv checksum: per-chunk expected"])
+        self.assertEqual(
+            logs.output, [f"INFO:{logger}:kv checksum: per-chunk expected"]
+        )
+
+
+class TestSentNoDescribe(unittest.TestCase):
+    """SGLANG_KV_CHECKSUM_SENT_NO_DESCRIBE: prefill's `KV checksum sent`
+    line without the per-buffer digests that re-read the buffers."""
+
+    SEQ_LEN = 257
+
+    def setUp(self):
+        self.cell = _HybridDsaCell()
+        self.kv_idx = torch.tensor([2, 0])
+        self.states = self.cell.states(self.SEQ_LEN)
+        patcher = patch(
+            "sglang.srt.disaggregation.checksum.adler32_strided_checksum",
+            Mock(side_effect=_ref_items_adler32),
+        )
+        self.adler = patcher.start()
+        self.addCleanup(patcher.stop)
+
+    def _computer(self, chunk_expected, no_describe):
+        with (
+            envs.SGLANG_KV_CHECKSUM_PER_STATE_INDICES.override(True),
+            envs.SGLANG_KV_CHECKSUM_CHUNK_EXPECTED.override(chunk_expected),
+            envs.SGLANG_KV_CHECKSUM_SENT_NO_DESCRIBE.override(no_describe),
+        ):
+            computer = self.cell.computer()
+        # compute() on CPU tensors: the same bytes, without the CUDA asserts.
+        computer.compute = lambda kv_pages, states: _ref_items_adler32(
+            *zip(*[item[1:] for item in computer._per_state_items(kv_pages, states)])
+        )
+        computer.state_indices_for_request = lambda *args, **kwargs: self.states
+        computer.describe = Mock(wraps=computer.describe)
+        return computer
+
+    def _send(self, computer):
+        """(digest, `KV checksum sent` line, buffer reads) of the last chunk."""
+        req = _make_req(0, self.SEQ_LEN)
+        if computer.chunk_expected:
+            row = self.cell.scheduler.req_to_token_pool.req_to_token[1]
+            computer.record_chunk(req, 0, 256, row[0:256], self.cell.page_size)
+            computer.record_chunk(
+                req, 256, self.SEQ_LEN, row[256 : self.SEQ_LEN], self.cell.page_size
+            )
+            req.start_send_idx = self.SEQ_LEN  # nothing left for the last chunk
+        sched = _FakePrefillScheduler(computer)
+        self.adler.reset_mock()
+        with (
+            patch.object(
+                SchedulerDisaggregationPrefillMixin,
+                "_send_kv_chunk",
+                lambda *args, **kwargs: None,
+            ),
+            patch(
+                "sglang.srt.disaggregation.prefill.page_indices_for_request",
+                lambda *args, **kwargs: self.kv_idx,
+            ),
+            self.assertLogs("sglang.srt.disaggregation.prefill", level="INFO") as logs,
+        ):
+            sched.send_kv_chunk(req, last_chunk=True)
+        ((_, digest, _), _) = sched.disagg_metadata_buffers.set_kv_checksum.call_args
+        (line,) = [m for m in logs.output if "KV checksum sent" in m]
+        return digest, line.split(":", 2)[2], self.adler.call_count
+
+    def test_same_digest_without_the_describe_reads(self):
+        for chunk_expected in (False, True):
+            with self.subTest(chunk_expected=chunk_expected):
+                described = self._computer(chunk_expected, no_describe=False)
+                d_digest, d_line, d_reads = self._send(described)
+                described.describe.assert_called_once()
+                plain = self._computer(chunk_expected, no_describe=True)
+                p_digest, p_line, p_reads = self._send(plain)
+                plain.describe.assert_not_called()
+                self.assertEqual(p_digest, d_digest)
+                head = f"KV checksum sent req=r0 bootstrap_room=12345 digest={d_digest:#x} "
+                self.assertTrue(d_line.startswith(head), d_line)
+                self.assertRegex(
+                    d_line[len(head) :],
+                    r"^kv:\S+ mamba:\S+ dsa_page:\S+ dsa_tail:\S+$",
+                )
+                if chunk_expected:
+                    # The general KV's sum came from the chunks: kept, no read.
+                    kv_part = d_line[len(head) :].split(" ")[0]
+                    self.assertEqual(p_line, head + kv_part)
+                    self.assertEqual(p_reads, 1)  # the state part of the digest
+                    self.assertEqual(d_reads, 1 + 3)  # + mamba, dsa_page, dsa_tail
+                else:
+                    self.assertEqual(p_line, head.rstrip())  # no trailing space
+                    self.assertEqual(p_reads, 0)  # compute() is the stand-in
+                    self.assertEqual(d_reads, 4)  # kv, mamba, dsa_page, dsa_tail
+
+    def test_switch_is_off_by_default_and_logs_once_when_on(self):
+        logger = "sglang.srt.disaggregation.checksum"
+        with envs.SGLANG_KV_CHECKSUM_PER_STATE_INDICES.override(True):
+            with self.assertLogs(logger, level="INFO") as off:
+                self.assertTrue(self.cell.computer().sent_describe)
+            with (
+                envs.SGLANG_KV_CHECKSUM_SENT_NO_DESCRIBE.override(True),
+                self.assertLogs(logger, level="INFO") as on,
+            ):
+                self.assertFalse(self.cell.computer().sent_describe)
+        self.assertEqual(off.output, [f"INFO:{logger}:kv checksum: per-state indices"])
+        self.assertEqual(
+            on.output,
+            [
+                f"INFO:{logger}:kv checksum: per-state indices",
+                f"INFO:{logger}:kv checksum: sent line without describe",
+            ],
+        )
+
+
+_MATCHED_RE = re.compile(
+    r"KV checksum matched req=(\S+) bootstrap_room=(\S+) check=(\d+) rank=(\d+)$"
+)
+
+
+def _matched_transfers(lines, tp_size):
+    """What a log reader counts: (req, room, check) with a line from every
+    TP rank is one transfer that matched on all of them."""
+    ranks = {}
+    for line in lines:
+        m = _MATCHED_RE.search(line)
+        if m:
+            ranks.setdefault(m.groups()[:3], set()).add(int(m.group(4)))
+    return sorted(k for k, v in ranks.items() if v == set(range(tp_size)))
+
+
+class TestMatchedLog(unittest.TestCase):
+    """SGLANG_KV_CHECKSUM_MATCHED_LOG on CPU: decode's verification with a
+    stand-in computer, the drop-set collective standing in for TP peers."""
+
+    TP = 4
+    LOGGER = "sglang.srt.disaggregation.checksum"
+
+    def _computer(self, rank, got, matched_log=True):
+        """got: rid -> the digest this rank computes for it."""
+        log = None
+        if matched_log:
+            with envs.SGLANG_KV_CHECKSUM_MATCHED_LOG.override(True):
+                log = KvMatchedLog.from_kv_args(SimpleNamespace(engine_rank=rank))
+        return SimpleNamespace(
+            compute=Mock(side_effect=lambda pages, states: got[pages]),
+            describe=Mock(return_value="kv:bytes=0,digest=0x1"),
+            state_indices_for_request=Mock(return_value=None),
+            per_state_indices=True,
+            chunk_diag=None,
+            matched_log=log,
+        )
+
+    def _verify(self, scheds, reqs_per_rank, reduce=None):
+        """One verification call on every rank; returns the drop flags each
+        rank saw and the number of collective calls."""
+        local = [None] * len(scheds)
+        collectives = []
+
+        def all_reduce(flags, group, op):
+            collectives.append(list(flags))
+            return reduce(flags) if reduce else flags
+
+        for r, (sched, reqs) in enumerate(zip(scheds, reqs_per_rank)):
+            batch = SimpleNamespace(reqs=list(reqs))
+            batch.filter_batch = lambda *, keep_indices, b=batch: setattr(
+                b, "reqs", [b.reqs[i] for i in keep_indices]
+            )
+            with (
+                patch("sglang.srt.disaggregation.decode.all_reduce_flags", all_reduce),
+                patch(
+                    "sglang.srt.disaggregation.decode.page_indices_for_request",
+                    lambda s, req, seq_len, start_idx=0: req.rid,
+                ),
+                patch("sglang.srt.disaggregation.decode.prepare_abort"),
+                envs.SGLANG_IS_IN_CI.override(False),
+            ):
+                sched._verify_kv_checksums(batch)
+            local[r] = [req.rid for req in batch.reqs]
+        return local, len(collectives)
+
+    def _ranks(self, got_per_rank, matched_log=True):
+        return [
+            _FakeScheduler(
+                self._computer(r, got, matched_log),
+                torch.zeros(1, 1, dtype=torch.int64),
+            )
+            for r, got in enumerate(got_per_rank)
+        ]
+
+    def _lines(self, fn):
+        with self.assertLogs(self.LOGGER, level="INFO") as logs:
+            logging.getLogger(self.LOGGER).info("-")  # assertLogs needs one line
+            fn()
+        return [m for m in logs.output if "KV checksum matched" in m]
+
+    @staticmethod
+    def _reqs(*rids, expected=0x55):
+        return [
+            _make_req(expected, 4, rid=rid, bootstrap_host=f"h-{rid}") for rid in rids
+        ]
+
+    def test_four_ranks_matching_in_one_check_count_once(self):
+        scheds = self._ranks([{"a": 0x55}] * self.TP)
+        lines = self._lines(
+            lambda: (
+                self._verify(scheds, [[]] * self.TP),  # a call with nothing in it
+                self._verify(scheds, [self._reqs("a") for _ in range(self.TP)]),
+            )
+        )
+        self.assertEqual(len(lines), self.TP)
+        self.assertEqual(
+            lines[0].split(":", 2)[2],
+            "KV checksum matched req=a bootstrap_room=12345 check=2 rank=0",
+        )
+        self.assertEqual(_matched_transfers(lines, self.TP), [("a", "12345", "2")])
+
+    def test_skipped_and_mismatched_transfers_leave_no_line(self):
+        # "ok" matches everywhere; "bad" differs on rank 2 only; "peer"
+        # matches on these ranks but the collective reports it dropped (a
+        # rank outside the test differed); "skip" has no digest, "nosig"
+        # comes from a prefill of another layout, then a health check.
+        got = [{"ok": 0x55, "bad": 0x55, "peer": 0x55} for _ in range(self.TP)]
+        got[2]["bad"] = 0x66
+        scheds = self._ranks(got)
+        for s in scheds:
+            s.disagg_decode_prealloc_queue.kv_manager.should_verify_kv_checksum = (
+                lambda addr: addr != "h-nosig:8998"
+            )
+        reqs = lambda: (
+            self._reqs("ok", "bad", "peer", "nosig")
+            + self._reqs("skip", expected=0)
+            + self._reqs("HEALTH_CHECK_1")
+        )
+        # The MAX over ranks: rank 2 flags "bad", the outside rank "peer".
+        drops = [0, 1, 1, 0, 0, 0]
+        lines = self._lines(
+            lambda: self._verify(
+                scheds,
+                [reqs() for _ in range(self.TP)],
+                reduce=lambda f: [max(x, y) for x, y in zip(f, drops)],
+            )
+        )
+        self.assertEqual(len(lines), self.TP)
+        self.assertEqual(_matched_transfers(lines, self.TP), [("ok", "12345", "1")])
+
+    def test_lines_of_different_checks_or_missing_ranks_do_not_count(self):
+        scheds = self._ranks([{"a": 0x55, "b": 0x55}] * self.TP)
+        # Check 1: "a" verified on ranks 0 and 1 only (the others had no
+        # digest for it); check 2: on ranks 2 and 3. "b": ranks 0..2 only.
+        first = [self._reqs("a", "b") for _ in range(2)] + [
+            self._reqs("a", expected=0) + self._reqs("b"),
+            self._reqs("a", "b", expected=0),
+        ]
+        second = [self._reqs("a", expected=0) for _ in range(2)] + [
+            self._reqs("a") for _ in range(2)
+        ]
+        lines = self._lines(
+            lambda: (self._verify(scheds, first), self._verify(scheds, second))
+        )
+        self.assertEqual(
+            sorted(_MATCHED_RE.search(line).group(1, 3, 4) for line in lines),
+            [
+                ("a", "1", "0"),
+                ("a", "1", "1"),
+                ("a", "2", "2"),
+                ("a", "2", "3"),
+                ("b", "1", "0"),
+                ("b", "1", "1"),
+                ("b", "1", "2"),
+            ],
+        )
+        self.assertEqual(_matched_transfers(lines, self.TP), [])
+
+    def test_same_reads_collectives_and_drops_with_the_log_on_or_off(self):
+        got = [{"ok": 0x55, "bad": 0x66}] * self.TP
+        counts = {}
+        for on in (False, True):
+            scheds = self._ranks(got, matched_log=on)
+            dropped, collectives = self._verify(
+                scheds, [self._reqs("ok", "bad") for _ in range(self.TP)]
+            )
+            c = scheds[0].kv_checksum_computer
+            counts[on] = (
+                c.compute.call_count,
+                c.describe.call_count,
+                c.state_indices_for_request.call_count,
+                collectives,
+                dropped,
+            )
+        self.assertEqual(counts[True], counts[False])
+        self.assertEqual(counts[True][:4], (2, 1, 2, self.TP))
+
+    def test_switch_is_off_by_default_and_logs_once_when_on(self):
+        kv_args = SimpleNamespace(engine_rank=3)
+        with self.assertNoLogs(self.LOGGER, level="INFO"):
+            self.assertIsNone(KvMatchedLog.from_kv_args(kv_args))
+        with (
+            envs.SGLANG_KV_CHECKSUM_MATCHED_LOG.override(True),
+            self.assertLogs(self.LOGGER, level="INFO") as logs,
+        ):
+            KvMatchedLog.from_kv_args(kv_args)
+        self.assertEqual(
+            logs.output, [f"INFO:{self.LOGGER}:kv checksum: matched log rank=3"]
+        )
 
 
 if __name__ == "__main__":
