@@ -47,6 +47,7 @@ import torch.distributed as dist
 
 from sglang.srt.configs.mamba_utils import Mamba2CacheParams
 from sglang.srt.constants import GPU_MEMORY_TYPE_KV_CACHE
+from sglang.srt.disaggregation import hc_prealloc_diag
 from sglang.srt.disaggregation.base import KVPoll
 from sglang.srt.disaggregation.base.conn import KVTransferDestination, StateType
 from sglang.srt.disaggregation.checksum import (
@@ -474,6 +475,7 @@ class DecodePreallocQueue(DecodeHiCachePreallocMixin):
     """
 
     _defer_publish: bool = False
+    hc_prealloc_diag: Optional[hc_prealloc_diag.PreallocDiag] = None
 
     def __init__(
         self,
@@ -601,6 +603,7 @@ class DecodePreallocQueue(DecodeHiCachePreallocMixin):
             )
         else:
             self.scheduler.kv_checksum_computer = None
+        self.hc_prealloc_diag = hc_prealloc_diag.create(self)
 
     def _uses_swa_tail_prealloc(self) -> bool:
         return (
@@ -1662,11 +1665,16 @@ class DecodePreallocQueue(DecodeHiCachePreallocMixin):
         if is_pp_mode and (pp_good_rids is None or pp_bad_rids is None):
             raise ValueError("PP consensus is required when pp_size > 1")
 
+        diag = self.hc_prealloc_diag
+        if diag is not None:
+            diag.begin_round()
         self._resolve_pending_reqs()
         self._update_handshake_waiters(None, pp_good_rids, pp_bad_rids)
         rids_to_check = set(pp_good_rids) | set(pp_bad_rids) if is_pp_mode else None
         if not self.queue:
             # Nothing to preallocate: skip the capacity budgets below.
+            if diag is not None:
+                diag.end_round((), rids_to_check)
             return [], []
 
         failed_reqs = []
@@ -1722,6 +1730,8 @@ class DecodePreallocQueue(DecodeHiCachePreallocMixin):
                 decode_req.kv_receiver = None
                 failed_reqs.append(decode_req)
                 indices_to_remove.add(i)
+                if diag is not None:
+                    diag.failed(decode_req.req.rid, "abort")
 
         # HiSparse physical constraint: max requests by device buffer capacity.
         # Each admitted req needs a padded buffer plus its speculative scratch.
@@ -1768,11 +1778,19 @@ class DecodePreallocQueue(DecodeHiCachePreallocMixin):
                 continue
 
             if self.req_to_metadata_buffer_idx_allocator.available_size() <= 0:
+                if diag is not None:
+                    diag.reject(
+                        decode_req.req.rid,
+                        "metadata",
+                        available=self.req_to_metadata_buffer_idx_allocator.available_size(),
+                    )
                 break
 
             if self.scheduler.enable_lora and not self.scheduler.can_schedule_lora_req(
                 decode_req.req, running_loras
             ):
+                if diag is not None:
+                    diag.skip_lora(decode_req.req.rid)
                 continue
 
             if (
@@ -1785,16 +1803,33 @@ class DecodePreallocQueue(DecodeHiCachePreallocMixin):
             ):
                 if not self._pre_alloc_host(decode_req):
                     self.host_pool_blocked = True
+                    if diag is not None:
+                        diag.reject(decode_req.req.rid, "host_pool")
                     break
                 preallocated_reqs.append(decode_req)
                 indices_to_remove.add(i)
+                if diag is not None:
+                    diag.admitted(
+                        decode_req.req.rid, pre_alloc_fill_len(decode_req.req), None, None
+                    )
                 if self.scheduler.enable_lora:
                     running_loras.add(decode_req.req.lora_id)
                 continue
 
             if self.req_to_token_pool.available_size() <= 0:
+                if diag is not None:
+                    diag.reject(
+                        decode_req.req.rid,
+                        "req_slot",
+                        available=self.req_to_token_pool.available_size(),
+                    )
                 break
 
+            mamba_before = (
+                hc_prealloc_diag.mamba_slots(self.scheduler.pool_stats_observer)
+                if diag is not None
+                else None
+            )
             # Reserve enough Mamba capacity for radix COW and tracking buffers
             # before prefix matching can bind state or lock cached entries.
             if not ensure_mamba_capacity(
@@ -1803,9 +1838,13 @@ class DecodePreallocQueue(DecodeHiCachePreallocMixin):
                 [decode_req.req],
                 self.tree_cache,
             ):
+                if diag is not None:
+                    diag.reject(decode_req.req.rid, "mamba", **(mamba_before or {}))
                 break
 
             if hisparse_req_budget <= 0:
+                if diag is not None:
+                    diag.reject(decode_req.req.rid, "hisparse")
                 break
 
             # Memory estimation: don't add if the projected memory cannot be met
@@ -1888,17 +1927,43 @@ class DecodePreallocQueue(DecodeHiCachePreallocMixin):
                 }
 
             state_slots = self._pending_state_slots(decode_req.req)
+            reservation = self._prealloc_demand(
+                decode_req.req,
+                full_required_for_admission,
+                reserved=True,
+                state_slots=state_slots,
+                window_tokens=window_admission_tokens,
+            )
             if not self._prealloc_reservation_fits(
-                self._prealloc_demand(
-                    decode_req.req,
-                    full_required_for_admission,
-                    reserved=True,
-                    state_slots=state_slots,
-                    window_tokens=window_admission_tokens,
-                ),
+                reservation,
                 full_allocatable_tokens=full_allocatable_tokens,
                 window_allocatable_tokens=window_allocatable_tokens,
             ):
+                if diag is not None:
+                    # Read before the unlock below, as the refusal saw the pool.
+                    diag.reject_kv(
+                        decode_req.req.rid,
+                        {
+                            "full_required_for_admission": full_required_for_admission,
+                            "full_allocatable_tokens": full_allocatable_tokens,
+                        },
+                        lambda: hc_prealloc_diag.kv_snapshot(
+                            self.token_to_kv_pool_allocator,
+                            evictable_by_sub_pool(
+                                self.tree_cache, self.token_to_kv_pool_allocator
+                            ),
+                            reservation,
+                            full_required_for_admission=full_required_for_admission,
+                            required_alloc_tokens=required_alloc_tokens,
+                            fill_len=fill_len,
+                            l1_prefix_len=prefix_len,
+                            decode_prefix_len=total_prefix_len,
+                            state_slots=state_slots,
+                            window_admission_tokens=window_admission_tokens,
+                            full_allocatable_tokens=full_allocatable_tokens,
+                            window_allocatable_tokens=window_allocatable_tokens,
+                        ),
+                    )
                 if prefix_match is not None and prefix_match.l1_prefix_len > 0:
                     self.tree_cache.unlock(decode_req.req.lock)
                     decode_req.req.lock = None
@@ -1934,6 +1999,8 @@ class DecodePreallocQueue(DecodeHiCachePreallocMixin):
                     decode_req.kv_receiver = None
                     failed_reqs.append(decode_req)
                     indices_to_remove.add(i)
+                    if diag is not None:
+                        diag.failed(decode_req.req.rid, "reclaim")
                     continue
             if self.scheduler.enable_decode_hicache:
                 # Prefill is promised only the L3 span the prefetch took.
@@ -2028,6 +2095,11 @@ class DecodePreallocQueue(DecodeHiCachePreallocMixin):
             indices_to_remove.add(i)
             if self.scheduler.enable_lora:
                 running_loras.add(decode_req.req.lora_id)
+            if diag is not None:
+                diag.admitted(decode_req.req.rid, fill_len, prefix_len, total_prefix_len)
+
+        if diag is not None:
+            diag.end_round(queue, rids_to_check)
 
         for decode_req in failed_reqs:
             self.scheduler.request_retirer.release(decode_req.req, checkpoint=False)
