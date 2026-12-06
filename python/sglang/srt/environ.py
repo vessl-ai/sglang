@@ -851,6 +851,15 @@ class Envs:
     # summed from each chunk as it is handed to the sender, instead of
     # re-reading the pages the request holds at its last chunk. Set on P.
     SGLANG_KV_CHECKSUM_CHUNK_EXPECTED = EnvBool(False)
+    # With the KV checksum on: prefill's `KV checksum sent` line leaves out
+    # the per-buffer digests that re-read the state buffers (and the general
+    # KV unless CHUNK_EXPECTED summed it). The expected digest is unchanged.
+    # Set on P.
+    SGLANG_KV_CHECKSUM_SENT_NO_DESCRIBE = EnvBool(False)
+    # With the KV checksum on: decode logs `KV checksum matched` per request
+    # whose comparison matched on this rank and on every peer rank, from the
+    # comparison already made. Set on D.
+    SGLANG_KV_CHECKSUM_MATCHED_LOG = EnvBool(False)
     SGLANG_DISAGGREGATION_HEARTBEAT_INTERVAL = EnvFloat(5.0)
     SGLANG_DISAGGREGATION_HEARTBEAT_MAX_FAILURE = EnvInt(2)
     SGLANG_DISAGGREGATION_WAITING_TIMEOUT = EnvInt(300)

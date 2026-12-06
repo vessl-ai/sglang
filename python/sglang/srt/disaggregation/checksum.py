@@ -273,6 +273,11 @@ class KvChecksumComputer:
         self.chunk_expected = envs.SGLANG_KV_CHECKSUM_CHUNK_EXPECTED.get()
         if self.chunk_expected:
             logger.info("kv checksum: per-chunk expected")
+        self.sent_describe = not envs.SGLANG_KV_CHECKSUM_SENT_NO_DESCRIBE.get()
+        if not self.sent_describe:
+            logger.info("kv checksum: sent line without describe")
+        # Set by decode when SGLANG_KV_CHECKSUM_MATCHED_LOG is on.
+        self.matched_log: Optional[KvMatchedLog] = None
 
     def state_indices_for_request(
         self, scheduler, req: Req, seq_len: int, start_idx: int = 0
@@ -326,6 +331,21 @@ class KvChecksumComputer:
             )
             parts.append(f"{kind}:bytes={nbytes},digest={digest:#x}")
         return " ".join(parts)
+
+    def sent_summary(
+        self,
+        kv_page_indices_gpu: torch.Tensor,
+        state_indices: List[StateIndices],
+        kv_sum: Optional[Tuple[int, int]] = None,
+    ) -> str:
+        """The per-buffer part of prefill's `KV checksum sent` line. Without
+        describe it keeps only what needs no read: the general KV's sum when
+        the chunks gave one."""
+        if self.sent_describe:
+            return self.describe(kv_page_indices_gpu, state_indices, kv_sum)
+        if kv_sum is None:
+            return ""
+        return f"kv:bytes={kv_sum[1]},digest={kv_sum[0]:#x}"
 
     def record_chunk(
         self,
@@ -578,6 +598,44 @@ class RangeDigest(NamedTuple):
             parts.append(f"{group}={cells(self.held[group])}")
             parts.append(f"{group}_unused={cells(self.unused[group])}")
         return " ".join(parts)
+
+
+class KvMatchedLog:
+    """Decode: one line per request whose comparison matched on this rank
+    and, by the drop-set collective, on every peer rank. `check` numbers the
+    verification calls; every TP rank makes the same calls, since each joins
+    that collective, so the four lines of one transfer share it and lines of
+    another verification of the same room do not."""
+
+    def __init__(self, rank: int):
+        self._rank = int(rank)
+        self._check = 0
+        logger.info("kv checksum: matched log rank=%d", self._rank)
+
+    @classmethod
+    def from_kv_args(cls, kv_args) -> Optional[KvMatchedLog]:
+        if not envs.SGLANG_KV_CHECKSUM_MATCHED_LOG.get():
+            return None
+        return cls(rank=kv_args.engine_rank)
+
+    def log(
+        self,
+        reqs: Sequence[Req],
+        matched: Sequence[bool],
+        mismatched_any_rank: Sequence[int],
+    ) -> None:
+        """Called once per verification call, after the collective.
+        matched: this rank compared and the digests were equal."""
+        self._check += 1
+        for req, ok, bad in zip(reqs, matched, mismatched_any_rank):
+            if ok and not bad:
+                logger.info(
+                    "KV checksum matched req=%s bootstrap_room=%s check=%d rank=%d",
+                    req.rid,
+                    req.bootstrap_room,
+                    self._check,
+                    self._rank,
+                )
 
 
 class KvChunkDiag:

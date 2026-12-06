@@ -52,6 +52,7 @@ from sglang.srt.disaggregation.base.conn import KVTransferDestination, StateType
 from sglang.srt.disaggregation.checksum import (
     KvChecksumComputer,
     KvChunkDiag,
+    KvMatchedLog,
     is_health_check_req,
     page_indices_for_request,
 )
@@ -610,6 +611,9 @@ class DecodePreallocQueue(DecodeHiCachePreallocMixin):
             elif envs.SGLANG_KV_CHECKSUM_CHUNK_DIAG.get():
                 # HiSparse registers host buffers the diagnostic cannot read.
                 logger.warning("kv checksum: chunk diag off under HiSparse")
+            self.scheduler.kv_checksum_computer.matched_log = KvMatchedLog.from_kv_args(
+                kv_args
+            )
         else:
             self.scheduler.kv_checksum_computer = None
 
@@ -4308,6 +4312,7 @@ class SchedulerDisaggregationDecodeMixin:
         kv_manager = prealloc_queue.kv_manager
         mismatch_prob = envs.SGLANG_TEST_DISAGG_KV_CHECKSUM_MISMATCH_PROB.get()
         mismatched = [0] * len(batch.reqs)
+        matched = [False] * len(batch.reqs)
         messages: Dict[int, str] = {}
         for i, req in enumerate(batch.reqs):
             expected = req.expected_kv_checksum
@@ -4354,12 +4359,16 @@ class SchedulerDisaggregationDecodeMixin:
                     messages[i] += " " + computer.describe(
                         page_indices_gpu, state_indices
                     )
+            else:
+                matched[i] = True
 
         # Corruption is per rank. Agree on the drop set first, or the TP ranks
         # run different batches and hang on the next collective.
         mismatched = all_reduce_flags(
             mismatched, self.attn_tp_cpu_group, dist.ReduceOp.MAX
         )
+        if computer.matched_log is not None:
+            computer.matched_log.log(batch.reqs, matched, mismatched)
         if not any(mismatched):
             return
         for i, req in enumerate(batch.reqs):

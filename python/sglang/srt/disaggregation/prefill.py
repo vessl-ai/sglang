@@ -1722,12 +1722,15 @@ class SchedulerDisaggregationPrefillMixin:
                 if computer.per_state_indices:
                     # Prefill cannot see a mismatch, so log every request for
                     # decode's mismatch lines to be matched against.
+                    summary = computer.sent_summary(
+                        page_indices_gpu, state_indices, kv_sum
+                    )
                     logger.info(
-                        "KV checksum sent req=%s bootstrap_room=%s digest=%#x %s",
+                        "KV checksum sent req=%s bootstrap_room=%s digest=%#x%s",
                         req.rid,
                         req.bootstrap_room,
                         digest,
-                        computer.describe(page_indices_gpu, state_indices, kv_sum),
+                        f" {summary}" if summary else "",
                     )
             self.disagg_metadata_buffers.set_kv_checksum(req, digest, signature)
         self._send_kv_chunk(req, last_chunk=last_chunk, end_idx=end_idx)
