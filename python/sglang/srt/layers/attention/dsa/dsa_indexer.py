@@ -194,7 +194,7 @@ _MERGED_K_GATE_MAX_M = 16
 
 # --- hc INF-958 top-k compare (begin) ---
 # Diagnostic, off unless SGLANG_HC_TOPK_COMPARE_DIR names a directory. Each
-# rank appends JSON lines to <dir>/rank<r>.jsonl: per forward, which prefill
+# process appends JSON lines to <dir>/rank<r>-pid<pid>.jsonl: per forward, which prefill
 # top-k path (sampled-threshold lite top-k or the dense DeepGEMM path) each DSA
 # layer took; on chosen layers that took the lite path, the keys it selected
 # checked against DeepGEMM logits of sampled rows (test_fp8_indexer_topk's rule).
@@ -342,36 +342,88 @@ class HcTopkCompare:
         return frozenset((layers[0], layers[len(layers) // 2], layers[-1]))
 
     @staticmethod
-    def _rank() -> Tuple[int, int]:
-        try:
+    def _rank_info() -> Dict[str, Any]:
+        """Every rank and size this process reads locally (no collectives). A
+        read that raises is None, with the exception's repr in rank_errors."""
+        info: Dict[str, Any] = {}
+        errors: Dict[str, str] = {}
+
+        def read(name, fn):
+            try:
+                info[name] = fn()
+            except Exception as exc:
+                info[name] = None
+                errors[name] = repr(exc)
+
+        def dist():
+            if not torch.distributed.is_initialized():
+                raise RuntimeError("torch.distributed is not initialized")
+            return torch.distributed
+
+        def tp():
             from sglang.srt.distributed import (
                 get_tensor_model_parallel_rank,
                 get_tensor_model_parallel_world_size,
             )
 
-            return get_tensor_model_parallel_rank(), get_tensor_model_parallel_world_size()
-        except Exception:
-            return 0, 1
+            return get_tensor_model_parallel_rank, get_tensor_model_parallel_world_size
+
+        read("global_rank", lambda: dist().get_rank())
+        read("world_size", lambda: dist().get_world_size())
+        read("tp_rank", lambda: tp()[0]())
+        read("tp_size", lambda: tp()[1]())
+        read("attn_tp_rank", lambda: get_parallel().attn_tp_rank)
+        read("attn_tp_size", lambda: get_parallel().attn_tp_size)
+        read("dcp_rank", lambda: get_parallel().attn_dcp_rank)
+        read("dcp_size", lambda: get_parallel().attn_dcp_size)
+        info["pid"] = os.getpid()
+        info["rank_errors"] = errors
+        return info
+
+    def _open(self) -> None:
+        info = self._rank_info()
+        if info["global_rank"] is not None:
+            rank, source = info["global_rank"], "global"
+        elif info["tp_rank"] is not None:
+            rank, source = info["tp_rank"], "tp"
+        else:
+            rank, source = None, "none"
+        os.makedirs(self.directory, exist_ok=True)
+        name = f"rank{'x' if rank is None else rank}-pid{info['pid']}.jsonl"
+        path = os.path.join(self.directory, name)
+        self._file = open(path, "a", encoding="utf-8")
+        self._file.write(json.dumps({
+            "kind": "meta",
+            "t": self._now(),
+            "rank": rank,
+            "tp_size": info["tp_size"],
+            "index_topk": self.index_topk,
+            "dsa_layers": sorted(set(self.dsa_layers)),
+            "compare_layers": sorted(self.compare_layers or ()),
+            "lite_env": self.lite_env,
+            "pid": info["pid"],
+            "global_rank": info["global_rank"],
+            "world_size": info["world_size"],
+            "tp_rank": info["tp_rank"],
+            "attn_tp_rank": info["attn_tp_rank"],
+            "attn_tp_size": info["attn_tp_size"],
+            "dcp_rank": info["dcp_rank"],
+            "dcp_size": info["dcp_size"],
+            "rank_errors": info["rank_errors"],
+            "rank_source": source,
+        }) + "\n")
+        logger.info(
+            "%s applied: prefill top-k paths of global_rank %s tp_rank %s pid %d go to %s%s",
+            HC_TOPK_COMPARE_DIR_ENV, info["global_rank"], info["tp_rank"], info["pid"], path,
+            f" rank_errors {info['rank_errors']}" if info["rank_errors"] else "",
+        )
 
     def _write(self, record: dict) -> None:
         if self.stopped:
             return
         try:
             if self._file is None:
-                rank, tp_size = self._rank()
-                os.makedirs(self.directory, exist_ok=True)
-                path = os.path.join(self.directory, f"rank{rank}.jsonl")
-                self._file = open(path, "a", encoding="utf-8")
-                self._file.write(json.dumps({
-                    "kind": "meta",
-                    "rank": rank,
-                    "tp_size": tp_size,
-                    "index_topk": self.index_topk,
-                    "dsa_layers": sorted(set(self.dsa_layers)),
-                    "compare_layers": sorted(self.compare_layers or ()),
-                    "lite_env": self.lite_env,
-                }) + "\n")
-                logger.info("%s applied: prefill top-k paths of rank %d go to %s", HC_TOPK_COMPARE_DIR_ENV, rank, path)
+                self._open()
             self._file.write(json.dumps(record) + "\n")
             self._file.flush()
         except Exception as exc:
