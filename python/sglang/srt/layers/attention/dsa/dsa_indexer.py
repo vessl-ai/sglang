@@ -1,7 +1,9 @@
 from __future__ import annotations
 
+import base64
 import contextlib
 import datetime
+import hashlib
 import json
 import logging
 import os
@@ -200,6 +202,13 @@ _MERGED_K_GATE_MAX_M = 16
 # checked against DeepGEMM logits of sampled rows (test_fp8_indexer_topk's rule).
 HC_TOPK_COMPARE_DIR_ENV = "SGLANG_HC_TOPK_COMPARE_DIR"
 HC_TOPK_COMPARE_LAYERS_ENV = "SGLANG_HC_TOPK_COMPARE_LAYERS"
+# Dense path only, also needs SGLANG_HC_TOPK_COMPARE_DIR: per request of an EXTEND call
+# of a chosen layer whose length after the chunk is at least ROW_MIN_LEN, the scores of
+# the request's last row just before top-k selection and what the selection returned.
+HC_TOPK_ROW_MIN_LEN_ENV = "SGLANG_HC_TOPK_ROW_MIN_LEN"
+HC_TOPK_ROW_LAYERS_ENV = "SGLANG_HC_TOPK_ROW_LAYERS"
+HC_TOPK_ROW_MAX_ENV = "SGLANG_HC_TOPK_ROW_MAX"
+HC_TOPK_ROW_MAX_DEFAULT = 16
 HC_TOPK_TOL_REL = 1e-5  # of the row's max |finite logit|, as in the kernel test
 HC_TOPK_TAIL_ROWS = 32
 HC_TOPK_SPREAD_ROWS = 32
@@ -305,10 +314,18 @@ class _HcForward:
 class HcTopkCompare:
     """Per-process recorder; built once at import from the environment."""
 
-    def __init__(self, directory: str, layers_env: Optional[str], lite_env: Optional[str]):
+    def __init__(self, directory: str, layers_env: Optional[str], lite_env: Optional[str],
+                 row_min_len: Optional[int] = None, row_layers_env: Optional[str] = None,
+                 row_max: int = HC_TOPK_ROW_MAX_DEFAULT):
         self.directory = directory
         self.layers_env = layers_env
         self.lite_env = lite_env
+        self.row_min_len = row_min_len
+        self.row_layers_env = row_layers_env
+        self.row_max = row_max
+        self.row_layers: Optional[frozenset] = None
+        self.row_records = 0  # row and row_skipped lines asked for so far
+        self.row_done = False
         self.dsa_layers: List[int] = []  # layer ids of the Indexers built in this process
         self.compare_layers: Optional[frozenset] = None
         self.last_dsa_layer: Optional[int] = None
@@ -328,7 +345,21 @@ class HcTopkCompare:
             directory,
             os.environ.get(HC_TOPK_COMPARE_LAYERS_ENV),
             os.environ.get("SGLANG_OPT_USE_PREFILL_LITE_TOPK"),
+            cls._int_env(HC_TOPK_ROW_MIN_LEN_ENV, None),
+            os.environ.get(HC_TOPK_ROW_LAYERS_ENV),
+            cls._int_env(HC_TOPK_ROW_MAX_ENV, HC_TOPK_ROW_MAX_DEFAULT),
         )
+
+    @staticmethod
+    def _int_env(name: str, default: Optional[int]) -> Optional[int]:
+        raw = os.environ.get(name)
+        if not raw:
+            return default
+        try:
+            return int(raw)
+        except ValueError:
+            logger.warning("%s=%r is not an integer: ignored", name, raw)
+            return default
 
     def register_layer(self, layer_id: int) -> None:
         self.dsa_layers.append(layer_id)
@@ -340,6 +371,18 @@ class HcTopkCompare:
         if not layers:
             return frozenset()
         return frozenset((layers[0], layers[len(layers) // 2], layers[-1]))
+
+    def _resolve_row_layers(self) -> frozenset:
+        if self.row_min_len is None:
+            return frozenset()
+        if self.row_layers_env:
+            try:
+                return frozenset(int(x) for x in self.row_layers_env.replace(",", " ").split())
+            except ValueError:
+                logger.warning("%s=%r is not a list of layer numbers: no row records",
+                               HC_TOPK_ROW_LAYERS_ENV, self.row_layers_env)
+                return frozenset()
+        return frozenset(sorted(set(self.dsa_layers))[:1])
 
     @staticmethod
     def _rank_info() -> Dict[str, Any]:
@@ -411,6 +454,9 @@ class HcTopkCompare:
             "dcp_size": info["dcp_size"],
             "rank_errors": info["rank_errors"],
             "rank_source": source,
+            "row_min_len": self.row_min_len,
+            "row_layers": None if self.row_min_len is None else sorted(self.row_layers or ()),
+            "row_max": None if self.row_min_len is None else self.row_max,
         }) + "\n")
         logger.info(
             "%s applied: prefill top-k paths of global_rank %s tp_rank %s pid %d go to %s%s",
@@ -457,6 +503,7 @@ class HcTopkCompare:
             return False
         if self.compare_layers is None:
             self.compare_layers = self._resolve_compare_layers()
+            self.row_layers = self._resolve_row_layers()
             self.last_dsa_layer = max(self.dsa_layers) if self.dsa_layers else None
             self.index_topk = index_topk
         key = id(forward_batch)
@@ -480,6 +527,63 @@ class HcTopkCompare:
         if layer_id == self.last_dsa_layer:
             self._flush_forward()
         return compare
+
+    def _row_skipped(self, reason: str, **fields) -> None:
+        self._write({"kind": "row_skipped", "t": self._now(), "forward_seq": self._fwd_info[0],
+                     "reason": reason, **fields})
+
+    def row_targets(self, forward_batch, metadata, layer_id: int, lite: bool, q_offset: int,
+                    unsupported: bool = False) -> Optional["_HcRowCapture"]:
+        """Called right after on_call. The capture of this dense call's target rows, or None."""
+        if (self.row_min_len is None or self.row_done or self.stopped
+                or self.row_layers is None or layer_id not in self.row_layers
+                or get_is_capture_mode()):
+            return None
+        try:
+            extend = forward_batch.extend_seq_lens_cpu
+            prefix = forward_batch.extend_prefix_lens_cpu
+            if extend is None or prefix is None or len(extend) != len(prefix) or sum(extend) != q_offset:
+                self.row_done = True
+                self._row_skipped("layout", layer=layer_id, q_offset=q_offset)
+                return None
+            rids = list(getattr(forward_batch, "rids", None) or [])
+            targets = []
+            first_row = 0
+            for i, (pre, ext) in enumerate(zip(prefix, extend)):
+                qpos = pre + ext - 1
+                if ext > 0 and qpos + 1 >= self.row_min_len:
+                    if self.row_records >= self.row_max:
+                        self.row_done = True
+                        self._row_skipped("max", layer=layer_id, row_max=self.row_max)
+                        break
+                    self.row_records += 1
+                    targets.append({
+                        "rid": rids[i] if i < len(rids) else None, "row": first_row + ext - 1,
+                        "qpos": qpos, "seq_len": qpos + 1, "extend_prefix_len": pre,
+                        "extend_len": ext, "input_offset": first_row,
+                    })
+                first_row += ext
+            if not targets:
+                return None
+            skip = "lite" if lite else "non_cuda" if unsupported else None
+            if skip is not None:
+                for t in targets:
+                    self._row_skipped(skip, layer=layer_id, rid=t["rid"], row=t["row"],
+                                      qpos=t["qpos"], seq_len=t["seq_len"])
+                return None
+            for t in targets:
+                ids = forward_batch.input_ids[t["input_offset"]: t["input_offset"] + t["extend_len"]]
+                t["input_sha256"] = hashlib.sha256(
+                    ids.detach().to(torch.int64).cpu().contiguous().numpy().tobytes()
+                ).hexdigest()
+            return _HcRowCapture(self, self._fwd_info[0], layer_id, targets, metadata, self.index_topk)
+        except Exception as exc:
+            self._row_failed(exc)
+            return None
+
+    def _row_failed(self, exc: Exception) -> None:
+        self.row_done = True
+        self._row_skipped("error", error=repr(exc))
 
     def compare(self, indexer, layer_id: int, q_fp8, weights, k_fp8, k_scale,
                 ks, ke, metadata, out: torch.Tensor) -> None:
@@ -554,6 +658,152 @@ class HcTopkCompare:
             # PAGED only: rows whose re-selected keys, page-mapped, differ from the output.
             "rows_output_mismatch": int(stats[4]) if paged else None,
         })
+
+
+def _hc_fn_name(fn) -> Dict[str, Any]:
+    return {"module": getattr(fn, "__module__", None), "qualname": getattr(fn, "__qualname__", None)}
+
+
+def _hc_logits_fn_name() -> Dict[str, Any]:
+    """The function the CUDA branch's Indexer._mqa_logits calls."""
+    return _hc_fn_name(fp8_mqa_logits_bf16 if use_bf16_indexer_logits() else resolve_fp8_mqa_logits_fn())
+
+
+def _hc_topk_cfg(metadata) -> Dict[str, Any]:
+    """What chooses the top-k kernel, each read on its own so one failure keeps the rest."""
+    cfg: Dict[str, Any] = {}
+    reads = {
+        "topk_backend": lambda: metadata.topk_backend.value,
+        "force_unfused_topk": lambda: metadata.force_unfused_topk,
+        "packed_extend_topk": lambda: metadata.packed_extend_topk,
+        "dsa_fuse_topk": lambda: envs.SGLANG_DSA_FUSE_TOPK.get(),
+        "use_topk_v2": lambda: envs.SGLANG_OPT_USE_TOPK_V2.get(),
+        "topk_v2_mode": lambda: envs.SGLANG_TOPK_V2_MODE.get(),
+        "flashinfer_deterministic": lambda: envs.SGLANG_DSA_TOPK_FLASHINFER_DETERMINISTIC.get(),
+        "flashinfer_tie_break": lambda: envs.SGLANG_DSA_TOPK_FLASHINFER_TIE_BREAK.get(),
+        "topk_offsets_rows": lambda: int(metadata.attn_metadata.topk_indices_offset.shape[0]),
+    }
+    for name, read in reads.items():
+        try:
+            cfg[name] = read()
+        except Exception as exc:
+            cfg[name] = {"error": repr(exc)}
+    return cfg
+
+
+class _HcRowCapture:
+    """The target rows of one dense call of a row layer. before() copies the scores
+    of the rows this rank computes (after masking, before top-k selection), after()
+    reads the selection, finish() writes one row line per target. A failure in any
+    step is written once as row_skipped/error and ends row recording; it never
+    reaches the forward."""
+
+    def __init__(self, rec: HcTopkCompare, seq: int, layer: int, targets: List[dict], metadata,
+                 index_topk: Optional[int]):
+        self.rec, self.seq, self.layer, self.targets = rec, seq, layer, targets
+        self.index_topk = index_topk
+        self.method = getattr(metadata.topk_transform_method, "name", str(metadata.topk_transform_method))
+        self.offsets = metadata.attn_metadata.topk_indices_offset
+        self.metadata = metadata
+        try:  # the unfused top-k returns window positions, the fused one adds topk_indices_offset
+            self.unfused = bool(metadata.force_unfused_topk) or not envs.SGLANG_DSA_FUSE_TOPK.get()
+        except Exception:
+            self.unfused = False
+        self.error: Optional[Exception] = None
+        self.split = False
+        self.row_lo = self.row_hi = 0
+        self.need_chunk = False
+        self.snap: Dict[int, dict] = {}  # row -> what this rank saw of it
+
+    def _guard(self, fn, *args) -> None:
+        if self.error is not None:
+            return
+        try:
+            fn(*args)
+        except Exception as exc:
+            self.error = exc
+
+    def layout(self, split: bool, row_lo: int, row_hi: int, need_chunk: bool) -> None:
+        self.split, self.row_lo, self.row_hi, self.need_chunk = split, row_lo, row_hi, need_chunk
+
+    def before(self, logits: torch.Tensor, ks: torch.Tensor, lengths: torch.Tensor, lo: int) -> None:
+        """``logits`` holds global rows [lo, lo + len); call after masking, before the top-k."""
+        self._guard(self._before, logits, ks, lengths, lo)
+
+    def _before(self, logits, ks, lengths, lo) -> None:
+        for t in self.targets:
+            i = t["row"] - lo
+            if 0 <= i < logits.shape[0]:
+                start = int(ks[i])
+                end = min(start + int(lengths[i]), logits.shape[1])
+                v = logits[i, start:end].detach().contiguous()
+                self.snap[t["row"]] = {
+                    "valid_lo": start, "valid_hi": end, "dtype": str(v.dtype).replace("torch.", ""),
+                    "bytes": v.view(torch.uint8).cpu().numpy().tobytes(),
+                    "chunk_start": lo, "chunk_end": lo + logits.shape[0],
+                    "logits_shape": list(logits.shape), "logits_stride": list(logits.stride()),
+                }
+
+    def after(self, raw: torch.Tensor, lo: int) -> None:
+        """``raw`` is what topk_transform returned for global rows [lo, lo + len)."""
+        self._guard(self._after, raw, lo)
+
+    def _after(self, raw, lo) -> None:
+        for t in self.targets:
+            s = self.snap.get(t["row"])
+            if s is None or "out_raw" in s or not lo <= t["row"] < lo + raw.shape[0]:
+                continue
+            out = raw[t["row"] - lo].tolist()
+            s["out_raw"] = out
+            s["out_logical"], s["out_logical_reason"] = None, None
+            if self.unfused:
+                s["out_logical"], s["out_logical_reason"] = list(out), "unfused"
+            elif self.method != "RAGGED":
+                s["out_logical_reason"] = "paged"
+            elif self.offsets is None:
+                s["out_logical_reason"] = "no_offsets"
+            else:
+                off = int(self.offsets[t["row"]])
+                s["out_logical"] = [x - off if x >= 0 else x for x in out]
+
+    def finish(self, topk_result: torch.Tensor) -> None:
+        """``topk_result`` is the call's result for rows [0, q_offset), after any gather."""
+        self._guard(self._finish, topk_result)
+        if self.error is not None:
+            self.rec._row_failed(self.error)
+
+    def _finish(self, topk_result) -> None:
+        common = {
+            "split": self.split, "row_lo": self.row_lo, "row_hi": self.row_hi,
+            "need_chunk": self.need_chunk, "logits_fn": _hc_logits_fn_name(), "method": self.method,
+            "topk_env": {k: v for k, v in sorted(os.environ.items()) if "TOPK" in k},
+            "topk_cfg": _hc_topk_cfg(self.metadata), "index_topk": self.index_topk,
+        }
+        for t in self.targets:
+            s = self.snap.get(t["row"])
+            owner = s is not None
+            raw = s["bytes"] if owner else None
+            self.rec._write({
+                "kind": "row", "t": self.rec._now(), "forward_seq": self.seq, "layer": self.layer,
+                **{k: v for k, v in t.items() if k != "input_offset"},
+                **common,
+                "chunk_start": s["chunk_start"] if owner else None,
+                "chunk_end": s["chunk_end"] if owner else None,
+                "owner": owner,
+                "valid_lo": s["valid_lo"] if owner else None,
+                "valid_hi": s["valid_hi"] if owner else None,
+                "keys": s["valid_hi"] - s["valid_lo"] if owner else None,
+                "scores_dtype": s["dtype"] if owner else None,
+                "scores_b64": base64.b64encode(raw).decode("ascii") if owner else None,
+                "scores_sha256": hashlib.sha256(raw).hexdigest() if owner else None,
+                "logits_shape": s["logits_shape"] if owner else None,
+                "logits_stride": s["logits_stride"] if owner else None,
+                "out_raw": s.get("out_raw") if owner else None,
+                "out_logical": s.get("out_logical") if owner else None,
+                "out_logical_reason": s.get("out_logical_reason") if owner else None,
+                # Only the chunked paths return through topk_result: the one-shot path's result is out_raw.
+                "out_gathered": topk_result[t["row"]].tolist() if self.split else None,
+            })
 
 
 _HC_TOPK_COMPARE: Optional[HcTopkCompare] = HcTopkCompare.from_env()
@@ -2375,6 +2625,11 @@ class Indexer(DSANPUIndexerMixin, BaseFusedOp):
         hc_compare = _HC_TOPK_COMPARE is not None and _HC_TOPK_COMPARE.on_call(
             forward_batch, layer_id, use_lite, max_seq_len, q_offset, k_offset, self.index_topk
         )
+        hc_row = None
+        if _HC_TOPK_COMPARE is not None:
+            hc_row = _HC_TOPK_COMPARE.row_targets(
+                forward_batch, metadata, layer_id, use_lite, q_offset, _is_hip or _is_xpu
+            )
         if use_lite:
             self._prefill_lite_topk(
                 q_fp8[:q_offset],
@@ -2425,6 +2680,9 @@ class Indexer(DSANPUIndexerMixin, BaseFusedOp):
             rocm=_is_hip,
         )
 
+        if hc_row is not None:
+            hc_row.layout(need_chunk or tp_split is not None, row_lo, row_hi, need_chunk)
+
         if not need_chunk and not split and tp_split is None:
             assert q_fp8[:q_offset].shape[0] != 0
             with self._with_real_sm_count():
@@ -2467,8 +2725,14 @@ class Indexer(DSANPUIndexerMixin, BaseFusedOp):
             assert logits.shape[1] == k_offset
 
             self._mask_init_and_local_tokens(logits, seq_lens_expanded, ks)
+            if hc_row is not None:
+                hc_row.before(logits, ks, seq_lens_expanded, 0)
             raw_topk_result = metadata.topk_transform(logits, self.index_topk, ks=ks)
+            if hc_row is not None:
+                hc_row.after(raw_topk_result, 0)
             topk_result[:q_offset] = raw_topk_result
+            if hc_row is not None:
+                hc_row.finish(topk_result[:q_offset])
             return topk_result
 
         max_rows = max(1, row_hi - row_lo)
@@ -2547,6 +2811,8 @@ class Indexer(DSANPUIndexerMixin, BaseFusedOp):
 
             lengths_chunk = seq_lens_expanded[start:end]
             self._mask_init_and_local_tokens(logits_chunk, lengths_chunk, ks[start:end])
+            if hc_row is not None:
+                hc_row.before(logits_chunk, ks[start:end], lengths_chunk, start)
 
             # RAGGED: use global offset; PAGED: construct local cu_seqlens_q per chunk
             if global_topk_offset is not None:
@@ -2569,6 +2835,8 @@ class Indexer(DSANPUIndexerMixin, BaseFusedOp):
                 batch_idx_list=batch_idx_chunk,
                 topk_indices_offset_override=topk_offset_chunk,
             )
+            if hc_row is not None:
+                hc_row.after(raw_topk_chunk, start)
             dst[start - dst_base : end - dst_base] = raw_topk_chunk
             del logits_chunk
             start = end
@@ -2586,6 +2854,8 @@ class Indexer(DSANPUIndexerMixin, BaseFusedOp):
             tp_split.group.all_gatherv(
                 dst, sizes=tp_split.rows_per_rank, output=topk_result[:q_offset]
             )
+        if hc_row is not None:
+            hc_row.finish(topk_result[:q_offset])
         return topk_result
 
     def _prefill_lite_topk(
