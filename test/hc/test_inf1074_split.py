@@ -72,6 +72,7 @@ class SplitTest(unittest.TestCase):
     def setUp(self):
         self.dir = tempfile.mkdtemp()
         self.budget_cache = {}
+        self.budget_calls = []  # every ask of the indexer for its budget
 
     def load(self, env, rank=0, tp=TP, capture=False, group=None, torch_mod=None):
         env = {"SGLANG_HC_TOPK_COMPARE_DIR": self.dir, **env}
@@ -143,7 +144,7 @@ class SplitTest(unittest.TestCase):
             _mqa_logits=mqa_logits or (lambda q, kv, w, ks, ke: sc.full[q[:, 0, 0].long()].clone()),
             _mask_init_and_local_tokens=mask_init_and_local,
             _with_real_sm_count=contextlib.nullcontext,
-            _get_mqa_logits_budget_bytes=lambda device_index: budget,
+            _get_mqa_logits_budget_bytes=lambda device_index: self.budget_calls.append(device_index) or budget,
             _mqa_logits_budget_bytes=self.budget_cache,
             _indexer_tp_split=indexer_tp_split,
             _indexer_tp_split_bounds=BOUNDS,

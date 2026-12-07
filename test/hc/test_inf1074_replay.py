@@ -251,6 +251,15 @@ class BaseModeTest(ReplayTest):
         self.run_ranks(BASE, cache={0: 1 << 40})
         self.assertTrue(self.replays(0)[0]["budget_was_cached"])
 
+    def test_the_replay_never_asks_the_indexer_for_a_budget(self):
+        self.run_ranks({"SGLANG_HC_DSA_SPLIT_LAYERS": "1,3"})
+        without = len(self.budget_calls)
+        self.budget_calls.clear()
+        self.run_ranks(FULL, cost=[1.0] * 7 + [3.0])
+        self.assertEqual(len(self.budget_calls), without)
+        self.assertGreater(without, 0)
+        self.assertTrue(all(self.replays(r)[0]["budget_known"] for r in range(TP)))
+
     def test_warmup_runs_are_not_recorded(self):
         self.run_ranks({**BASE, "SGLANG_HC_DSA_SPLIT_REPLAY_WARMUP": "2"})
         x = self.replays(0)[0]
