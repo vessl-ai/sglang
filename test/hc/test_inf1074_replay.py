@@ -241,10 +241,10 @@ class BaseModeTest(ReplayTest):
             x = self.replays(r)[0]
             mem = x["sets"]["base0"]["mem"]
             rows = x["orig"]["sizes"][r]
-            self.assertEqual(mem["dst_bytes"], rows * 8 * 4)
-            self.assertEqual(mem["out_bytes"], sc.rows * 8 * 4)
-            self.assertEqual(mem["logits_chunk_bytes_max"], rows * sc.keys * 4)
-            self.assertEqual(mem["topk_chunk_bytes_max"], rows * 8 * 4)
+            self.assertEqual(mem["replay_dst_nbytes"], rows * 8 * 4)
+            self.assertEqual(mem["replay_out_nbytes"], sc.rows * 8 * 4)
+            self.assertEqual(mem["logits_max_nbytes"], rows * sc.keys * 4)
+            self.assertEqual(mem["topk_nbytes"], rows * 8 * 4)
             self.assertEqual(mem["alloc_peak_delta"], 0)
 
     def test_a_cached_budget_is_reported(self):
