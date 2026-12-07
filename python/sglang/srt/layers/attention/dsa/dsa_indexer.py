@@ -1290,7 +1290,7 @@ class _HcReplayRun:
         inp = self.inp
         return hc_replay_chunk_plan(
             self.indexer._MQA_LOGITS_BYTES_PER_ELEM, bounds[rank], bounds[rank + 1], inp.k_offset,
-            inp.q_offset, lambda: budget, inp.rocm)
+            inp.q_offset, lambda: budget or 1 << 62, inp.rocm)  # 0: no budget was ever asked, no chunking
 
     def plans(self, bounds: List[int]) -> List[Dict[str, Any]]:
         return [self.plan(r, bounds, self.budget_all[r]) for r in range(self.tp)]
@@ -1309,8 +1309,14 @@ class _HcReplayRun:
                 "chunks": inp.real_chunks or hc_replay_chunk_plan(
                     self.indexer._MQA_LOGITS_BYTES_PER_ELEM, inp.row_lo, inp.row_hi, inp.k_offset,
                     inp.q_offset, lambda: inp.budget_bytes, inp.rocm)["chunks"]}
-            line["budget_was_cached"] = self.indexer._mqa_logits_budget_bytes.get(inp.device_index) is not None
-            budget = int(inp.own_budget())
+            # Never ask the indexer to measure: a measurement would be the replay's, would stay in
+            # the class cache and change the real calls after it. The cached value is the real
+            # call's; when it is not cached the real call's own value is used, 0 when that call
+            # did not ask (a matrix too small to need one).
+            cached = inp.cached_budget
+            line["budget_was_cached"] = cached is not None
+            budget = int(cached if cached is not None else inp.budget_bytes)
+            line["budget_known"] = budget > 0
         except Exception as exc:
             err = repr(exc)
         rows = self.gather([float(err is not None), float(budget)])
@@ -1323,8 +1329,10 @@ class _HcReplayRun:
             return
         for i in range(self.rep.warmup):
             line["stage"] = f"warmup{i}"
-            if not self.run_set(None, self.bounds, plans):
-                return self.fail(None, None)
+            who = self.run_set(None, self.bounds, plans)
+            if who:
+                line.update(stop="error", error=f"warmup failed on rank {who}")
+                return
         self.set_stage("base0", self.bounds, plans, check_base=True)
         if line["stop"]:
             return
@@ -1360,8 +1368,6 @@ class _HcReplayRun:
         line = self.line
         line["stage"] = name
         result = self.run_set(name, bounds, plans, check_base=check_base, timing=timing)
-        if not result:
-            return self.fail(None, None)
         line["sets"][name] = result["record"]
         if result["error_ranks"]:
             line.update(stop="error", error=result["record"].get("error") or f"failed on rank {result['error_ranks']}")
@@ -1394,7 +1400,7 @@ class _HcReplayRun:
     def run_set(self, name, bounds, plans, check_base=False, timing=False):
         """Run the set `bounds` with `plans` (name None: a warmup, nothing recorded). Always
         issues the same collectives: sync, gatherv, then (named sets) one flag gather and, for the
-        calib set, one timing gather. Returns whether no rank failed, for a warmup."""
+        calib set, one timing gather. A warmup returns the ranks that failed (none: [])."""
         inp, group, rank = self.inp, self.group, self.rank
         topk = self.indexer.index_topk
         my = plans[rank]
@@ -1412,6 +1418,7 @@ class _HcReplayRun:
             rep_dst = torch.empty((hi - lo, topk), device=self.device, dtype=torch.int32)
             rep_out = torch.empty((inp.q_offset, topk), device=self.device, dtype=torch.int32)
             mem["dst_bytes"], mem["out_bytes"] = rep_dst.nbytes, rep_out.nbytes
+            token = torch.ones(1, device=self.device, dtype=torch.float32)
         except Exception as exc:
             err = repr(exc)
         # The two buffers are the only allocation a rank must have to join the gatherv below, and
@@ -1419,13 +1426,13 @@ class _HcReplayRun:
         # runs, so a failure stops every rank at the same collective.
         alloc_rows = self.gather([float(err is not None)])
         if any(r[0] for r in alloc_rows):
-            if name is None:
-                return False
             who = [r for r, v in enumerate(alloc_rows) if v[0]]
+            if name is None:
+                return who
             return {"record": {"bounds": bounds, "sizes": sizes, "error": err or f"buffers failed on rank {who}"},
                     "error_ranks": who, "all_ok": False}
         try:
-            token = group.all_reduce(torch.ones(1, device=self.device, dtype=torch.float32))
+            token = group.all_reduce(token)
             synced = True
             ev_start = torch.cuda.Event(enable_timing=True)
             ev_start.record()
@@ -1449,7 +1456,7 @@ class _HcReplayRun:
             err = repr(exc)
         if not synced:
             try:
-                group.all_reduce(torch.ones(1, device=self.device, dtype=torch.float32))
+                group.all_reduce(token)
             except Exception as exc:
                 err = err or repr(exc)
         if err is not None:  # nothing to allocate here: the buffers exist, only their content is lost
@@ -1471,7 +1478,7 @@ class _HcReplayRun:
             ready_ms = done_ms = None
             chunk_ms = []
         if name is None:
-            return not any(r[0] for r in self.gather([float(err is not None)]))
+            return [r for r, v in enumerate(self.gather([float(err is not None)])) if v[0]]
         # checks, outside the timed region
         flags = {"chunks_equal": True, "local_equal": True, "gather_equal": True, "owner_equal": True}
         diff = None
@@ -3620,8 +3627,9 @@ class Indexer(DSANPUIndexerMixin, BaseFusedOp):
                 bounds=[0, *itertools.accumulate(tp_split.rows_per_rank)],
                 q_offset=q_offset, k_offset=k_offset, row_lo=row_lo, row_hi=row_hi,
                 need_chunk=need_chunk, budget_bytes=logits_budget_bytes, max_rows=max_rows,
-                own_budget=lambda: (
-                    self._get_mqa_logits_budget_bytes(device_index) * (2 if bf16_logits else 1)
+                cached_budget=(
+                    None if self._mqa_logits_budget_bytes.get(device_index) is None
+                    else self._mqa_logits_budget_bytes[device_index] * (2 if bf16_logits else 1)
                 ),
                 reqs=[(int(a), int(b)) for a, b in zip(forward_batch.seq_lens_cpu,
                                                       forward_batch.extend_seq_lens_cpu)],
