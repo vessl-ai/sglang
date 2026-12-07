@@ -26,6 +26,7 @@ import torch
 
 PY = pathlib.Path(__file__).resolve().parents[2] / "python"
 SRC = PY / "sglang/srt/layers/attention/dsa/dsa_indexer.py"
+ORDER_SRC = PY / "sglang/srt/layers/attention/dsa/hc_order_replay.py"
 BEGIN = "# --- hc INF-958 top-k compare (begin) ---"
 END = "# --- hc INF-958 top-k compare (end) ---"
 TOPK = 8
@@ -45,6 +46,17 @@ ENVS = {
 
 def fake_bf16_logits(*a, **k):
     raise AssertionError("not called")
+
+
+def load_order_module(enabled: bool = False):
+    """A fresh copy of hc_order_replay.py (the indexer block hands its links to it)."""
+    import importlib.util
+
+    spec = importlib.util.spec_from_file_location("hc_order_replay_under_test", ORDER_SRC)
+    mod = importlib.util.module_from_spec(spec)
+    spec.loader.exec_module(mod)
+    mod.ENABLED = enabled
+    return mod
 
 
 def load_block(env: dict, capture: bool = False, paged_topk=None, logits_fn=None, parallel=None,
@@ -75,6 +87,7 @@ def load_block(env: dict, capture: bool = False, paged_topk=None, logits_fn=None
         "fp8_indexer_topk": paged_topk,
         "resolve_fp8_mqa_logits_fn": lambda: logits_fn,
         "topk_page_table_transform_": page_map,
+        "_hc_order": load_order_module(),
     }
     with mock.patch.dict(os.environ, env, clear=True):
         exec(compile(block, str(SRC), "exec"), ns)
@@ -254,7 +267,7 @@ class RecorderTest(unittest.TestCase):
              "pid": 4242, "global_rank": None, "world_size": None, "tp_rank": 1,
              "attn_tp_rank": 1, "attn_tp_size": 2, "dcp_rank": 1, "dcp_size": 2,
              "rank_errors": {"global_rank": "E", "world_size": "E"}, "rank_source": "tp",
-             "row_min_len": None, "row_layers": None, "row_max": None},
+             "row_min_len": None, "row_layers": None, "row_max": None, "order_replay": False},
         )
         fwd = [x for x in lines if x["kind"] == "forward"]
         self.assertEqual(len(fwd), 2)
