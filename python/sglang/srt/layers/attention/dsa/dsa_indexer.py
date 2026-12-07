@@ -1099,11 +1099,21 @@ if _HC_TOPK_COMPARE is not None:
 # buffers and reads the real dst / topk_result; its collectives run in the same order on every
 # rank even when a rank fails. The forward that holds a replayed call is slowed by the replay:
 # its server time is not a measurement.
+# With SGLANG_HC_DSA_SPLIT_REPLAY_OBS=1 every timed set also gets a second clock reading: a
+# watcher thread polls the set's ready event and brackets the moment it completed as [L, U] on
+# CLOCK_MONOTONIC, which the ranks of one host share. Two ranks' events are ordered when one's
+# U is below the other's L, with no need for their start events to be aligned.
+import queue as _hc_queue
+import socket as _hc_socket
+import threading as _hc_threading
 import time as _hc_time
 
 HC_DSA_SPLIT_REPLAY_ENV = "SGLANG_HC_DSA_SPLIT_REPLAY"
 HC_DSA_SPLIT_REPLAY_MAX_ENV = "SGLANG_HC_DSA_SPLIT_REPLAY_MAX"
 HC_DSA_SPLIT_REPLAY_WARMUP_ENV = "SGLANG_HC_DSA_SPLIT_REPLAY_WARMUP"
+HC_DSA_SPLIT_REPLAY_OBS_ENV = "SGLANG_HC_DSA_SPLIT_REPLAY_OBS"
+HC_DSA_SPLIT_REPLAY_OBS_TIMEOUT_ENV = "SGLANG_HC_DSA_SPLIT_REPLAY_OBS_TIMEOUT_MS"
+HC_REPLAY_OBS_TIMEOUT_DEFAULT_MS = 1000
 HC_REPLAY_MODES = ("base", "full")
 HC_REPLAY_MAX_DEFAULT = 4
 HC_REPLAY_WARMUP_DEFAULT = 1
@@ -1189,6 +1199,101 @@ def hc_replay_checksum(out: torch.Tensor) -> int:
     return int((out.to(torch.int64).sum(dim=1) * rows).sum()) % (1 << 52)
 
 
+def hc_obs_now() -> int:
+    return _hc_time.clock_gettime_ns(_hc_time.CLOCK_MONOTONIC)
+
+
+def hc_obs_result(l0_ns: int, status: str, polls: int = 0, error: Optional[str] = None,
+                  l_ns: Optional[int] = None, u_ns: Optional[int] = None,
+                  first_ready: Optional[bool] = None) -> Dict[str, Any]:
+    return {"L0_ns": l0_ns, "L_ns": l_ns, "U_ns": u_ns, "first_ready": first_ready,
+            "polls": polls, "status": status, "error": error}
+
+
+def hc_obs_poll(event, l0_ns: int, now, sleep, timeout_ms: float) -> Dict[str, Any]:
+    """Poll `event` until it completes. The completion happened after the last query that said
+    no (it began at L) and before the first one that said yes returned (U); with no earlier no,
+    after l0_ns, the reading taken before the event was recorded. Only event.query() is called."""
+    polls, last_notready_before, first_a = 0, None, None
+    timeout_ns = int(timeout_ms * 1e6)
+    while True:
+        a = now()
+        first_a = a if first_a is None else first_a
+        try:
+            done = event.query()
+        except Exception as exc:
+            return hc_obs_result(l0_ns, "error", polls + 1, repr(exc))
+        b = now()
+        polls += 1
+        if done:
+            first_ready = last_notready_before is None
+            l_ns = l0_ns if first_ready else max(l0_ns, last_notready_before)
+            return hc_obs_result(l0_ns, "ok", polls, None, l_ns, b, first_ready)
+        last_notready_before = a
+        if b - first_a >= timeout_ns:
+            return hc_obs_result(l0_ns, "timeout", polls)
+        sleep(0)  # lets go of the GIL
+
+
+class HcObsItem:
+    def __init__(self):
+        self.done = _hc_threading.Event()
+        self.result: Optional[Dict[str, Any]] = None
+
+
+class HcReadyObserver:
+    """One daemon thread per process that polls ready events; it submits no GPU work."""
+
+    def __init__(self, set_device, timeout_ms: float, now=hc_obs_now, sleep=_hc_time.sleep):
+        self.timeout_ms, self.now, self.sleep, self._set_device = timeout_ms, now, sleep, set_device
+        self._queue: Any = _hc_queue.SimpleQueue()
+        _hc_threading.Thread(target=self._loop, name="hc-ready-observer", daemon=True).start()
+
+    def submit(self, event, l0_ns: int) -> HcObsItem:
+        item = HcObsItem()
+        self._queue.put((item, event, l0_ns))
+        return item
+
+    def wait(self, item: HcObsItem, l0_ns: int) -> Dict[str, Any]:
+        """Called outside the timed region, after the host synchronized."""
+        if not item.done.wait(self.timeout_ms / 1000 + 1.0):
+            return hc_obs_result(l0_ns, "lost")
+        return item.result
+
+    def _loop(self) -> None:
+        setup_error = None
+        try:
+            self._set_device()
+        except Exception as exc:
+            setup_error = repr(exc)
+        while True:
+            item, event, l0_ns = self._queue.get()
+            try:
+                if setup_error is not None:
+                    item.result = hc_obs_result(l0_ns, "error", 0, setup_error)
+                else:
+                    item.result = hc_obs_poll(event, l0_ns, self.now, self.sleep, self.timeout_ms)
+            except BaseException as exc:
+                item.result = hc_obs_result(l0_ns, "error", 0, repr(exc))
+            item.done.set()
+
+
+def hc_obs_meta() -> Dict[str, Any]:
+    def read(fn):
+        try:
+            return fn()
+        except Exception:
+            return None
+
+    def boot_id():
+        with open("/proc/sys/kernel/random/boot_id") as f:
+            return f.read().strip()
+
+    return {"obs_clock": "CLOCK_MONOTONIC", "obs_boot_id": read(boot_id),
+            "obs_time_ns": read(lambda: os.readlink("/proc/self/ns/time")),
+            "obs_host": read(_hc_socket.gethostname)}
+
+
 class HcReplayInput:
     """What the real call hands the replay: live tensors and the values it used."""
 
@@ -1199,15 +1304,30 @@ class HcReplayInput:
 class HcSplitReplay:
     """Per-process state of the replay; built once at import from the environment."""
 
-    def __init__(self, split: HcSplitRecord, mode: str, max_calls: int, warmup: int):
+    def __init__(self, split: HcSplitRecord, mode: str, max_calls: int, warmup: int,
+                 obs_timeout_ms: Optional[float] = None):
         self.split, self.mode, self.max_calls, self.warmup = split, mode, max_calls, warmup
+        self.obs_timeout_ms = obs_timeout_ms  # None: no observation
+        self.obs_now, self.obs_sleep = hc_obs_now, _hc_time.sleep
+        self._observer: Optional[HcReadyObserver] = None
         self.calls = 0
         self.seq: Dict[int, int] = {}
         self.halted = False  # decided from gathered values only, so every rank agrees
 
+    @property
+    def obs(self) -> bool:
+        return self.obs_timeout_ms is not None
+
+    def observer(self, device) -> HcReadyObserver:
+        if self._observer is None:
+            self._observer = HcReadyObserver(lambda: torch.cuda.set_device(device), self.obs_timeout_ms,
+                                             self.obs_now, self.obs_sleep)
+        return self._observer
+
     @classmethod
     def from_env(cls, split: Optional[HcSplitRecord]) -> Tuple[Optional["HcSplitReplay"], Dict[str, Any]]:
-        meta: Dict[str, Any] = {"dsa_replay": None, "dsa_replay_max": None, "dsa_replay_warmup": None}
+        meta: Dict[str, Any] = {"dsa_replay": None, "dsa_replay_max": None, "dsa_replay_warmup": None,
+                                "dsa_replay_obs": False}
         raw = os.environ.get(HC_DSA_SPLIT_REPLAY_ENV)
         if not raw:
             return None, meta
@@ -1221,7 +1341,12 @@ class HcSplitReplay:
         max_calls = HcTopkCompare._int_env(HC_DSA_SPLIT_REPLAY_MAX_ENV, HC_REPLAY_MAX_DEFAULT)
         warmup = HcTopkCompare._int_env(HC_DSA_SPLIT_REPLAY_WARMUP_ENV, HC_REPLAY_WARMUP_DEFAULT)
         meta.update(dsa_replay=raw, dsa_replay_max=max_calls, dsa_replay_warmup=warmup)
-        return cls(split, raw, max_calls, warmup), meta
+        obs_timeout_ms = None
+        if os.environ.get(HC_DSA_SPLIT_REPLAY_OBS_ENV) == "1":
+            obs_timeout_ms = HcTopkCompare._int_env(
+                HC_DSA_SPLIT_REPLAY_OBS_TIMEOUT_ENV, HC_REPLAY_OBS_TIMEOUT_DEFAULT_MS)
+            meta.update(dsa_replay_obs=True, **hc_obs_meta())
+        return cls(split, raw, max_calls, warmup, obs_timeout_ms), meta
 
     def wants(self, layer_id: int, batch_size: int) -> bool:
         """Only values that are the same on every rank: a rank-local condition here would let
@@ -1329,7 +1454,7 @@ class _HcReplayRun:
             return
         for i in range(self.rep.warmup):
             line["stage"] = f"warmup{i}"
-            who = self.run_set(None, self.bounds, plans)
+            who = self.run_set(None, self.bounds, plans, observe=self.rep.obs)
             if who:
                 line.update(stop="error", error=f"warmup failed on rank {who}")
                 return
@@ -1338,6 +1463,11 @@ class _HcReplayRun:
             return
         if self.rep.mode == "base":
             self.set_stage("base1", self.bounds, plans)
+            if self.rep.obs and not line["stop"]:
+                # the same split with the watcher off, then on: what the watcher costs the set
+                self.set_stage("obs_off", self.bounds, plans, observe=False)
+                if not line["stop"]:
+                    self.set_stage("obs_on", self.bounds, plans)
             line["stop"] = line["stop"] or "mode_base"
             return
         self.set_stage("calib", self.bounds, plans, timing=True)
@@ -1364,10 +1494,11 @@ class _HcReplayRun:
         who = [r for r, v in enumerate(rows) if v[0]] if rows else []
         self.line.update(stop="error", error=err or f"failed on rank {who}")
 
-    def set_stage(self, name, bounds, plans, check_base=False, timing=False) -> None:
+    def set_stage(self, name, bounds, plans, check_base=False, timing=False, observe=True) -> None:
         line = self.line
         line["stage"] = name
-        result = self.run_set(name, bounds, plans, check_base=check_base, timing=timing)
+        result = self.run_set(name, bounds, plans, check_base=check_base, timing=timing,
+                              observe=observe and self.rep.obs)
         line["sets"][name] = result["record"]
         if result["error_ranks"]:
             line.update(stop="error", error=result["record"].get("error") or f"failed on rank {result['error_ranks']}")
@@ -1397,10 +1528,12 @@ class _HcReplayRun:
             line["stop"] = "no_move"
 
     # --- one timed set -------------------------------------------------------------------------
-    def run_set(self, name, bounds, plans, check_base=False, timing=False):
+    def run_set(self, name, bounds, plans, check_base=False, timing=False, observe=False):
         """Run the set `bounds` with `plans` (name None: a warmup, nothing recorded). Always
         issues the same collectives: sync, gatherv, then (named sets) one flag gather and, for the
-        calib set, one timing gather. A warmup returns the ranks that failed (none: [])."""
+        calib set, one timing gather. A warmup returns the ranks that failed (none: []).
+        `observe`: hand ev_ready to the watcher thread (no wait, no collective of its own); its
+        result is read after the host synchronized."""
         inp, group, rank = self.inp, self.group, self.rank
         topk = self.indexer.index_topk
         my = plans[rank]
@@ -1410,6 +1543,12 @@ class _HcReplayRun:
         synced = False
         rep_dst = rep_out = None
         events: List[Any] = []
+        obs_item, obs_l0, obs_err, observer = None, None, None, None
+        if observe:  # the thread starts here, not between ev_ready and the gatherv
+            try:
+                observer = self.rep.observer(self.device)
+            except Exception as exc:
+                obs_err = repr(exc)
         mem = {"logits_max_nbytes": 0, "topk_nbytes": 0, "replay_dst_nbytes": 0, "replay_out_nbytes": 0,
                "alloc_before": None, "alloc_peak_seen": None, "alloc_peak_delta": None}
         try:
@@ -1429,8 +1568,10 @@ class _HcReplayRun:
             who = [r for r, v in enumerate(alloc_rows) if v[0]]
             if name is None:
                 return who
-            return {"record": {"bounds": bounds, "sizes": sizes, "error": err or f"buffers failed on rank {who}"},
-                    "error_ranks": who, "all_ok": False}
+            record = {"bounds": bounds, "sizes": sizes, "error": err or f"buffers failed on rank {who}"}
+            if self.rep.obs:
+                record["obs"] = hc_obs_result(None, "error", 0, "buffers failed") if observe else None
+            return {"record": record, "error_ranks": who, "all_ok": False}
         try:
             token = group.all_reduce(token)
             synced = True
@@ -1450,7 +1591,14 @@ class _HcReplayRun:
                 ev.record()
                 events.append(ev)
             ev_ready = torch.cuda.Event(enable_timing=True)
+            if observer is not None:
+                obs_l0 = self.rep.obs_now()
             ev_ready.record()
+            if observer is not None:
+                try:
+                    obs_item = observer.submit(ev_ready, obs_l0)
+                except Exception as exc:  # the observation is lost, not the set
+                    obs_err = repr(exc)
             mem["alloc_peak_seen"], mem["alloc_peak_delta"] = peak, peak - mem["alloc_before"]
         except Exception as exc:
             err = repr(exc)
@@ -1477,6 +1625,12 @@ class _HcReplayRun:
             err = err or repr(exc)
             ready_ms = done_ms = None
             chunk_ms = []
+        obs = None
+        if observe and name is not None:
+            if obs_item is not None:
+                obs = observer.wait(obs_item, obs_l0)
+            else:
+                obs = hc_obs_result(obs_l0, "error", 0, obs_err or "no ev_ready was recorded")
         if name is None:
             return [r for r, v in enumerate(self.gather([float(err is not None)])) if v[0]]
         # checks, outside the timed region
@@ -1520,6 +1674,8 @@ class _HcReplayRun:
         }
         if check_base:
             record["chunks_equal"] = flags["chunks_equal"]
+        if self.rep.obs:
+            record["obs"] = obs
         if err is not None:
             record["error"] = err
         return {"record": record, "error_ranks": error_ranks, "all_ok": all_ok}
