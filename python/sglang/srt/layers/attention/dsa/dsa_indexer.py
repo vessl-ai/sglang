@@ -1156,15 +1156,10 @@ def hc_replay_move(ready_ms: List[float], bounds: List[int], row_kv: List[int]) 
             "moved_rows": best_m, "moved_boundary": boundary, "cand_bounds": cand}
 
 
-def hc_replay_diff(real: torch.Tensor, rep: torch.Tensor) -> Dict[str, Any]:
-    """Rows where two same-shaped int32 top-k results differ, sorted into one cause each:
-    pad_diff (a different number of -1), dup (a key twice in a row), key_diff (another key set),
-    order_only (the same keys in another order)."""
+def hc_replay_classes(real: torch.Tensor, rep: torch.Tensor):
+    """(idx, pad, dup, key): the rows where two same-shaped int32 top-k results differ and, over
+    those rows, the masks of the cause each one is sorted into (the rest is order_only)."""
     idx = (real != rep).any(dim=1).nonzero().flatten()
-    out = {"rows": int(idx.numel()), "first": idx[:8].tolist(),
-           "order_only": 0, "key_diff": 0, "dup": 0, "pad_diff": 0}
-    if out["rows"] == 0:
-        return out
     a, b = real[idx].sort(dim=1).values, rep[idx].sort(dim=1).values
 
     def has_dup(s):
@@ -1173,6 +1168,22 @@ def hc_replay_diff(real: torch.Tensor, rep: torch.Tensor) -> Dict[str, Any]:
     pad = (real[idx] == -1).sum(dim=1) != (rep[idx] == -1).sum(dim=1)
     dup = (has_dup(a) | has_dup(b)) & ~pad
     key = (a != b).any(dim=1) & ~pad & ~dup
+    return idx, pad, dup, key
+
+
+def hc_replay_diff(real: torch.Tensor, rep: torch.Tensor, max_rows: Optional[int] = None) -> Dict[str, Any]:
+    """Rows where two same-shaped int32 top-k results differ, sorted into one cause each:
+    pad_diff (a different number of -1), dup (a key twice in a row), key_diff (another key set),
+    order_only (the same keys in another order). With max_rows (the key diff diagnostic) the
+    first max_rows rows of the first three causes are listed too, as key_rows, dup_rows, pad_rows."""
+    idx, pad, dup, key = hc_replay_classes(real, rep)
+    out = {"rows": int(idx.numel()), "first": idx[:8].tolist(),
+           "order_only": 0, "key_diff": 0, "dup": 0, "pad_diff": 0}
+    if max_rows is not None:
+        out.update(key_rows=idx[key][:max_rows].tolist(), dup_rows=idx[dup][:max_rows].tolist(),
+                   pad_rows=idx[pad][:max_rows].tolist())
+    if out["rows"] == 0:
+        return out
     out["pad_diff"], out["dup"], out["key_diff"] = int(pad.sum()), int(dup.sum()), int(key.sum())
     out["order_only"] = out["rows"] - out["pad_diff"] - out["dup"] - out["key_diff"]
     return out
@@ -1201,12 +1212,27 @@ class HcSplitReplay:
 
     def __init__(self, split: HcSplitRecord, mode: str, max_calls: int, warmup: int):
         self.split, self.mode, self.max_calls, self.warmup = split, mode, max_calls, warmup
+        self.keydiff: Optional["HcKeydiffCfg"] = None  # set by from_env: the key diff diagnostic
         self.calls = 0
         self.seq: Dict[int, int] = {}
         self.halted = False  # decided from gathered values only, so every rank agrees
 
     @classmethod
     def from_env(cls, split: Optional[HcSplitRecord]) -> Tuple[Optional["HcSplitReplay"], Dict[str, Any]]:
+        replay, meta = cls._replay_from_env(split)
+        meta["dsa_replay_keydiff"] = None
+        if os.environ.get(HC_DSA_REPLAY_KEYDIFF_ENV) == "1":
+            if replay is None:
+                meta["dsa_replay_keydiff_error"] = f"{HC_DSA_REPLAY_KEYDIFF_ENV} needs a running replay"
+            else:
+                rows = max(0, HcTopkCompare._int_env(HC_DSA_REPLAY_KEYDIFF_ROWS_ENV, HC_KEYDIFF_ROWS_DEFAULT))
+                mb = max(0, HcTopkCompare._int_env(HC_DSA_REPLAY_KEYDIFF_MB_ENV, HC_KEYDIFF_MB_DEFAULT))
+                replay.keydiff = HcKeydiffCfg(rows, mb << 20)
+                meta["dsa_replay_keydiff"] = {"rows": rows, "mb": mb}
+        return replay, meta
+
+    @classmethod
+    def _replay_from_env(cls, split: Optional[HcSplitRecord]) -> Tuple[Optional["HcSplitReplay"], Dict[str, Any]]:
         meta: Dict[str, Any] = {"dsa_replay": None, "dsa_replay_max": None, "dsa_replay_warmup": None}
         raw = os.environ.get(HC_DSA_SPLIT_REPLAY_ENV)
         if not raw:
@@ -1229,6 +1255,20 @@ class HcSplitReplay:
         return (not self.halted and self.calls < self.max_calls
                 and layer_id in self.split.layers and batch_size >= self.split.min_reqs
                 and not get_is_capture_mode())
+
+    def keydiff_begin(self, row_lo, row_hi, q_fp8, weights, kv_fp8, ks, ke, seq_lens_expanded, offsets):
+        """What one side (the real call, then base0) keeps of rows [row_lo, row_hi) for the key diff
+        diagnostic, with the fingerprints of the inputs this rank is about to compute from; None
+        when the diagnostic is off."""
+        if self.keydiff is None:
+            return None
+        try:
+            keep = _HcKeep(row_lo, row_hi, self.keydiff.limit_bytes)
+            keep.fp = hc_keydiff_inputs(row_lo, row_hi, q_fp8, weights, kv_fp8, ks, ke, seq_lens_expanded, offsets)
+        except Exception as exc:  # the real forward never sees a diagnostic's failure
+            keep = _HcKeep(0, 0, 0)
+            keep.status, keep.error = "error", repr(exc)
+        return keep
 
     def run(self, indexer, hc_split: Optional[HcSplitCall], layer_id: int, inp: HcReplayInput) -> None:
         self.calls += 1
@@ -1253,6 +1293,7 @@ class HcSplitReplay:
         except Exception as exc:  # a bug in the replay: every collective after it is still this one
             line.update(stop="error", error=repr(exc), stage=line.get("stage", "run"))
             failed = True
+        inp.keep_orig = None  # the real call's kept scores live as long as its replay
         try:
             compare._write({**line, "t": compare._now()})
         except Exception as exc:
@@ -1410,6 +1451,7 @@ class _HcReplayRun:
         synced = False
         rep_dst = rep_out = None
         events: List[Any] = []
+        keep = self.keep_begin(lo, hi) if check_base else None  # base0 of the key diff diagnostic
         mem = {"logits_max_nbytes": 0, "topk_nbytes": 0, "replay_dst_nbytes": 0, "replay_out_nbytes": 0,
                "alloc_before": None, "alloc_peak_seen": None, "alloc_peak_delta": None}
         try:
@@ -1439,7 +1481,7 @@ class _HcReplayRun:
             peak = mem["alloc_before"]
             for start, end in my["chunks"]:
                 logits_chunk = self.chunk_logits(start, end)
-                raw = self.chunk_topk(logits_chunk, start, end)
+                raw = self.chunk_topk(logits_chunk, start, end, keep)
                 rep_dst[start - lo: end - lo] = raw
                 mem["logits_max_nbytes"] = max(mem["logits_max_nbytes"],
                                                     int(logits_chunk.untyped_storage().nbytes()))
@@ -1482,6 +1524,7 @@ class _HcReplayRun:
         # checks, outside the timed region
         flags = {"chunks_equal": True, "local_equal": True, "gather_equal": True, "owner_equal": True}
         diff = None
+        keydiff = None
         checksum = 0
         try:
             if err is None:
@@ -1494,10 +1537,14 @@ class _HcReplayRun:
                 flags["gather_equal"] = bool(torch.equal(rep_out, real))
                 flags["owner_equal"] = bool(torch.equal(rep_out[lo:hi], rep_dst))
                 if not flags["gather_equal"]:
-                    diff = hc_replay_diff(real, rep_out)
+                    diff = hc_replay_diff(real, rep_out, None if keep is None else self.rep.keydiff.rows)
                 elif bounds == self.bounds and not flags["local_equal"]:
                     diff = hc_replay_diff(inp.dst, rep_dst)
                 checksum = hc_replay_checksum(rep_out)
+                if keep is not None:  # never raises: a failure is the status of this record
+                    keydiff = hc_keydiff_report(inp, self.indexer, rank, lo, hi, real, rep_out,
+                                                flags["gather_equal"], inp.keep_orig, keep,
+                                                self.rep.keydiff.rows)
         except Exception as exc:
             err = err or repr(exc)
         rows = self.gather([float(err is not None), float(flags["chunks_equal"]), float(flags["local_equal"]),
@@ -1520,6 +1567,9 @@ class _HcReplayRun:
         }
         if check_base:
             record["chunks_equal"] = flags["chunks_equal"]
+        if keep is not None:
+            record["keydiff"] = keydiff or {"status": "error", "in_timing": True, "rows": [],
+                                            "error": err or "the set did not reach its comparison"}
         if err is not None:
             record["error"] = err
         return {"record": record, "error_ranks": error_ranks, "all_ok": all_ok}
@@ -1530,10 +1580,20 @@ class _HcReplayRun:
             return ix._mqa_logits(inp.q_fp8[start:end], inp.kv_fp8, inp.weights[start:end],
                                   inp.ks[start:end], inp.ke[start:end])
 
-    def chunk_topk(self, logits_chunk, start: int, end: int):
+    def keep_begin(self, lo: int, hi: int):
+        """The kept scores of base0 when the key diff diagnostic runs on this call, else None."""
+        inp = self.inp
+        if inp.keep_orig is None:
+            return None
+        return self.rep.keydiff_begin(lo, hi, inp.q_fp8, inp.weights, inp.kv_fp8, inp.ks, inp.ke,
+                                      inp.seq_lens_expanded, inp.global_topk_offset)
+
+    def chunk_topk(self, logits_chunk, start: int, end: int, keep=None):
         inp, ix = self.inp, self.indexer
         lengths_chunk = inp.seq_lens_expanded[start:end]
         ix._mask_init_and_local_tokens(logits_chunk, lengths_chunk, inp.ks[start:end])
+        if keep is not None:
+            keep.chunk(logits_chunk, inp.ks[start:end], lengths_chunk, inp.global_topk_offset, start)
         if inp.global_topk_offset is not None:
             offset_chunk, cu_chunk, batch_chunk = inp.global_topk_offset[start:end], None, None
         else:
@@ -1543,6 +1603,306 @@ class _HcReplayRun:
             logits_chunk, ix.index_topk, ks=inp.ks[start:end], cu_seqlens_q=cu_chunk,
             ke_offset=lengths_chunk, batch_idx_list=batch_chunk,
             topk_indices_offset_override=offset_chunk)
+
+
+# --- key diff diagnostic -----------------------------------------------------------------------
+# With SGLANG_HC_DSA_REPLAY_KEYDIFF=1 (and the replay on), a replayed call keeps, on the host, the
+# scores both the real call and base0 selected from (after masking, before the top-k) and, when
+# base0 selects other keys, writes one record per differing row into base0's `keydiff`: the
+# inputs' fingerprints, each side's valid range and offset, the swapped keys with their scores and
+# each side's score at rank index_topk. It only reads: nothing the real call or the replay
+# computes changes, and every failure is a status in the record. The copies run inside the real
+# forward and inside base0's timed region: the server time of a boot with this on, and base0's
+# time, are not measurements.
+HC_DSA_REPLAY_KEYDIFF_ENV = "SGLANG_HC_DSA_REPLAY_KEYDIFF"
+HC_DSA_REPLAY_KEYDIFF_ROWS_ENV = "SGLANG_HC_DSA_REPLAY_KEYDIFF_ROWS"
+HC_DSA_REPLAY_KEYDIFF_MB_ENV = "SGLANG_HC_DSA_REPLAY_KEYDIFF_MB"
+HC_KEYDIFF_ROWS_DEFAULT = 16
+HC_KEYDIFF_MB_DEFAULT = 1024
+HC_KEYDIFF_LIST_MAX = 64  # raw keys and swapped keys listed per side and row
+HC_KEYDIFF_FP_MOD = 1 << 52
+_HC_BITS_DTYPE = {2: torch.int16, 4: torch.int32}
+
+
+class HcKeydiffCfg(NamedTuple):
+    rows: int  # rows one rank writes records of
+    limit_bytes: int  # host bytes one rank keeps of one side's scores
+
+
+def _hc_host_copy(dst: torch.Tensor, src: torch.Tensor) -> None:
+    dst.copy_(src)
+
+
+def hc_keydiff_fingerprint(t: torch.Tensor) -> int:
+    """The bytes as uint8, weighted by their 1-based position (int64), summed, modulo 2**52. Done
+    piece by piece so a large tensor never needs eight times its size on the device."""
+    flat = t.detach().contiguous().reshape(-1).view(torch.uint8)
+    acc, step = 0, 1 << 20  # 255 * 2**20 * 10**10 positions stays far below 2**63
+    for a in range(0, flat.numel(), step):
+        x = flat[a: a + step].to(torch.int64)
+        acc += int((x * torch.arange(a + 1, a + 1 + x.numel(), dtype=torch.int64, device=x.device)).sum())
+    return acc % HC_KEYDIFF_FP_MOD
+
+
+def hc_keydiff_inputs(row_lo, row_hi, q_fp8, weights, kv_fp8, ks, ke, seq_lens_expanded, offsets) -> Dict[str, Any]:
+    """Fingerprints of what the rows [row_lo, row_hi) of this rank are computed from: their q,
+    weights, ks, ke, lengths and offsets, and the whole kv (one entry per element of a tuple).
+    One entry that cannot be read is its error, not the end of the others."""
+    items: List[Tuple[str, Any]] = [
+        ("q_fp8", q_fp8[row_lo:row_hi]), ("weights", weights[row_lo:row_hi]),
+        ("ks", ks[row_lo:row_hi]), ("ke", ke[row_lo:row_hi]),
+        ("seq_lens_expanded", seq_lens_expanded[row_lo:row_hi]),
+    ]
+    if offsets is not None:
+        items.append(("topk_indices_offset", offsets[row_lo:row_hi]))
+    if isinstance(kv_fp8, (tuple, list)):
+        items += [(f"kv_fp8.{i}", x) for i, x in enumerate(kv_fp8)]
+    else:
+        items.append(("kv_fp8", kv_fp8))
+    out: Dict[str, Any] = {}
+    for name, x in items:
+        try:
+            out[name] = hc_keydiff_fingerprint(x)
+        except Exception as exc:
+            out[name] = f"error: {exc!r}"
+    return out
+
+
+class _HcKeep:
+    """One side's kept scores of this rank's rows [row_lo, row_hi): a host buffer of the masked
+    logits (rows x all keys), each row's valid range and its topk_indices_offset. The ranges and
+    offsets are kept even past the memory limit. A failure ends the keeping and is its status."""
+
+    def __init__(self, row_lo: int, row_hi: int, limit_bytes: int):
+        n = row_hi - row_lo
+        self.row_lo, self.limit_bytes = row_lo, limit_bytes
+        self.status, self.error, self.need_bytes = "ok", None, None  # ok | over_limit | error
+        self.buf: Optional[torch.Tensor] = None
+        self.lo = torch.zeros(n, dtype=torch.int64)
+        self.hi = torch.zeros(n, dtype=torch.int64)
+        self.off: Optional[torch.Tensor] = None
+        self.fp: Dict[str, Any] = {}
+
+    def chunk(self, logits: torch.Tensor, ks: torch.Tensor, lengths: torch.Tensor, offsets, start: int) -> None:
+        """``logits`` holds global rows [start, start + len), masked, not yet selected from."""
+        if self.status == "error":
+            return
+        try:
+            n, i = logits.shape[0], start - self.row_lo
+            lo = ks.to(torch.int64).cpu()
+            self.lo[i: i + n] = lo
+            self.hi[i: i + n] = (lo + lengths.to(torch.int64).cpu()).clamp(max=int(logits.shape[1]))
+            if offsets is not None:
+                if self.off is None:
+                    self.off = torch.zeros(len(self.lo), dtype=torch.int64)
+                self.off[i: i + n] = offsets[start: start + n].to(torch.int64).cpu()
+            if self.status != "ok":
+                return
+            if self.buf is None:
+                rows, width = len(self.lo), int(logits.shape[1])
+                self.need_bytes = rows * width * logits.element_size()
+                if self.need_bytes > self.limit_bytes:
+                    self.status = "over_limit"
+                    return
+                try:
+                    self.buf = torch.empty((rows, width), dtype=logits.dtype, pin_memory=True)
+                except Exception:
+                    self.buf = torch.empty((rows, width), dtype=logits.dtype)
+            _hc_host_copy(self.buf[i: i + n], logits)
+        except Exception as exc:
+            self.status, self.error, self.buf = "error", repr(exc), None
+
+    def summary(self) -> Dict[str, Any]:
+        out = {"status": self.status, "bytes": 0 if self.buf is None else int(self.buf.nbytes),
+               "need_bytes": self.need_bytes, "limit_bytes": self.limit_bytes}
+        if self.error is not None:
+            out["error"] = self.error
+        return out
+
+    def row_range(self, i: int) -> List[int]:
+        return [int(self.lo[i]), int(self.hi[i])]
+
+    def row_offset(self, i: int) -> Optional[int]:
+        return None if self.off is None else int(self.off[i])
+
+    def scores(self, i: int) -> torch.Tensor:
+        """The valid scores of local row i."""
+        return self.buf[i, int(self.lo[i]): int(self.hi[i])]
+
+
+def _hc_hex(v: torch.Tensor) -> str:
+    """The bits of a 0-d score."""
+    n = v.element_size()
+    return f"{int(v.reshape(1).view(_HC_BITS_DTYPE[n])[0]) & ((1 << 8 * n) - 1):0{2 * n}x}"
+
+
+def _hc_keydiff_bits(row: torch.Tensor) -> torch.Tensor:
+    return row.contiguous().view(_HC_BITS_DTYPE[row.element_size()])
+
+
+def _hc_keydiff_why_not(side: str, keep: _HcKeep) -> Optional[str]:
+    if keep.status != "ok" or keep.buf is None:
+        return f"{side}_{keep.status if keep.status != 'ok' else 'missing'}"
+    return None
+
+
+def _hc_keydiff_pair_stats(ko: _HcKeep, kb: _HcKeep) -> Tuple[int, int]:
+    """(rows both sides kept, of them the rows whose valid range or any valid score bit differs)."""
+    if ko.buf is None or kb.buf is None or ko.buf.dtype != kb.buf.dtype or ko.buf.shape != kb.buf.shape:
+        return 0, 0
+    a, b = _hc_keydiff_bits(ko.buf), _hc_keydiff_bits(kb.buf)
+    cols = torch.arange(a.shape[1])[None, :]
+    differ = 0
+    for s in range(0, a.shape[0], 256):
+        e = min(s + 256, a.shape[0])
+        inside = ((cols >= ko.lo[s:e, None]) & (cols < ko.hi[s:e, None])) | \
+                 ((cols >= kb.lo[s:e, None]) & (cols < kb.hi[s:e, None]))
+        row = ((a[s:e] != b[s:e]) & inside).any(dim=1) | (ko.lo[s:e] != kb.lo[s:e]) | (ko.hi[s:e] != kb.hi[s:e])
+        differ += int(row.sum())
+    return int(a.shape[0]), differ
+
+
+def _hc_keydiff_scores(ko: _HcKeep, kb: _HcKeep, i: int) -> Tuple[Optional[Dict[str, Any]], Optional[str]]:
+    """Whether the valid scores of local row i are the same bits on both sides."""
+    why = _hc_keydiff_why_not("orig", ko) or _hc_keydiff_why_not("base0", kb)
+    if why is None and ko.row_range(i) != kb.row_range(i):
+        why = "range_diff"
+    if why is None and ko.buf.dtype != kb.buf.dtype:
+        why = "dtype_diff"
+    if why is not None:
+        return None, why
+    a, b = _hc_keydiff_bits(ko.scores(i)), _hc_keydiff_bits(kb.scores(i))
+    at = (a != b).nonzero().flatten()
+    vo, vb = ko.scores(i), kb.scores(i)
+    return {"equal": int(at.numel()) == 0, "diff_n": int(at.numel()),
+            "diff_first": [[int(p), _hc_hex(vo[p]), _hc_hex(vb[p])] for p in at[:8].tolist()]}, None
+
+
+def _hc_keydiff_boundary(scores: torch.Tensor, k: int) -> Dict[str, Any]:
+    """The k-th largest valid score (by value, in the score dtype), and how many scores are equal
+    to it and above it. Fewer than k valid scores have no k-th."""
+    nan = torch.isnan(scores)
+    nan_n = int(nan.sum())
+    x = scores[~nan] if nan_n else scores
+    out: Dict[str, Any] = {"k": k}
+    if nan_n:
+        out["nan_n"] = nan_n
+    if x.numel() <= k:
+        return {**out, "value_hex": None, "why": "valid_le_k"}
+    v = x.sort(descending=True).values[k - 1]
+    return {**out, "value_hex": _hc_hex(v), "eq_n": int((x == v).sum()), "gt_n": int((x > v).sum())}
+
+
+def _hc_keydiff_logical(keys: List[int], method: str, unfused: bool, off: Optional[int]):
+    """The rule of _HcRowCapture._to_logical for one row: (positions or None, why)."""
+    if unfused:
+        return list(keys), "unfused"
+    if method != "RAGGED":
+        return None, "paged"
+    if off is None:
+        return None, "no_offsets"
+    return [x - off if x >= 0 else x for x in keys], None
+
+
+def _hc_keydiff_pos_hex(keep: _HcKeep, i: int, p: int) -> Optional[str]:
+    """The bits of the score at position p of local row i (the column valid_lo + p, as in the
+    INF-958 row lines); null when the side kept no scores or p is outside the valid range."""
+    if keep.buf is None or not 0 <= p < int(keep.hi[i] - keep.lo[i]):
+        return None
+    return _hc_hex(keep.scores(i)[p])
+
+
+def _hc_keydiff_swap(ko: _HcKeep, kb: _HcKeep, i: int, positions: Optional[List[int]]) -> Optional[List[Any]]:
+    """[position, original bits, base0 bits] of each swapped key. The original's bits come only
+    from the copy made in the real call."""
+    if positions is None:
+        return None
+    return [[p, _hc_keydiff_pos_hex(ko, i, p), _hc_keydiff_pos_hex(kb, i, p)]
+            for p in positions[:HC_KEYDIFF_LIST_MAX]]
+
+
+def _hc_keydiff_row(inp, indexer, mode: Dict[str, Any], rank: int, row: int, cls: str, lo: int, real, rep,
+                    ko: _HcKeep, kb: _HcKeep) -> Dict[str, Any]:
+    i = row - lo
+    req, first = 0, 0
+    for r, (seq_len, extend_len) in enumerate(inp.reqs):
+        if row < first + extend_len:
+            req = r
+            break
+        first += extend_len
+    seq_len, extend_len = inp.reqs[req]
+    a, b = real[row].tolist(), rep[row].tolist()
+    sa, sb = set(a), set(b)
+    orig_raw = [x for x in a if x != -1 and x not in sb]
+    base_raw = [x for x in b if x != -1 and x not in sa]
+    orig_off, base_off = ko.row_offset(i), kb.row_offset(i)
+    orig_pos, why = _hc_keydiff_logical(orig_raw, mode["method"], mode["unfused"], orig_off)
+    base_pos, _ = _hc_keydiff_logical(base_raw, mode["method"], mode["unfused"], base_off)
+    scores, scores_why = _hc_keydiff_scores(ko, kb, i)
+    k = indexer.index_topk
+    boundary = {name: (_hc_keydiff_boundary(keep.scores(i), k) if keep.buf is not None else None)
+                for name, keep in (("orig", ko), ("base0", kb))}
+    rec = {
+        "row": row, "owner": rank, "class": cls, "req": req, "req_pos": row - first,
+        "seq_len": int(seq_len), "extend_len": int(extend_len), "mode": mode,
+        "orig_range": ko.row_range(i), "base0_range": kb.row_range(i),
+        "orig_offset": orig_off, "base0_offset": base_off,
+        "orig_raw": orig_raw[:HC_KEYDIFF_LIST_MAX], "orig_only_n": len(orig_raw),
+        "base0_raw": base_raw[:HC_KEYDIFF_LIST_MAX], "base0_only_n": len(base_raw),
+        "orig_only": orig_pos, "base0_only": base_pos, "logical_reason": why,
+        "scores": scores, "boundary": boundary,
+        "swap": {"orig_only": _hc_keydiff_swap(ko, kb, i, orig_pos),
+                 "base0_only": _hc_keydiff_swap(ko, kb, i, base_pos)},
+    }
+    if scores_why is not None:
+        rec["scores_reason"] = scores_why
+    return rec
+
+
+def hc_keydiff_report(inp, indexer, rank: int, lo: int, hi: int, real: torch.Tensor, rep: torch.Tensor,
+                      gather_equal: bool, ko: _HcKeep, kb: _HcKeep, max_rows: int) -> Dict[str, Any]:
+    """base0's `keydiff` record of one rank: real is the real call's top-k of every row, rep
+    base0's. Never raises: a failure is status "error" and its text."""
+    out: Dict[str, Any] = {"status": "error", "in_timing": True, "rows": []}
+    try:
+        out["orig_keep"], out["base0_keep"] = ko.summary(), kb.summary()
+        out["inputs"] = {"orig": ko.fp, "base0": kb.fp,
+                         "equal": ko.fp == kb.fp and all(isinstance(v, int) for d in (ko.fp, kb.fp) for v in d.values())}
+        out["scores_rows_compared"], out["scores_rows_differ"] = _hc_keydiff_pair_stats(ko, kb)
+        out["rows_total"] = out["rows_recorded"] = 0
+        found: List[Tuple[int, str]] = []  # this rank's rows whose keys, not only their order, differ
+        if not gather_equal:
+            idx, pad, dup, key = hc_replay_classes(real, rep)
+            for cls, m in (("key_diff", key), ("dup", dup), ("pad_diff", pad)):
+                found += [(r, cls) for r in idx[m].tolist() if lo <= r < hi]
+            found.sort()
+        out["status"] = "ok" if found or (not gather_equal and _hc_keydiff_any_rank(real, rep)) else "not_reproduced"
+        out["rows_total"] = len(found)
+        metadata = inp.metadata
+        method = getattr(metadata.topk_transform_method, "name", str(metadata.topk_transform_method))
+        try:
+            unfused = bool(metadata.force_unfused_topk) or not envs.SGLANG_DSA_FUSE_TOPK.get()
+        except Exception:
+            unfused = False
+        mode = {"method": method, "unfused": unfused, "topk_cfg": _hc_topk_cfg(metadata),
+                "logits_fn": _hc_logits_fn_name(),
+                "logits_dtype": None if ko.buf is None else str(ko.buf.dtype).replace("torch.", "")}
+        for row, cls in found[:max_rows]:
+            out["rows"].append(_hc_keydiff_row(inp, indexer, mode, rank, row, cls, lo, real, rep, ko, kb))
+        out["rows_recorded"] = len(out["rows"])
+        for keep in (ko, kb):
+            if keep.status == "error":
+                out["status"], out["error"] = "error", keep.error
+                break
+    except Exception as exc:
+        out["status"], out["error"] = "error", repr(exc)
+    return out
+
+
+def _hc_keydiff_any_rank(real: torch.Tensor, rep: torch.Tensor) -> bool:
+    """Whether any row of the call, on any rank, differs in its keys and not only their order."""
+    _, pad, dup, key = hc_replay_classes(real, rep)
+    return bool((pad | dup | key).any())
 
 
 _HC_REPLAY: Optional[HcSplitReplay] = None
@@ -3510,6 +3870,18 @@ class Indexer(DSANPUIndexerMixin, BaseFusedOp):
                 f"topk_indices_offset too short: {global_topk_offset.shape[0]} < {q_offset}"
             )
 
+        hc_replay_call = (
+            _HC_REPLAY is not None
+            and tp_split is not None
+            and not (_is_hip or _is_xpu or _is_gfx95_supported)
+            and _HC_REPLAY.wants(layer_id, batch_size)
+        )
+        hc_kd = (  # hc INF-1074 key diff: this call's scores, kept when it is replayed
+            _HC_REPLAY.keydiff_begin(row_lo, row_hi, q_fp8, weights, kv_fp8, ks, ke,
+                                     seq_lens_expanded, global_topk_offset)
+            if hc_replay_call else None
+        )
+
         dst, dst_base = topk_dst, 0
         if tp_split is not None:
             if _use_aiter_gfx95:
@@ -3571,6 +3943,8 @@ class Indexer(DSANPUIndexerMixin, BaseFusedOp):
             self._mask_init_and_local_tokens(logits_chunk, lengths_chunk, ks[start:end])
             if hc_row is not None:
                 hc_row.before(logits_chunk, ks[start:end], lengths_chunk, start)
+            if hc_kd is not None:
+                hc_kd.chunk(logits_chunk, ks[start:end], lengths_chunk, global_topk_offset, start)
 
             # RAGGED: use global offset; PAGED: construct local cu_seqlens_q per chunk
             if global_topk_offset is not None:
@@ -3616,12 +3990,7 @@ class Indexer(DSANPUIndexerMixin, BaseFusedOp):
             hc_row.finish(topk_result[:q_offset])
         if hc_split is not None:
             hc_split.finish()
-        if (
-            _HC_REPLAY is not None
-            and tp_split is not None
-            and not (_is_hip or _is_xpu or _is_gfx95_supported)
-            and _HC_REPLAY.wants(layer_id, batch_size)
-        ):
+        if hc_replay_call:
             _HC_REPLAY.run(self, hc_split, layer_id, HcReplayInput(
                 group=tp_split.group, device=device, device_index=device_index, rocm=_is_hip,
                 bounds=[0, *itertools.accumulate(tp_split.rows_per_rank)],
@@ -3636,7 +4005,7 @@ class Indexer(DSANPUIndexerMixin, BaseFusedOp):
                 q_fp8=q_fp8, weights=weights, kv_fp8=kv_fp8, ks=ks, ke=ke, metadata=metadata,
                 seq_lens_expanded=seq_lens_expanded, token_to_batch_idx=token_to_batch_idx,
                 global_topk_offset=global_topk_offset, cu_seqlens_q_full=cu_seqlens_q_full,
-                dst=dst, topk_result=topk_result,
+                dst=dst, topk_result=topk_result, keep_orig=hc_kd,
                 real_chunks=[c[:2] for c in hc_split.chunks] if hc_split is not None else None))
         return topk_result
 
