@@ -4,6 +4,7 @@ import base64
 import contextlib
 import datetime
 import hashlib
+import itertools
 import json
 import logging
 import os
@@ -1088,6 +1089,433 @@ if _HC_TOPK_COMPARE is not None:
     _HC_TOPK_COMPARE.extra_meta.update(_meta)
     del _meta
 # --- hc INF-1074 split record (end) ---
+
+# --- hc INF-1074 split replay (begin) ---
+# Diagnostic on top of the split record: with SGLANG_HC_DSA_SPLIT_REPLAY=base|full, the first
+# SGLANG_HC_DSA_SPLIT_REPLAY_MAX recorded attn-TP split calls are replayed from their live
+# inputs once the real result is final: the real row split first (base), then, for "full", the
+# same split with the boundary of the slowest rank moved toward its faster neighbour (cand),
+# between two more runs of the real split (base1, base2). The replay writes only its own
+# buffers and reads the real dst / topk_result; its collectives run in the same order on every
+# rank even when a rank fails. The forward that holds a replayed call is slowed by the replay:
+# its server time is not a measurement.
+import time as _hc_time
+
+HC_DSA_SPLIT_REPLAY_ENV = "SGLANG_HC_DSA_SPLIT_REPLAY"
+HC_DSA_SPLIT_REPLAY_MAX_ENV = "SGLANG_HC_DSA_SPLIT_REPLAY_MAX"
+HC_DSA_SPLIT_REPLAY_WARMUP_ENV = "SGLANG_HC_DSA_SPLIT_REPLAY_WARMUP"
+HC_REPLAY_MODES = ("base", "full")
+HC_REPLAY_MAX_DEFAULT = 4
+HC_REPLAY_WARMUP_DEFAULT = 1
+HC_REPLAY_MAX_CHUNKS = 64  # chunk times one rank can hand to the timing gather
+
+
+def hc_replay_chunk_plan(bytes_per_elem: int, lo: int, hi: int, k_offset: int, q_offset: int,
+                         get_budget_bytes, rocm: bool) -> Dict[str, Any]:
+    """The need_chunk / budget / max_rows / chunk list of rows [lo, hi), by the rule of the
+    real _get_topk_ragged loop."""
+    need_chunk, budget_bytes = mqa_logits_should_chunk(
+        num_rows=hi - lo, num_cols=k_offset, get_budget_bytes=get_budget_bytes, rocm=rocm)
+    max_rows = max(1, hi - lo)
+    if need_chunk:
+        max_rows = max(1, int(budget_bytes // max(k_offset * bytes_per_elem, 1)))
+        max_rows = min(max_rows, q_offset)
+    chunks = [[s, min(s + max_rows, hi)] for s in range(lo, hi, max_rows)]
+    return {"need_chunk": need_chunk, "budget_bytes": budget_bytes, "max_rows": max_rows,
+            "chunks": chunks}
+
+
+def hc_replay_row_kv(reqs: List[Tuple[int, int]]) -> List[int]:
+    """Valid keys of every row, rows in batch order: seq_len - extend_len + position + 1, at least 1."""
+    return [max(1, seq_len - extend_len + j + 1)
+            for seq_len, extend_len in reqs for j in range(extend_len)]
+
+
+def hc_replay_move(ready_ms: List[float], bounds: List[int], row_kv: List[int]) -> Dict[str, Any]:
+    """Move the boundary between the slowest rank and its faster neighbour by the rows that cost
+    about half of their ready-time difference. Pure host arithmetic: every rank gets the same."""
+    tp = len(ready_ms)
+    slow = max(range(tp), key=lambda r: (ready_ms[r], -r))
+    neighbours = [r for r in (slow - 1, slow + 1) if 0 <= r < tp]
+    near = min(neighbours, key=lambda r: (ready_ms[r], r))
+    delta_ms = (ready_ms[slow] - ready_ms[near]) / 2
+    lo, hi = bounds[slow], bounds[slow + 1]
+    keys = sum(row_kv[lo:hi])
+    ms_per_key = ready_ms[slow] / keys if keys else 0.0
+    rows = row_kv[lo:hi] if near < slow else row_kv[lo:hi][::-1]  # from the neighbour's end
+    best_m, best_gap, acc = 0, abs(delta_ms), 0.0
+    for m in range(1, len(rows)):
+        acc += rows[m - 1] * ms_per_key
+        gap = abs(acc - delta_ms)
+        if gap < best_gap:
+            best_m, best_gap = m, gap
+    cand = list(bounds)
+    boundary = max(slow, near)
+    cand[boundary] += best_m if near < slow else -best_m
+    return {"slow": slow, "neighbor": near, "delta_ms": delta_ms, "ms_per_key": ms_per_key,
+            "moved_rows": best_m, "moved_boundary": boundary, "cand_bounds": cand}
+
+
+def hc_replay_diff(real: torch.Tensor, rep: torch.Tensor) -> Dict[str, Any]:
+    """Rows where two same-shaped int32 top-k results differ, sorted into one cause each:
+    pad_diff (a different number of -1), dup (a key twice in a row), key_diff (another key set),
+    order_only (the same keys in another order)."""
+    idx = (real != rep).any(dim=1).nonzero().flatten()
+    out = {"rows": int(idx.numel()), "first": idx[:8].tolist(),
+           "order_only": 0, "key_diff": 0, "dup": 0, "pad_diff": 0}
+    if out["rows"] == 0:
+        return out
+    a, b = real[idx].sort(dim=1).values, rep[idx].sort(dim=1).values
+
+    def has_dup(s):
+        return ((s[:, 1:] == s[:, :-1]) & (s[:, 1:] != -1)).any(dim=1)
+
+    pad = (real[idx] == -1).sum(dim=1) != (rep[idx] == -1).sum(dim=1)
+    dup = (has_dup(a) | has_dup(b)) & ~pad
+    key = (a != b).any(dim=1) & ~pad & ~dup
+    out["pad_diff"], out["dup"], out["key_diff"] = int(pad.sum()), int(dup.sum()), int(key.sum())
+    out["order_only"] = out["rows"] - out["pad_diff"] - out["dup"] - out["key_diff"]
+    return out
+
+
+def hc_replay_checksum(out: torch.Tensor) -> int:
+    rows = torch.arange(1, out.shape[0] + 1, device=out.device, dtype=torch.int64)
+    # below 2**52 so the float64 gather keeps it exact
+    return int((out.to(torch.int64).sum(dim=1) * rows).sum()) % (1 << 52)
+
+
+class HcReplayInput:
+    """What the real call hands the replay: live tensors and the values it used."""
+
+    def __init__(self, **kw):
+        self.__dict__.update(kw)
+
+
+class HcSplitReplay:
+    """Per-process state of the replay; built once at import from the environment."""
+
+    def __init__(self, split: HcSplitRecord, mode: str, max_calls: int, warmup: int):
+        self.split, self.mode, self.max_calls, self.warmup = split, mode, max_calls, warmup
+        self.calls = 0
+        self.seq: Dict[int, int] = {}
+        self.halted = False  # decided from gathered values only, so every rank agrees
+
+    @classmethod
+    def from_env(cls, split: Optional[HcSplitRecord]) -> Tuple[Optional["HcSplitReplay"], Dict[str, Any]]:
+        meta: Dict[str, Any] = {"dsa_replay": None, "dsa_replay_max": None, "dsa_replay_warmup": None}
+        raw = os.environ.get(HC_DSA_SPLIT_REPLAY_ENV)
+        if not raw:
+            return None, meta
+        if raw not in HC_REPLAY_MODES:
+            logger.warning("%s=%r is not one of %s: no replay", HC_DSA_SPLIT_REPLAY_ENV, raw, HC_REPLAY_MODES)
+            meta["dsa_replay_error"] = f"{HC_DSA_SPLIT_REPLAY_ENV}={raw!r} is not one of {list(HC_REPLAY_MODES)}"
+            return None, meta
+        if split is None:
+            meta["dsa_replay_error"] = f"{HC_DSA_SPLIT_REPLAY_ENV} needs a valid {HC_DSA_SPLIT_LAYERS_ENV}"
+            return None, meta
+        max_calls = HcTopkCompare._int_env(HC_DSA_SPLIT_REPLAY_MAX_ENV, HC_REPLAY_MAX_DEFAULT)
+        warmup = HcTopkCompare._int_env(HC_DSA_SPLIT_REPLAY_WARMUP_ENV, HC_REPLAY_WARMUP_DEFAULT)
+        meta.update(dsa_replay=raw, dsa_replay_max=max_calls, dsa_replay_warmup=warmup)
+        return cls(split, raw, max_calls, warmup), meta
+
+    def wants(self, layer_id: int, batch_size: int) -> bool:
+        """Only values that are the same on every rank: a rank-local condition here would let
+        one rank enter a collective the others skip."""
+        return (not self.halted and self.calls < self.max_calls
+                and layer_id in self.split.layers and batch_size >= self.split.min_reqs
+                and not get_is_capture_mode())
+
+    def run(self, indexer, hc_split: Optional[HcSplitCall], layer_id: int, inp: HcReplayInput) -> None:
+        self.calls += 1
+        own_seq = self.seq.get(layer_id, 0)
+        self.seq[layer_id] = own_seq + 1
+        compare = self.split.compare
+        line: Dict[str, Any] = {
+            "kind": "split_replay", "layer": layer_id,
+            "call_seq": hc_split.header["call_seq"] if hc_split is not None else own_seq,
+            "forward_seq": compare._fwd_info[0] if compare._fwd_info[0] else None,
+            "mode": self.mode, "warmup": self.warmup, "stop": None, "sets": {}, "calib": None,
+            **_hc_split_reads({
+                "rank": lambda: inp.group.rank_in_group, "tp": lambda: inp.group.world_size,
+                "global_rank": lambda: torch.distributed.get_rank()}),
+        }
+        failed = False
+        try:
+            _HcReplayRun(self, indexer, inp, line).go()
+            failed = line["stop"] == "error"
+            if not failed:
+                line.pop("stage", None)
+        except Exception as exc:  # the run keeps its own collective order; this is a bug in the replay
+            line.update(stop="error", error=repr(exc), stage=line.get("stage", "run"))
+            failed = True
+        try:
+            flag = inp.group.all_reduce(torch.tensor([int(failed)], dtype=torch.int32, device=inp.device))
+            # all_reduce sums, so "any rank failed" is a positive sum (a max over 0/1 flags)
+            self.halted = bool(int(flag[0]) > 0)
+        except Exception as exc:
+            self.halted = True
+            line.update(stop="error", error=repr(exc), stage="halt_reduce")
+        try:
+            compare._write({**line, "t": compare._now()})
+        except Exception as exc:
+            self.halted = True
+            compare._write({"kind": "split_skipped", "t": compare._now(), "reason": "error",
+                            "error": repr(exc)})
+
+
+class _HcReplayRun:
+    """One replay: the stages in order, each a local step then one agreed gather."""
+
+    def __init__(self, rep: HcSplitReplay, indexer, inp: HcReplayInput, line: Dict[str, Any]):
+        self.rep, self.indexer, self.inp, self.line = rep, indexer, inp, line
+        self.group, self.tp, self.rank = inp.group, inp.group.world_size, inp.group.rank_in_group
+        self.device = inp.device
+        self.bounds = list(inp.bounds)
+        self.budget_all: List[int] = []
+
+    # --- collectives: one call each, so every rank issues the same sequence ---
+    def gather(self, values: List[float], dtype=torch.float64) -> List[List[float]]:
+        t = torch.tensor(values, dtype=dtype, device=self.device)
+        out = self.group.all_gather(t, dim=0)
+        return out.view(self.tp, -1).tolist()
+
+    def plan(self, rank: int, bounds: List[int], budget: int) -> Dict[str, Any]:
+        inp = self.inp
+        return hc_replay_chunk_plan(
+            self.indexer._MQA_LOGITS_BYTES_PER_ELEM, bounds[rank], bounds[rank + 1], inp.k_offset,
+            inp.q_offset, lambda: budget, inp.rocm)
+
+    def plans(self, bounds: List[int]) -> List[Dict[str, Any]]:
+        return [self.plan(r, bounds, self.budget_all[r]) for r in range(self.tp)]
+
+    def go(self) -> None:
+        inp, line = self.inp, self.line
+        sizes = [hi - lo for lo, hi in zip(self.bounds[:-1], self.bounds[1:])]
+        line["orig"] = {
+            "bounds": self.bounds, "sizes": sizes, "need_chunk": inp.need_chunk,
+            "budget_bytes": inp.budget_bytes, "max_rows": inp.max_rows,
+            "chunks": hc_replay_chunk_plan(
+                self.indexer._MQA_LOGITS_BYTES_PER_ELEM, inp.row_lo, inp.row_hi, inp.k_offset,
+                inp.q_offset, lambda: inp.budget_bytes, inp.rocm)["chunks"]}
+        # stage "budget": every rank's own budget, so every rank can plan every rank's chunks
+        line["stage"] = "budget"
+        err, budget = None, 0
+        try:
+            line["budget_was_cached"] = self.indexer._mqa_logits_budget_bytes.get(inp.device_index) is not None
+            budget = int(inp.own_budget())
+        except Exception as exc:
+            err = repr(exc)
+        rows = self.gather([float(err is not None), float(budget)])
+        if any(r[0] for r in rows):
+            return self.fail(err, rows)
+        self.budget_all = [int(r[1]) for r in rows]
+        plans = self.plans(self.bounds)
+        if any(len(p["chunks"]) > HC_REPLAY_MAX_CHUNKS for p in plans):
+            line.update(stop="error", error=f"more than {HC_REPLAY_MAX_CHUNKS} chunks on a rank")
+            return
+        for i in range(self.rep.warmup):
+            line["stage"] = f"warmup{i}"
+            if not self.run_set(None, self.bounds, plans):
+                return self.fail(None, None)
+        self.set_stage("base0", self.bounds, plans, check_base=True)
+        if line["stop"]:
+            return
+        if self.rep.mode == "base":
+            self.set_stage("base1", self.bounds, plans)
+            line["stop"] = line["stop"] or "mode_base"
+            return
+        self.set_stage("calib", self.bounds, plans, timing=True)
+        if line["stop"]:
+            return
+        self.calibrate(plans)
+        if line["stop"]:
+            return
+        cand_bounds = line["calib"]["cand_bounds"]
+        cand_plans = self.plans(cand_bounds)
+        if any(len(p["chunks"]) > HC_REPLAY_MAX_CHUNKS for p in cand_plans):
+            line.update(stop="error", error=f"more than {HC_REPLAY_MAX_CHUNKS} chunks on a rank")
+            return
+        for name, bounds, ps in (("base1", self.bounds, plans), ("cand", cand_bounds, cand_plans),
+                                 ("base2", self.bounds, plans)):
+            self.set_stage(name, bounds, ps)
+            if line["stop"]:
+                return
+
+    def fail(self, err: Optional[str], rows) -> None:
+        who = [r for r, v in enumerate(rows) if v[0]] if rows else []
+        self.line.update(stop="error", error=err or f"failed on rank {who}")
+
+    def set_stage(self, name, bounds, plans, check_base=False, timing=False) -> None:
+        line = self.line
+        line["stage"] = name
+        result = self.run_set(name, bounds, plans, check_base=check_base, timing=timing)
+        if not result:
+            return self.fail(None, None)
+        line["sets"][name] = result["record"]
+        if result["error_ranks"]:
+            line.update(stop="error", error=result["record"].get("error") or f"failed on rank {result['error_ranks']}")
+            return
+        if check_base and not result["all_ok"]:
+            line["stop"] = "base_check"
+
+    def calibrate(self, plans) -> None:
+        """From the calib set's gathered times: which boundary moves and the candidate's chunks."""
+        line = self.line
+        line["stage"] = "calib_calc"
+        t0 = _hc_time.perf_counter()
+        timing = self.calib_timing
+        ready = [r[0] for r in timing]
+        row_kv = hc_replay_row_kv(self.inp.reqs)
+        move = hc_replay_move(ready, self.bounds, row_kv)
+        cand_plans = self.plans(move["cand_bounds"])
+        chunks_all = []
+        for r, row in enumerate(timing):
+            n = int(row[2])
+            chunks_all.append([[c[0], c[1], row[3 + i]] for i, c in enumerate(plans[r]["chunks"][:n])])
+        line["calib"] = {
+            "ready_ms_all": ready, "chunks_all": chunks_all, **move,
+            "cand_chunks_all": [p["chunks"] for p in cand_plans],
+            "calib_ms": (_hc_time.perf_counter() - t0) * 1000}
+        if move["moved_rows"] == 0:
+            line["stop"] = "no_move"
+
+    # --- one timed set -------------------------------------------------------------------------
+    def run_set(self, name, bounds, plans, check_base=False, timing=False):
+        """Run the set `bounds` with `plans` (name None: a warmup, nothing recorded). Always
+        issues the same collectives: sync, gatherv, then (named sets) one flag gather and, for the
+        calib set, one timing gather. Returns whether no rank failed, for a warmup."""
+        inp, group, rank = self.inp, self.group, self.rank
+        topk = self.indexer.index_topk
+        my = plans[rank]
+        lo, hi = bounds[rank], bounds[rank + 1]
+        sizes = [b - a for a, b in zip(bounds[:-1], bounds[1:])]
+        err: Optional[str] = None
+        synced = False
+        rep_dst = rep_out = None
+        events: List[Any] = []
+        mem = {"logits_chunk_bytes_max": 0, "topk_chunk_bytes_max": 0, "dst_bytes": 0, "out_bytes": 0,
+               "alloc_before": None, "alloc_peak_seen": None, "alloc_peak_delta": None}
+        try:
+            torch.cuda.synchronize()
+            mem["alloc_before"] = int(torch.cuda.memory_allocated())
+            rep_dst = torch.empty((hi - lo, topk), device=self.device, dtype=torch.int32)
+            rep_out = torch.empty((inp.q_offset, topk), device=self.device, dtype=torch.int32)
+            mem["dst_bytes"], mem["out_bytes"] = rep_dst.nbytes, rep_out.nbytes
+            token = group.all_reduce(torch.ones(1, device=self.device, dtype=torch.float32))
+            synced = True
+            ev_start = torch.cuda.Event(enable_timing=True)
+            ev_start.record()
+            peak = mem["alloc_before"]
+            for start, end in my["chunks"]:
+                logits_chunk = self.chunk_logits(start, end)
+                raw = self.chunk_topk(logits_chunk, start, end)
+                rep_dst[start - lo: end - lo] = raw
+                mem["logits_chunk_bytes_max"] = max(mem["logits_chunk_bytes_max"],
+                                                    int(logits_chunk.untyped_storage().nbytes()))
+                mem["topk_chunk_bytes_max"] = max(mem["topk_chunk_bytes_max"], int(raw.nbytes))
+                peak = max(peak, int(torch.cuda.memory_allocated()))
+                del logits_chunk, raw
+                ev = torch.cuda.Event(enable_timing=True)
+                ev.record()
+                events.append(ev)
+            ev_ready = torch.cuda.Event(enable_timing=True)
+            ev_ready.record()
+            mem["alloc_peak_seen"], mem["alloc_peak_delta"] = peak, peak - mem["alloc_before"]
+        except Exception as exc:
+            err = repr(exc)
+        if not synced:
+            try:
+                group.all_reduce(torch.ones(1, device=self.device, dtype=torch.float32))
+            except Exception as exc:
+                err = err or repr(exc)
+        if err is not None or rep_dst is None:
+            rep_dst = torch.zeros((hi - lo, topk), device=self.device, dtype=torch.int32)
+            rep_out = torch.zeros((inp.q_offset, topk), device=self.device, dtype=torch.int32)
+        try:
+            group.all_gatherv(rep_dst, sizes=sizes, output=rep_out)
+            ev_done = torch.cuda.Event(enable_timing=True)
+            ev_done.record()
+            torch.cuda.synchronize()
+            ready_ms = ev_start.elapsed_time(ev_ready) if err is None else None
+            done_ms = ev_start.elapsed_time(ev_done) if err is None else None
+            chunk_ms = [ev_start.elapsed_time(e) for e in events] if err is None else []
+        except Exception as exc:
+            err = err or repr(exc)
+            ready_ms = done_ms = None
+            chunk_ms = []
+        if name is None:
+            return not any(r[0] for r in self.gather([float(err is not None)]))
+        # checks, outside the timed region
+        flags = {"chunks_equal": True, "local_equal": True, "gather_equal": True, "owner_equal": True}
+        diff = None
+        checksum = 0
+        try:
+            if err is None:
+                if check_base:
+                    flags["chunks_equal"] = (
+                        my["chunks"] == self.line["orig"]["chunks"] and my["max_rows"] == inp.max_rows
+                        and my["budget_bytes"] == inp.budget_bytes and bounds == self.bounds)
+                flags["local_equal"] = bounds != self.bounds or bool(torch.equal(rep_dst, inp.dst))
+                real = inp.topk_result[: inp.q_offset]
+                flags["gather_equal"] = bool(torch.equal(rep_out, real))
+                flags["owner_equal"] = bool(torch.equal(rep_out[lo:hi], rep_dst))
+                if not flags["gather_equal"]:
+                    diff = hc_replay_diff(real, rep_out)
+                elif bounds == self.bounds and not flags["local_equal"]:
+                    diff = hc_replay_diff(inp.dst, rep_dst)
+                checksum = hc_replay_checksum(rep_out)
+        except Exception as exc:
+            err = err or repr(exc)
+        rows = self.gather([float(err is not None), float(flags["chunks_equal"]), float(flags["local_equal"]),
+                            float(flags["gather_equal"]), float(flags["owner_equal"]), float(checksum)])
+        error_ranks = [r for r, v in enumerate(rows) if v[0]]
+        cross = len({int(v[5]) for v in rows}) == 1
+        if timing:
+            mine = [ready_ms or 0.0, done_ms or 0.0, float(len(chunk_ms))]
+            mine += (chunk_ms + [0.0] * HC_REPLAY_MAX_CHUNKS)[:HC_REPLAY_MAX_CHUNKS]
+            self.calib_timing = self.gather(mine)
+        all_ok = (not error_ranks and cross and all(v[1] and v[2] and v[3] and v[4] for v in rows))
+        record = {
+            "bounds": bounds, "sizes": sizes, "need_chunk": my["need_chunk"], "budget_bytes": my["budget_bytes"],
+            "max_rows": my["max_rows"],
+            "chunks": [[c[0], c[1], chunk_ms[i] if i < len(chunk_ms) else None] for i, c in enumerate(my["chunks"])],
+            "ready_ms": ready_ms, "done_ms": done_ms, "mem": mem,
+            "local_equal": flags["local_equal"], "gather_equal": flags["gather_equal"],
+            "owner_equal": flags["owner_equal"], "cross_rank": cross, "diff": diff,
+        }
+        if check_base:
+            record["chunks_equal"] = flags["chunks_equal"]
+        if err is not None:
+            record["error"] = err
+        return {"record": record, "error_ranks": error_ranks, "all_ok": all_ok}
+
+    def chunk_logits(self, start: int, end: int):
+        inp, ix = self.inp, self.indexer
+        with ix._with_real_sm_count():
+            return ix._mqa_logits(inp.q_fp8[start:end], inp.kv_fp8, inp.weights[start:end],
+                                  inp.ks[start:end], inp.ke[start:end])
+
+    def chunk_topk(self, logits_chunk, start: int, end: int):
+        inp, ix = self.inp, self.indexer
+        lengths_chunk = inp.seq_lens_expanded[start:end]
+        ix._mask_init_and_local_tokens(logits_chunk, lengths_chunk, inp.ks[start:end])
+        if inp.global_topk_offset is not None:
+            offset_chunk, cu_chunk, batch_chunk = inp.global_topk_offset[start:end], None, None
+        else:
+            offset_chunk, cu_chunk = None, inp.cu_seqlens_q_full[start:end]
+            batch_chunk = inp.token_to_batch_idx[start:end]
+        return inp.metadata.topk_transform(
+            logits_chunk, ix.index_topk, ks=inp.ks[start:end], cu_seqlens_q=cu_chunk,
+            ke_offset=lengths_chunk, batch_idx_list=batch_chunk,
+            topk_indices_offset_override=offset_chunk)
+
+
+_HC_REPLAY: Optional[HcSplitReplay] = None
+if _HC_TOPK_COMPARE is not None:
+    _HC_REPLAY, _meta = HcSplitReplay.from_env(_HC_SPLIT)
+    _HC_TOPK_COMPARE.extra_meta.update(_meta)
+    del _meta
+# --- hc INF-1074 split replay (end) ---
 
 
 class _IndexerTpSplit(NamedTuple):
@@ -3153,6 +3581,26 @@ class Indexer(DSANPUIndexerMixin, BaseFusedOp):
             hc_row.finish(topk_result[:q_offset])
         if hc_split is not None:
             hc_split.finish()
+        if (
+            _HC_REPLAY is not None
+            and tp_split is not None
+            and not (_is_hip or _is_xpu or _is_gfx95_supported)
+            and _HC_REPLAY.wants(layer_id, batch_size)
+        ):
+            _HC_REPLAY.run(self, hc_split, layer_id, HcReplayInput(
+                group=tp_split.group, device=device, device_index=device_index, rocm=_is_hip,
+                bounds=[0, *itertools.accumulate(tp_split.rows_per_rank)],
+                q_offset=q_offset, k_offset=k_offset, row_lo=row_lo, row_hi=row_hi,
+                need_chunk=need_chunk, budget_bytes=logits_budget_bytes, max_rows=max_rows,
+                own_budget=lambda: (
+                    self._get_mqa_logits_budget_bytes(device_index) * (2 if bf16_logits else 1)
+                ),
+                reqs=[(int(a), int(b)) for a, b in zip(forward_batch.seq_lens_cpu,
+                                                      forward_batch.extend_seq_lens_cpu)],
+                q_fp8=q_fp8, weights=weights, kv_fp8=kv_fp8, ks=ks, ke=ke, metadata=metadata,
+                seq_lens_expanded=seq_lens_expanded, token_to_batch_idx=token_to_batch_idx,
+                global_topk_offset=global_topk_offset, cu_seqlens_q_full=cu_seqlens_q_full,
+                dst=dst, topk_result=topk_result))
         return topk_result
 
     def _prefill_lite_topk(
