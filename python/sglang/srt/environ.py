@@ -844,6 +844,11 @@ class Envs:
     # KV checksum reads each state buffer at the addresses its transfer uses
     # (mamba slot, DSA suffix pages, live DSA tail slots). Set on P and D.
     SGLANG_KV_CHECKSUM_PER_STATE_INDICES = EnvBool(False)
+    # With SGLANG_KV_CHECKSUM_PER_STATE_INDICES: the live DSA tail slot ids
+    # are copied to the GPU with async_h2d (pinned, non-blocking when pinned
+    # memory is available) instead of a synchronous torch.tensor(device=).
+    # Same ids, order and dtype. Set on P and D.
+    SGLANG_KV_CHECKSUM_ASYNC_TAIL_H2D = EnvBool(False)
     # With the KV checksum on: log per-chunk digests of the general KV from
     # the Mooncake worker, prefill's last chunk and decode. Set on P and D.
     SGLANG_KV_CHECKSUM_CHUNK_DIAG = EnvBool(False)

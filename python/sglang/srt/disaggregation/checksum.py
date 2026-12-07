@@ -15,6 +15,7 @@ from sglang.srt.environ import envs
 from sglang.srt.managers.schedule_batch import Req
 from sglang.srt.mem_cache.kv.alloc.id_space import IdSpaceKind
 from sglang.srt.mem_cache.memory_pool import DSATokenToKVPool, MiniMaxSparseKVPool
+from sglang.srt.utils.device import async_h2d
 
 logger = logging.getLogger(__name__)
 
@@ -184,6 +185,7 @@ def per_state_indices_for_request(
     start_idx: int,
     state_types: Sequence[StateType],
     device: torch.device,
+    async_tail_h2d: bool = False,
 ) -> List[StateIndices]:
     """One StateIndices per state type, at the addresses that type's transfer
     uses (prefill/decode _mamba_payload, _dsa_pages_payload,
@@ -219,9 +221,11 @@ def per_state_indices_for_request(
             )
         elif state_type == StateType.DSA_TAIL:
             descriptor = get_dsa_tail_state_indices(pool, int(req_pool_idx), seq_len)
-            slots = torch.tensor(
-                dsa_tail_slot_indices(descriptor), dtype=torch.int64, device=device
-            )
+            slot_ids = dsa_tail_slot_indices(descriptor)
+            if async_tail_h2d:
+                slots = async_h2d(slot_ids, dtype=torch.int64, device=device)
+            else:
+                slots = torch.tensor(slot_ids, dtype=torch.int64, device=device)
             ring = int(descriptor[5]) if descriptor else 1
             result.append(StateIndices("dsa_tail", slots, ring))
         else:
@@ -261,6 +265,7 @@ class KvChecksumComputer:
         # Set by the caller when SGLANG_KV_CHECKSUM_CHUNK_DIAG is on.
         self.chunk_diag: Optional[KvChunkDiag] = None
         self.per_state_indices = envs.SGLANG_KV_CHECKSUM_PER_STATE_INDICES.get()
+        self.async_tail_h2d = False
         if self.per_state_indices:
             # Per type: the nested kv_args lists, one entry per state type.
             assert len(state_types) == len(state_data_ptrs) == len(state_item_lens)
@@ -270,6 +275,9 @@ class KvChecksumComputer:
                 for ptrs, lens in zip(state_data_ptrs, state_item_lens)
             ]
             logger.info("kv checksum: per-state indices")
+            self.async_tail_h2d = envs.SGLANG_KV_CHECKSUM_ASYNC_TAIL_H2D.get()
+            if self.async_tail_h2d:
+                logger.info("kv checksum: async tail h2d")
         self.chunk_expected = envs.SGLANG_KV_CHECKSUM_CHUNK_EXPECTED.get()
         if self.chunk_expected:
             logger.info("kv checksum: per-chunk expected")
@@ -287,7 +295,13 @@ class KvChecksumComputer:
                 scheduler, req, seq_len, start_idx=start_idx
             )
         return per_state_indices_for_request(
-            scheduler, req, seq_len, start_idx, self._state_types, self._device
+            scheduler,
+            req,
+            seq_len,
+            start_idx,
+            self._state_types,
+            self._device,
+            self.async_tail_h2d,
         )
 
     def _per_state_items(
