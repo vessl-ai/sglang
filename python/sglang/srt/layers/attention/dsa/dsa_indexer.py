@@ -458,6 +458,7 @@ class HcTopkCompare:
             "row_min_len": self.row_min_len,
             "row_layers": None if self.row_min_len is None else sorted(self.row_layers or ()),
             "row_max": None if self.row_min_len is None else self.row_max,
+            "order_ref": _hc_order.ENABLED,
             "order_replay": _hc_order.ENABLED,
         }) + "\n")
         logger.info(
@@ -861,7 +862,7 @@ class _HcRowCapture:
                 t["rid"], t["row"], t["qpos"], t["input_sha256"], order,
                 None if order is not None else
                 f"unsupported: the top-k method is {self.method}" if why == "paged" else f"no logical order: {why}",
-                offset))
+                offset, t["extend_prefix_len"], t["extend_len"]))
         _hc_order.set_link(_hc_order.Link(self.rec, self.seq, self.layer, self.index_topk, targets))
 
 

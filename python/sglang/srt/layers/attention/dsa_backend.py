@@ -5344,9 +5344,15 @@ class DeepseekSparseAttnBackend(
                 sm_scale=layer.scaling, kv_scale=k_scale,
             )
 
+        try:
+            plan = self._prims_ts._plan_args(
+                rows=q_all.shape[0], heads=q_all.shape[1], width=page_table_1.shape[1])[0]
+        except Exception:
+            plan = None
         _hc_order.run_after_call(link, _hc_order.Ctx(
             path=path, unsupported=unsupported, topk_indices=topk, rebuild=rebuild, forward=forward,
             page_table=page_table_1, lengths=lengths, out=out, lse=lse, clamp_width=clamp_width,
+            q=q_all, kv_cache=kv_cache, k_scale=k_scale, sm_scale=layer.scaling, plan=plan,
         ))
     # --- hc INF-958 order replay (end) ---
 
