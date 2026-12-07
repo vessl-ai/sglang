@@ -202,7 +202,6 @@ class ReplayTest(ReplayCase):
     def test_each_mismatch_names_its_field(self):
         for field, over in (
             ("input_sha256", {"input_sha256": "cd" * 32}),
-            ("qpos", {"qpos": 62}),
             ("layer", {"layer": 5}),
             ("index_topk", {"index_topk": 2048}),
             ("length", {"order_logical": ARM_ORDER[:-1]}),
@@ -411,6 +410,7 @@ class LinkTest(RowTest):
         m, _ = self.run_indexer(Scenario([(0, 64)]), ROW_ENV)
         self.assertIsNone(m._hc_order._link)
         self.assertFalse(self.lines(kind="meta")[0]["order_replay"])
+        self.assertFalse(self.lines(kind="meta")[0]["order_ref"])
 
     def test_unsplit_order_is_out_logical(self):
         sc = Scenario([(0, 40), (10, 30)])
@@ -423,6 +423,9 @@ class LinkTest(RowTest):
         self.assertEqual([t.order for t in link.targets], [x["out_logical"] for x in rows])
         self.assertEqual([t.raw_offset for t in link.targets], [0, 40])  # the fused top-k adds the row's offset
         self.assertTrue(self.lines(kind="meta")[0]["order_replay"])
+        self.assertTrue(self.lines(kind="meta")[0]["order_ref"])
+        self.assertEqual([(t.extend_prefix_len, t.extend_len) for t in link.targets],
+                         [(x["extend_prefix_len"], x["extend_len"]) for x in rows])
 
     def test_split_order_comes_from_the_gathered_rows_on_every_rank(self):
         sc = Scenario([(0, 16), (0, 16)])
@@ -585,6 +588,243 @@ class BackendHookTest(ReplayCase):
         b._hc_order_replay(hc, "q", "kv", pt, lengths, layer, 1.0, out, lse, WIDTH)
         x = self.only_line()
         self.assertEqual((x["status"], x["path"]), ("compared", "sharded_dcp"))
+
+
+# --- INF-958 A/B: the reference row kept from a first request and compared with a second ---
+
+Q = torch.randn(ROWS, HEADS, COMP, generator=torch.Generator().manual_seed(1)).to(torch.float8_e4m3fn)
+KV = torch.randint(0, 256, (200, COMP), dtype=torch.uint8, generator=torch.Generator().manual_seed(2))
+PLAN = (16384, HEADS, WIDTH, True)
+
+
+def phys2(p: int) -> int:
+    return 1 + 2 * p + 100 * (p % 2)  # other slots than phys() for every key
+
+
+def rebuild_moved(topk):
+    pt = torch.full((topk.shape[0], WIDTH), -1, dtype=torch.int32)
+    for r in range(topk.shape[0]):
+        for j in range(WIDTH):
+            if int(topk[r, j]) >= 0:
+                pt[r, j] = phys2(int(topk[r, j]))
+    return pt, None
+
+
+class AbTest(ReplayCase):
+    def write_ref_arm(self, **over):
+        arm = {"version": 1, "set": "s", "idx": 8, "label": "order16A", "layer": 3, "qpos": 63, "seq_len": 64,
+               "written": "t"}
+        arm.update(over)
+        with open(os.path.join(self.dir, "order-ref-arm.json"), "w") as f:
+            json.dump(arm, f)
+
+    def call(self, own, rid="first", qpos=63, q=Q, kv=KV, k_scale=1.0, plan=PLAN, rebuild=rebuild_single,
+             unsupported=None, extend_len=64):
+        """One attention call whose target row holds the keys ``own`` in that order."""
+        kernel = FakeKernel()
+        topk = make_topk()
+        topk[TARGET] = torch.tensor(own, dtype=torch.int32)
+        pt, _ = rebuild(topk)
+        lengths = (pt >= 0).sum(1).int()
+        out, lse = kernel(pt, lengths)
+        want_out, want_lse = out.clone(), lse.clone()
+        target = self.m.Target(rid, TARGET, qpos, SHA, own, extend_prefix_len=0, extend_len=extend_len)
+        link = self.m.Link(self.rec, 7, 3, WIDTH, [target])
+        ctx = self.m.Ctx(path="sharded_dcp", unsupported=unsupported, topk_indices=topk, rebuild=rebuild,
+                         forward=kernel, page_table=pt, lengths=lengths, out=out, lse=lse, clamp_width=WIDTH,
+                         q=q, kv_cache=kv, k_scale=k_scale, sm_scale=0.5, plan=plan)
+        self.m.run_after_call(link, ctx)
+        self.assertTrue(torch.equal(out.view(torch.int16), want_out.view(torch.int16)))
+        self.assertTrue(torch.equal(lse.view(torch.int32), want_lse.view(torch.int32)))
+        return out, lse
+
+    def fresh(self):
+        """A new process: no lines, no state kept, no arm files."""
+        self.rec.lines.clear()
+        self.m.reset_for_test()
+        for name in ("order-arm.json", "order-ref-arm.json"):
+            if os.path.exists(os.path.join(self.dir, name)):
+                os.remove(os.path.join(self.dir, name))
+
+    def kind(self, kind):
+        return [x for x in self.rec.lines if x["kind"] == kind]
+
+    def ab(self, a_order=ARM_ORDER, b_order=None, **b):
+        """A with the reference arm, then B with the order arm of A's order; the B line."""
+        self.write_ref_arm()
+        self.call(a_order)
+        self.write_arm(order_logical=a_order)
+        self.call(OWN + [-1, -1] if b_order is None else b_order, rid="second", **b)
+        lines = self.kind("order_replay")
+        self.assertEqual(len(lines), 1)
+        return lines[0]
+
+    def test_the_reference_row_is_kept_bit_for_bit_and_only_once(self):
+        self.write_ref_arm()
+        out, lse = self.call(ARM_ORDER)
+        x = self.kind("order_ref")[0]
+        self.assertEqual((x["status"], x["rid"], x["qpos"], x["arm_label"], x["path"]),
+                         ("captured", "first", 63, "order16A", "sharded_dcp"))
+        saved = torch.load(x["file"])
+        self.assertTrue(torch.equal(saved["out_row"].view(torch.int16), out[TARGET].view(torch.int16)))
+        self.assertTrue(torch.equal(saved["lse_row"].view(torch.int32), lse[TARGET].view(torch.int32)))
+        self.assertEqual(saved["order"], ARM_ORDER)
+        self.assertEqual(saved["keys"].tolist(), sorted(k for k in ARM_ORDER if k != -1))
+        self.assertEqual(saved["pad_positions"], [6, 7])
+        self.assertEqual((saved["config"]["valid_keys"], saved["config"]["pad_count"], saved["config"]["pad_first"]),
+                         (6, 2, 6))
+        self.assertEqual((x["q_sha"], x["kv_sha"], x["scale_sha"]), (saved["q_sha"], saved["kv_sha"], saved["scale_sha"]))
+        self.assertEqual(os.listdir(os.path.join(self.dir, "order-ref")), [os.path.basename(x["file"])])
+        self.call(OWN + [-1, -1], rid="second")  # a second request keeps nothing
+        self.assertEqual(len(self.kind("order_ref")), 1)
+
+    def test_no_arm_touches_nothing(self):
+        self.call(ARM_ORDER)
+        self.assertEqual(self.rec.lines, [])
+        self.assertFalse(os.path.exists(os.path.join(self.dir, "order-ref")))
+
+    def test_a_chunk_that_does_not_end_at_the_arms_qpos_spends_neither_arm(self):
+        self.write_ref_arm(qpos=63, seq_len=64)
+        self.write_arm(qpos=63)
+        kernel, calls = self.run_call(targets=[self.m.Target("second", TARGET, 31, SHA, OWN + [-1, -1])])
+        self.assertEqual((self.rec.lines, calls), ([], 0))
+        self.call(ARM_ORDER, qpos=63)  # the later chunk: kept, and replayed (A's order here, so unchanged)
+        self.assertEqual([x["status"] for x in self.kind("order_ref")], ["captured"])
+        self.assertEqual([x["status"] for x in self.kind("order_replay")], ["order_same"])
+
+    def test_the_replay_arm_waits_for_its_chunk(self):
+        self.write_arm(qpos=63)
+        _, calls = self.run_call(targets=[self.m.Target("second", TARGET, 31, SHA, OWN + [-1, -1])])
+        self.assertEqual((self.rec.lines, calls), ([], 0))
+        _, calls = self.run_call()
+        self.assertEqual(self.only_line()["status"], "compared")
+        self.assertEqual(calls, 3)
+
+    def test_same_input_in_another_order_is_closer_to_a_in_a_order(self):
+        x = self.ab()
+        self.assertEqual((x["status"], x["ab_ref"]), ("compared", "found"))
+        self.assertEqual((x["ab_q_same"], x["ab_kv_same"], x["ab_scale_same"], x["ab_kv_first_key"],
+                          x["ab_config_diff"]), (True, True, True, None, []))
+        self.assertFalse(x["ab_orig"]["row_same"])
+        self.assertTrue(x["ab_cand"]["row_same"])
+        self.assertEqual(x["ab_orig"]["out_mismatch"], x["out_mismatch"])  # B's original against A is the replay's too
+
+    def test_a_key_with_other_bytes_is_named_and_a_key_in_another_slot_is_not_a_difference(self):
+        kv = KV.clone()
+        kv[phys(9)] ^= 1
+        x = self.ab(kv=kv)
+        self.assertEqual((x["ab_kv_same"], x["ab_kv_first_key"], x["ab_q_same"]), (False, 9, True))
+        self.fresh()
+        moved = KV.clone()
+        for p in OWN:
+            moved[phys2(p)] = KV[phys(p)]
+        x = self.ab(kv=moved, rebuild=rebuild_moved)
+        self.assertEqual((x["status"], x["ab_kv_same"], x["ab_kv_first_key"]), ("compared", True, None))
+
+    def test_query_scale_and_shape_differences(self):
+        q = Q.clone()
+        q[TARGET, 1, 2] = 3.0
+        x = self.ab(q=q)
+        self.assertEqual((x["ab_q_same"], x["ab_kv_same"], x["ab_scale_same"]), (False, True, True))
+        self.fresh()
+        x = self.ab(k_scale=2.0)
+        self.assertEqual((x["ab_scale_same"], x["ab_q_same"]), (False, True))
+        self.fresh()
+        x = self.ab(plan=(1, HEADS, WIDTH, False), extend_len=65)
+        self.assertEqual(x["ab_config_diff"], ["extend_len", "plan"])
+
+    def test_the_same_order_still_compares_the_original_with_a(self):
+        x = self.ab(b_order=ARM_ORDER)
+        self.assertEqual((x["status"], x["ab_ref"], x["ab_cand"], x["ab_q_same"], x["ab_kv_same"]),
+                         ("order_same", "found", None, True, True))
+        self.assertTrue(x["ab_orig"]["row_same"])
+
+    def test_the_second_request_without_a_usable_reference(self):
+        self.write_arm()
+        self.call(OWN + [-1, -1], rid="second")
+        x = self.only_line()
+        self.assertEqual((x["status"], x["ab_ref"], x["ab_ref_file"], x["ab_orig"], x["ab_cand"], x["ab_q_same"],
+                          x["ab_config_diff"]), ("compared", "none", None, None, None, None, None))
+        self.fresh()
+        self.write_ref_arm()
+        self.call(ARM_ORDER, rid="first")
+        self.write_arm(rid="someone else")
+        self.call(OWN + [-1, -1], rid="second")
+        x = self.kind("order_replay")[0]
+        self.assertEqual((x["ab_ref"], x["ab_orig"], x["ab_cand"]), ("rid_mismatch", None, None))
+        self.assertTrue(x["ab_ref_file"])
+        self.fresh()
+        self.write_ref_arm()
+        self.call(ARM_ORDER, unsupported="dcp_partial call")
+        self.assertEqual(self.kind("order_ref")[0]["status"], "unsupported")
+        self.write_arm()
+        self.call(OWN + [-1, -1], rid="second")
+        self.assertEqual(self.kind("order_replay")[0]["ab_ref"], "ref_failed:unsupported")
+
+    def test_a_reference_from_another_process_is_named(self):
+        os.makedirs(os.path.join(self.dir, "order-ref"))
+        open(os.path.join(self.dir, "order-ref", "rankx-pid1.pt"), "w").close()
+        self.write_arm()
+        self.call(OWN + [-1, -1], rid="second")
+        self.assertEqual(self.only_line()["ab_ref"], "other_pid")
+
+    def test_an_exception_while_keeping_is_a_line_and_the_output_is_untouched(self):
+        self.write_ref_arm()
+        self.call(ARM_ORDER, q=None)  # the call's own tensors are asserted unchanged in call()
+        x = self.kind("order_ref")[0]
+        self.assertEqual(x["status"], "error")
+        self.assertIn("query", x["error"])
+        self.write_arm()
+        self.call(OWN + [-1, -1], rid="second")
+        self.assertEqual(self.kind("order_replay")[0]["ab_ref"], "ref_failed:error")
+
+    def test_an_invalid_ref_arm_is_a_line_and_ends_the_capture(self):
+        for over in ({"version": 2}, {"seq_len": 65}, {"qpos": "63"}):
+            with self.subTest(over=over):
+                self.fresh()
+                self.write_ref_arm(**over)
+                self.call(ARM_ORDER)
+                x = self.only_line()
+                self.assertEqual(x["status"], "invalid_arm")
+                self.assertTrue(x["error"])
+                self.call(ARM_ORDER)
+                self.assertEqual(len(self.rec.lines), 1)
+
+    def test_a_call_of_another_layer_does_not_spend_the_ref_arm(self):
+        self.write_ref_arm(layer=5)
+        self.call(ARM_ORDER)  # the link's layer is 3
+        self.assertEqual(self.rec.lines, [])
+        self.assertFalse(self.m._ref_done)
+
+    def test_a_row_the_call_does_not_rebuild_is_not_kept(self):
+        self.write_ref_arm()
+        kernel = FakeKernel()
+        topk = make_topk()
+        topk[TARGET] = torch.tensor(ARM_ORDER, dtype=torch.int32)
+        pt, _ = rebuild_single(topk)
+        lengths = (pt >= 0).sum(1).int()
+        out, lse = kernel(pt, lengths)
+        link = self.m.Link(self.rec, 7, 3, WIDTH, [self.m.Target("first", TARGET, 63, SHA, ARM_ORDER)])
+        self.m.run_after_call(link, self.m.Ctx(
+            path="sharded_dcp", unsupported=None, topk_indices=topk, rebuild=rebuild_moved, forward=kernel,
+            page_table=pt, lengths=lengths, out=out, lse=lse, q=Q, kv_cache=KV, k_scale=1.0, sm_scale=0.5))
+        self.assertEqual(self.only_line()["status"], "coord_mismatch")
+
+    def test_a_replicated_dcp_or_partial_call_is_unsupported(self):
+        for path in ("replicated_dcp", "dcp_partial"):
+            with self.subTest(path=path):
+                self.fresh()
+                self.write_ref_arm()
+                kernel = FakeKernel()
+                topk = make_topk()
+                pt, _ = rebuild_single(topk)
+                lengths = (pt >= 0).sum(1).int()
+                out, lse = kernel(pt, lengths)
+                link = self.m.Link(self.rec, 7, 3, WIDTH, [self.m.Target("first", TARGET, 63, SHA, OWN + [-1, -1])])
+                self.m.run_after_call(link, self.m.Ctx(
+                    path=path, unsupported=None, topk_indices=topk, rebuild=rebuild_single, forward=kernel,
+                    page_table=pt, lengths=lengths, out=out, lse=lse, q=Q, kv_cache=KV, k_scale=1.0))
+                self.assertEqual(self.only_line()["status"], "unsupported")
 
 
 if __name__ == "__main__":
