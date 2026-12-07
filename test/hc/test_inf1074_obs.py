@@ -158,6 +158,20 @@ class SetsTest(ReplayTest):
             self.assertEqual([s["obs"]["status"] for s in x["sets"].values()], ["ok"] * len(plain[r]))
         self.assertEqual(len(self.ops()[0]), ops_plain)
 
+    def test_a_failing_observer_costs_the_observation_not_the_set(self):
+        class Broken:
+            def submit(self, event, l0):
+                raise RuntimeError("queue gone")
+
+        self.run_ranks({**BASE, **OBS}, mod_hook=lambda r, m: setattr(m._HC_REPLAY, "observer", lambda device: Broken()))
+        for r in range(TP):
+            (x,) = self.replays(r)
+            self.assertEqual(x["stop"], "mode_base")
+            for name in ("base0", "base1", "obs_on"):
+                self.assertEqual(x["sets"][name]["obs"]["status"], "error", name)
+                self.assertIn("queue gone", x["sets"][name]["obs"]["error"])
+                self.assertTrue(x["sets"][name]["gather_equal"])
+
     def test_the_observer_off_leaves_the_lines_as_they_were(self):
         seen = []
         self.run_ranks(BASE, mod_hook=lambda r, m: seen.append(m._HC_REPLAY))
