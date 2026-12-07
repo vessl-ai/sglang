@@ -1410,14 +1410,14 @@ class _HcReplayRun:
         synced = False
         rep_dst = rep_out = None
         events: List[Any] = []
-        mem = {"logits_chunk_bytes_max": 0, "topk_chunk_bytes_max": 0, "dst_bytes": 0, "out_bytes": 0,
+        mem = {"logits_max_nbytes": 0, "topk_nbytes": 0, "replay_dst_nbytes": 0, "replay_out_nbytes": 0,
                "alloc_before": None, "alloc_peak_seen": None, "alloc_peak_delta": None}
         try:
             torch.cuda.synchronize()
             mem["alloc_before"] = int(torch.cuda.memory_allocated())
             rep_dst = torch.empty((hi - lo, topk), device=self.device, dtype=torch.int32)
             rep_out = torch.empty((inp.q_offset, topk), device=self.device, dtype=torch.int32)
-            mem["dst_bytes"], mem["out_bytes"] = rep_dst.nbytes, rep_out.nbytes
+            mem["replay_dst_nbytes"], mem["replay_out_nbytes"] = rep_dst.nbytes, rep_out.nbytes
             token = torch.ones(1, device=self.device, dtype=torch.float32)
         except Exception as exc:
             err = repr(exc)
@@ -1441,9 +1441,9 @@ class _HcReplayRun:
                 logits_chunk = self.chunk_logits(start, end)
                 raw = self.chunk_topk(logits_chunk, start, end)
                 rep_dst[start - lo: end - lo] = raw
-                mem["logits_chunk_bytes_max"] = max(mem["logits_chunk_bytes_max"],
+                mem["logits_max_nbytes"] = max(mem["logits_max_nbytes"],
                                                     int(logits_chunk.untyped_storage().nbytes()))
-                mem["topk_chunk_bytes_max"] = max(mem["topk_chunk_bytes_max"], int(raw.nbytes))
+                mem["topk_nbytes"] = max(mem["topk_nbytes"], int(raw.nbytes))
                 peak = max(peak, int(torch.cuda.memory_allocated()))
                 del logits_chunk, raw
                 ev = torch.cuda.Event(enable_timing=True)
