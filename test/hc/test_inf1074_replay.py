@@ -83,7 +83,7 @@ def big_scenario():
 
 class ReplayTest(SplitTest):
     def run_ranks(self, env, calls=1, sc=None, budgets=None, cost=None, topk_hook=None, mqa_hook=None,
-                  tp=TP, layer=1, cache=None):
+                  tp=TP, layer=1, cache=None, shim=None, mod_hook=None):
         """Every rank runs `calls` real calls at once; returns per-rank [topk_result, ...] and the group."""
         sc = sc or big_scenario()
         budgets = budgets or [1 << 40] * tp
@@ -115,7 +115,11 @@ class ReplayTest(SplitTest):
                 return topk
             return wrap
 
-        mods = [self.load(env, rank=r, tp=tp, group=shared.view(r), torch_mod=TorchShim()) for r in range(tp)]
+        mods = [self.load(env, rank=r, tp=tp, group=shared.view(r), torch_mod=shim() if shim else TorchShim())
+                for r in range(tp)]
+        for r, m in enumerate(mods):
+            if mod_hook:
+                mod_hook(r, m)
         preps = [[self.prepare(mods[r], sc, layer=layer, budget=budgets[r], mqa_logits=make_mqa(r),
                                topk_wrap=make_wrap(r)) for _ in range(calls)] for r in range(tp)]
         errors = []
@@ -201,6 +205,7 @@ class BaseModeTest(ReplayTest):
                                  (True, True, True, True), name)
                 self.assertEqual(s["diff"], None)
             self.assertTrue(x["sets"]["base0"]["chunks_equal"])
+            self.assertTrue(all(s["rows_ok"] for s in x["sets"].values()))
             (split,) = self.splits(r)
             self.assertEqual((x["layer"], x["call_seq"], x["forward_seq"], x["rank"], x["tp"], x["global_rank"]),
                              (split["layer"], split["call_seq"], split["forward_seq"], r, TP, r))
@@ -403,6 +408,14 @@ class MoveTest(SplitTest):
         self.assertEqual((big["need_chunk"], big["max_rows"], big["chunks"]), (False, 20, [[10, 30]]))
 
 
+class RowsTest(SplitTest):
+    def test_rows_run_from_zero_to_the_end_and_every_rank_has_one(self):
+        m = self.load({})
+        self.assertTrue(m.hc_replay_rows_ok([0, 3, 9, 12], 12))
+        for bad, q in (([1, 3, 12], 12), ([0, 3, 12], 13), ([0, 3, 3, 12], 12), ([0, 5, 4, 12], 12)):
+            self.assertFalse(m.hc_replay_rows_ok(bad, q), bad)
+
+
 class FullModeTest(ReplayTest):
     def test_full_runs_five_sets_and_moves_one_boundary(self):
         cost = [1.0] * 7 + [3.0]
@@ -486,6 +499,44 @@ class CollectiveOrderTest(ReplayTest):
             if rank == 5 and n == 2:
                 raise RuntimeError("late")
         self.run_ranks(BASE, calls=1, mqa_hook=fail)
+        ops = self.ops()
+        self.assertTrue(all(o == ops[0] for o in ops))
+
+    def test_a_rank_that_cannot_allocate_its_buffers_stops_everyone_at_the_same_collective(self):
+        class NoMemory(TorchShim):
+            def __getattr__(self, name):
+                if name == "empty" and TLS.rank == 3:
+                    def empty(*a, **k):
+                        raise MemoryError("out of memory")
+                    return empty
+                return super().__getattr__(name)
+
+        self.run_ranks(BASE, calls=2, shim=NoMemory)
+        for r in range(TP):
+            (x,) = self.replays(r)
+            self.assertEqual((x["stop"], list(x["sets"])), ("error", ["base0"]), r)
+        self.assertIn("MemoryError", self.replays(3)[0]["error"])
+        self.assertIn("buffers failed on rank [3]", self.replays(0)[0]["error"])
+        ops = self.ops()
+        self.assertTrue(all(o == ops[0] for o in ops))
+        self.assertEqual(ops[0].count("all_gatherv"), 2)  # the two real calls: no replay kernel ran
+
+    def test_a_rank_that_cannot_write_its_line_stops_everyone_and_keeps_the_collectives_in_step(self):
+        def break_write(rank, m):
+            if rank == 2:
+                real = m._HC_TOPK_COMPARE._write
+
+                def write(line):
+                    if line["kind"] == "split_replay":
+                        raise OSError("disk full")
+                    return real(line)
+                m._HC_TOPK_COMPARE._write = write
+
+        self.run_ranks(BASE, calls=2, mod_hook=break_write)
+        self.assertEqual(len(self.replays(2)), 0)
+        self.assertEqual([x["reason"] for x in self.lines(2, "split_replay_skipped")], ["error"])
+        for r in (0, 1, 3):
+            self.assertEqual(len(self.replays(r)), 1)  # the second call replays on no rank
         ops = self.ops()
         self.assertTrue(all(o == ops[0] for o in ops))
 
