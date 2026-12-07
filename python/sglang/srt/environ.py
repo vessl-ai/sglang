@@ -865,6 +865,18 @@ class Envs:
     # whose comparison matched on this rank and on every peer rank, from the
     # comparison already made. Set on D.
     SGLANG_KV_CHECKSUM_MATCHED_LOG = EnvBool(False)
+    # With SGLANG_KV_CHECKSUM_PER_STATE_INDICES: write one JSON line per checked
+    # request to <dir>/<prefill|decode>-tp<rank>.jsonl with the CPU time spent
+    # building the state indices (prep_ns) and reaching the digest (digest_ns).
+    # `time` adds no GPU work or synchronization. `paths` also builds the DSA tail
+    # slot ids the other way and compares both, which synchronizes: do not
+    # compare performance in it. Set on P and D.
+    SGLANG_KV_CHECKSUM_OBS_DIR = EnvStr("")
+    SGLANG_KV_CHECKSUM_OBS_MODE = EnvStr("time")
+    # `paths` mode, decode only: "<tp_rank>:<n>" flips one bit of the first DSA
+    # tail slot on that rank's n-th checked request with tail slots, to test
+    # that the mismatch is found and dropped on every rank.
+    SGLANG_KV_CHECKSUM_OBS_CORRUPT = EnvStr("")
     SGLANG_DISAGGREGATION_HEARTBEAT_INTERVAL = EnvFloat(5.0)
     SGLANG_DISAGGREGATION_HEARTBEAT_MAX_FAILURE = EnvInt(2)
     SGLANG_DISAGGREGATION_WAITING_TIMEOUT = EnvInt(300)

@@ -51,6 +51,7 @@ from sglang.srt.disaggregation.base import KVPoll
 from sglang.srt.disaggregation.base.conn import KVTransferDestination, StateType
 from sglang.srt.disaggregation.checksum import (
     KvChecksumComputer,
+    KvChecksumObs,
     KvChunkDiag,
     KvMatchedLog,
     is_health_check_req,
@@ -613,6 +614,12 @@ class DecodePreallocQueue(DecodeHiCachePreallocMixin):
                 logger.warning("kv checksum: chunk diag off under HiSparse")
             self.scheduler.kv_checksum_computer.matched_log = KvMatchedLog.from_kv_args(
                 kv_args
+            )
+            self.scheduler.kv_checksum_computer.obs = KvChecksumObs.from_env(
+                self.scheduler.kv_checksum_computer,
+                "decode",
+                get_parallel().attn_tp_rank,
+                get_parallel().attn_tp_size,
             )
         else:
             self.scheduler.kv_checksum_computer = None
@@ -4314,6 +4321,8 @@ class SchedulerDisaggregationDecodeMixin:
         mismatched = [0] * len(batch.reqs)
         matched = [False] * len(batch.reqs)
         messages: Dict[int, str] = {}
+        obs = computer.obs
+        obs_rows: Dict[int, dict] = {}
         for i, req in enumerate(batch.reqs):
             expected = req.expected_kv_checksum
             if (
@@ -4337,7 +4346,19 @@ class SchedulerDisaggregationDecodeMixin:
             state_indices = computer.state_indices_for_request(
                 self, req, seq_len, start_idx=start_idx
             )
+            if obs is not None:
+                obs.maybe_corrupt(computer, state_indices)
             actual = computer.compute(page_indices_gpu, state_indices)
+            if obs is not None:
+                obs_rows[i] = obs.snapshot(
+                    computer,
+                    self,
+                    req,
+                    seq_len,
+                    start_idx,
+                    page_indices_gpu,
+                    state_indices,
+                )
             if computer.chunk_diag is not None:
                 computer.chunk_diag.log_decode(
                     req, page_indices_gpu, seq_len - start_idx
@@ -4369,6 +4390,12 @@ class SchedulerDisaggregationDecodeMixin:
         )
         if computer.matched_log is not None:
             computer.matched_log.log(batch.reqs, matched, mismatched)
+        for i, row in obs_rows.items():
+            if not matched[i]:
+                verdict = "mismatch_local"
+            else:
+                verdict = "dropped" if mismatched[i] else "matched"
+            obs.write(row, verdict)
         if not any(mismatched):
             return
         for i, req in enumerate(batch.reqs):

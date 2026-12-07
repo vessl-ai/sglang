@@ -1,8 +1,15 @@
 from __future__ import annotations
 
 import ctypes
+import hashlib
+import json
 import logging
+import os
+import socket
+import struct
 import threading
+import time
+from datetime import datetime, timezone
 from typing import Dict, List, NamedTuple, Optional, Sequence, Tuple, Union
 
 import torch
@@ -15,6 +22,7 @@ from sglang.srt.environ import envs
 from sglang.srt.managers.schedule_batch import Req
 from sglang.srt.mem_cache.kv.alloc.id_space import IdSpaceKind
 from sglang.srt.mem_cache.memory_pool import DSATokenToKVPool, MiniMaxSparseKVPool
+from sglang.srt.utils import device as device_utils
 from sglang.srt.utils.device import async_h2d
 
 logger = logging.getLogger(__name__)
@@ -165,6 +173,10 @@ class StateIndices(NamedTuple):
     kind: str
     indices: torch.Tensor
     slots_per_item: int = 1
+    # Set for a dsa_tail entry when the observer asked (SGLANG_KV_CHECKSUM_OBS_DIR):
+    # how its slot ids reached the GPU, and the pin decision async_h2d took.
+    path: Optional[str] = None
+    pinned: Optional[bool] = None
 
 
 def dsa_tail_slot_indices(descriptor: Sequence[int]) -> List[int]:
@@ -186,6 +198,7 @@ def per_state_indices_for_request(
     state_types: Sequence[StateType],
     device: torch.device,
     async_tail_h2d: bool = False,
+    observe: bool = False,
 ) -> List[StateIndices]:
     """One StateIndices per state type, at the addresses that type's transfer
     uses (prefill/decode _mamba_payload, _dsa_pages_payload,
@@ -227,7 +240,16 @@ def per_state_indices_for_request(
             else:
                 slots = torch.tensor(slot_ids, dtype=torch.int64, device=device)
             ring = int(descriptor[5]) if descriptor else 1
-            result.append(StateIndices("dsa_tail", slots, ring))
+            if observe:
+                pinned = (
+                    bool(device_utils.is_pin_memory_available(device))
+                    if async_tail_h2d
+                    else None
+                )
+                path = "async" if async_tail_h2d else "sync"
+                result.append(StateIndices("dsa_tail", slots, ring, path, pinned))
+            else:
+                result.append(StateIndices("dsa_tail", slots, ring))
         else:
             if shared is None:
                 shared = state_indices_for_request(
@@ -286,9 +308,29 @@ class KvChecksumComputer:
             logger.info("kv checksum: sent line without describe")
         # Set by decode when SGLANG_KV_CHECKSUM_MATCHED_LOG is on.
         self.matched_log: Optional[KvMatchedLog] = None
+        # Set by prefill and decode when SGLANG_KV_CHECKSUM_OBS_DIR is on.
+        self.obs: Optional[KvChecksumObs] = None
 
     def state_indices_for_request(
         self, scheduler, req: Req, seq_len: int, start_idx: int = 0
+    ):
+        obs = self.obs
+        if obs is None:
+            return self._state_indices_for_request(scheduler, req, seq_len, start_idx)
+        t0 = obs.clock()
+        result = self._state_indices_for_request(
+            scheduler, req, seq_len, start_idx, observe=True
+        )
+        obs.begin(t0, obs.clock())
+        return result
+
+    def _state_indices_for_request(
+        self,
+        scheduler,
+        req: Req,
+        seq_len: int,
+        start_idx: int,
+        observe: bool = False,
     ):
         if not self.per_state_indices:
             return state_indices_for_request(
@@ -302,6 +344,7 @@ class KvChecksumComputer:
             self._state_types,
             self._device,
             self.async_tail_h2d,
+            observe,
         )
 
     def _per_state_items(
@@ -422,6 +465,18 @@ class KvChecksumComputer:
         state_indices_gpu: Optional[torch.Tensor] | List[StateIndices] = None,
     ) -> int:
         """compute(), with the general KV given as kv_sum."""
+        return self._stamped(self._compute_with_kv_sum(kv_sum, state_indices_gpu))
+
+    def _stamped(self, digest: int) -> int:
+        if self.obs is not None:
+            self.obs.end(digest)
+        return digest
+
+    def _compute_with_kv_sum(
+        self,
+        kv_sum: Tuple[int, int],
+        state_indices_gpu: Optional[torch.Tensor] | List[StateIndices] = None,
+    ) -> int:
         if self.per_state_indices:
             items = [
                 item[1:]
@@ -479,6 +534,15 @@ class KvChecksumComputer:
         """``state_indices_gpu`` is one tensor for every state buffer, or one
         per state entry (`state_indices_for_request`), or with
         SGLANG_KV_CHECKSUM_PER_STATE_INDICES one StateIndices per entry."""
+        return self._stamped(self._compute(kv_page_indices_gpu, state_indices_gpu))
+
+    def _compute(
+        self,
+        kv_page_indices_gpu: torch.Tensor,
+        state_indices_gpu: Union[
+            None, torch.Tensor, Sequence[torch.Tensor], List[StateIndices]
+        ] = None,
+    ) -> int:
         assert kv_page_indices_gpu.is_cuda and kv_page_indices_gpu.is_contiguous()
         if self.per_state_indices:
             items = self._per_state_items(kv_page_indices_gpu, state_indices_gpu)
@@ -515,6 +579,353 @@ class KvChecksumComputer:
         for indices, size in zip(per_entry, self._state_entry_sizes):
             result += [indices] * size
         return result
+
+
+# --- Opt-in request observation (SGLANG_KV_CHECKSUM_OBS_DIR) ------------------
+
+_OBS_MODES = ("time", "paths")
+
+
+class _CudaBytes:
+    """A device byte range as an object torch.as_tensor reads without copying."""
+
+    def __init__(self, ptr: int, nbytes: int):
+        self.__cuda_array_interface__ = {
+            "shape": (nbytes,),
+            "typestr": "|u1",
+            "data": (ptr, False),
+            "version": 2,
+        }
+
+
+def _byte_view(ptr: int, nbytes: int, device: torch.device) -> torch.Tensor:
+    if device.type == "cpu":
+        return torch.frombuffer(
+            (ctypes.c_ubyte * nbytes).from_address(ptr), dtype=torch.uint8
+        )
+    return torch.as_tensor(_CudaBytes(ptr, nbytes), device=device)
+
+
+class _ObsProbe:
+    """One request's clock readings: t0 before its state indices are built, t1
+    after, t2 once its digest is a Python int."""
+
+    __slots__ = ("t0", "t1", "t2", "digest")
+
+    def __init__(self, t0: int, t1: int):
+        self.t0, self.t1 = t0, t1
+        self.t2: Optional[int] = None
+        self.digest: Optional[int] = None
+
+
+def _items_summary(items) -> List[dict]:
+    """Per kind, in digest order: bytes read and a hash of what addresses them
+    (each buffer's pointer, stride and indices)."""
+    kinds = []
+    for kind in dict.fromkeys(item[0] for item in items):
+        digest = hashlib.sha256()
+        total = count = 0
+        first = last = None
+        for _, ptr, stride, indices in (i for i in items if i[0] == kind):
+            ids = indices.to("cpu", torch.int64).reshape(-1).tolist()
+            digest.update(struct.pack("<qq", int(ptr), int(stride)))
+            digest.update(struct.pack(f"<{len(ids)}q", *ids))
+            total += stride * len(ids)
+            count += len(ids)
+            if ids:
+                first = ids[0] if first is None else first
+                last = ids[-1]
+        kinds.append(
+            {
+                "kind": kind,
+                "bytes": total,
+                "indices_sha": digest.hexdigest()[:16],
+                "first": first,
+                "last": last,
+                "n": count,
+            }
+        )
+    return kinds
+
+
+class KvChecksumObs:
+    """Per request, one JSON line in `<dir>/<role>-tp<rank>.jsonl` saying how
+    long the checksum's CPU work took: `prep_ns` for building the state indices
+    (the DSA tail's slot ids reach the GPU here) and `digest_ns` until the
+    digest is a Python int. The `time` mode adds no GPU work, copy or
+    synchronization. The `paths` mode, after the digest, builds the tail ids
+    the other way too and compares; it synchronizes, so its timings are not for
+    comparing performance.
+
+    A request's life: `computer.state_indices_for_request` (begin),
+    `computer.compute*` (end), then `snapshot` and `write`."""
+
+    def __init__(
+        self,
+        directory: str,
+        mode: str,
+        role: str,
+        tp_rank: int,
+        tp_size: int,
+        device: torch.device,
+        async_tail_h2d: bool,
+        corrupt: Optional[Tuple[int, int]] = None,
+        clock=time.monotonic_ns,
+    ):
+        assert mode in _OBS_MODES
+        self.clock = clock
+        self._mode = mode
+        self._device = torch.device(device)
+        self._async_tail_h2d = async_tail_h2d
+        self._tp_rank = int(tp_rank)
+        self._corrupt = corrupt
+        self._tail_checks = 0
+        self._probe: Optional[_ObsProbe] = None
+        self._injected: Optional[dict] = None
+        self._slot_owner: Dict[int, str] = {}
+        self._file = None
+        pin_available = bool(device_utils.is_pin_memory_available(self._device))
+        self._wall_ns, self._mono_ns = time.time_ns(), clock()
+        try:
+            os.makedirs(directory, exist_ok=True)
+            self._file = open(
+                os.path.join(directory, f"{role}-tp{tp_rank}.jsonl"),
+                "a",
+                encoding="utf-8",
+            )
+        except OSError as e:
+            logger.warning("kv checksum obs: cannot open under %s: %s", directory, e)
+        self._write(
+            {
+                "kind": "meta",
+                "role": role,
+                "tp_rank": self._tp_rank,
+                "tp_size": int(tp_size),
+                "pid": os.getpid(),
+                "host": socket.gethostname(),
+                "mode": mode,
+                "async_tail_h2d": async_tail_h2d,
+                "pin_available": pin_available,
+                "clock": "CLOCK_MONOTONIC",
+                "t": self._utc(self._mono_ns),
+                "mono_ns": self._mono_ns,
+                "commit": os.environ.get("SGLANG_GIT_COMMIT") or None,
+            }
+        )
+        logger.info(
+            "kv checksum obs: dir=%s mode=%s pin_available=%s",
+            directory,
+            mode,
+            pin_available,
+        )
+
+    @classmethod
+    def from_env(
+        cls,
+        computer: KvChecksumComputer,
+        role: str,
+        tp_rank: int,
+        tp_size: int,
+    ) -> Optional[KvChecksumObs]:
+        directory = envs.SGLANG_KV_CHECKSUM_OBS_DIR.get()
+        if not directory:
+            return None
+        if not computer.per_state_indices:
+            logger.info("kv checksum obs: needs per-state indices")
+            return None
+        mode = envs.SGLANG_KV_CHECKSUM_OBS_MODE.get()
+        if mode not in _OBS_MODES:
+            logger.warning("kv checksum obs: unknown mode %r, off", mode)
+            return None
+        corrupt = None
+        spec = envs.SGLANG_KV_CHECKSUM_OBS_CORRUPT.get()
+        if spec and role == "decode":
+            if mode != "paths":
+                logger.info("kv checksum obs: corrupt ignored outside paths mode")
+            else:
+                try:
+                    rank, nth = (int(v) for v in spec.split(":"))
+                    corrupt = (rank, nth)
+                except ValueError:
+                    logger.warning("kv checksum obs: bad corrupt %r, ignored", spec)
+        return cls(
+            directory,
+            mode,
+            role,
+            tp_rank,
+            tp_size,
+            computer._device,
+            computer.async_tail_h2d,
+            corrupt,
+        )
+
+    def _utc(self, mono_ns: int) -> str:
+        wall_ns = self._wall_ns + (mono_ns - self._mono_ns)
+        return datetime.fromtimestamp(wall_ns / 1e9, timezone.utc).isoformat(
+            timespec="microseconds"
+        )
+
+    def _write(self, row: dict) -> None:
+        if self._file is None:
+            return
+        try:
+            self._file.write(json.dumps(row, separators=(",", ":")) + "\n")
+            self._file.flush()
+        except (OSError, ValueError) as e:
+            logger.warning("kv checksum obs: write failed, recording stops: %s", e)
+            self._file = None
+
+    def begin(self, t0: int, t1: int) -> None:
+        self._probe = _ObsProbe(t0, t1)
+
+    def end(self, digest: int) -> None:
+        probe = self._probe
+        if probe is not None and probe.t2 is None:
+            probe.t2, probe.digest = self.clock(), digest
+
+    def maybe_corrupt(self, computer: KvChecksumComputer, state_indices) -> None:
+        """Decode, `paths` mode: on this rank's n-th checked request with live
+        tail slots, flip one bit of the first tail slot's first byte, before the
+        digest reads it."""
+        if self._corrupt is None or self._corrupt[0] != self._tp_rank:
+            return
+        tail = next((s for s in state_indices if s.kind == "dsa_tail"), None)
+        if tail is None or tail.indices.numel() == 0:
+            return
+        self._tail_checks += 1
+        if self._tail_checks != self._corrupt[1]:
+            return
+        items = computer._per_state_items(
+            torch.empty(0, dtype=torch.int64), state_indices
+        )
+        _, ptr, stride, indices = next(i for i in items if i[0] == "dsa_tail")
+        slot = int(indices[0])
+        offset = slot * stride
+        _byte_view(ptr + offset, 1, self._device).bitwise_xor_(1)
+        self._injected = {"kind": "dsa_tail", "slot": slot, "byte_offset": offset}
+
+    def snapshot(
+        self,
+        computer: KvChecksumComputer,
+        scheduler,
+        req: Req,
+        seq_len: int,
+        start_idx: int,
+        page_indices_gpu: torch.Tensor,
+        state_indices: List[StateIndices],
+        kv_sum: Optional[Tuple[int, int]] = None,
+    ) -> Optional[dict]:
+        """The request's line, once its digest is known; the `paths` mode's
+        extra work is here, after the clock stopped."""
+        probe, self._probe = self._probe, None
+        injected, self._injected = self._injected, None
+        if probe is None or probe.t2 is None:
+            return None
+        items = computer._per_state_items(page_indices_gpu, state_indices)
+        tail = next((s for s in state_indices if s.kind == "dsa_tail"), None)
+        row = {
+            "kind": "req",
+            "rid": req.rid,
+            "bootstrap_room": req.bootstrap_room,
+            "seq_len": seq_len,
+            "start_idx": start_idx,
+            "kv_pages": int(page_indices_gpu.numel()),
+            "tail_slots": int(tail.indices.numel()) if tail else 0,
+            "tail_ring": tail.slots_per_item if tail else None,
+            "state_bytes": sum(
+                stride * indices.numel()
+                for kind, _, stride, indices in items
+                if kind != "kv"
+            ),
+            "kv_sum": kv_sum is not None,
+            "path": tail.path if tail else None,
+            "pinned": tail.pinned if tail else None,
+            "prep_ns": probe.t1 - probe.t0,
+            "digest_ns": probe.t2 - probe.t1,
+            "total_ns": probe.t2 - probe.t0,
+            "t0_mono_ns": probe.t0,
+            "t": self._utc(probe.t2),
+            "verdict": None,
+        }
+        if self._mode == "paths":
+            row.update(
+                self._compare_paths(
+                    computer,
+                    scheduler,
+                    req,
+                    seq_len,
+                    start_idx,
+                    page_indices_gpu,
+                    state_indices,
+                    kv_sum,
+                    probe.digest,
+                    items,
+                )
+            )
+        if injected is not None:
+            row["injected"] = injected
+        return row
+
+    def _compare_paths(
+        self,
+        computer,
+        scheduler,
+        req,
+        seq_len,
+        start_idx,
+        page_indices_gpu,
+        state_indices,
+        kv_sum,
+        digest_main,
+        items,
+    ) -> dict:
+        tail = next((s for s in state_indices if s.kind == "dsa_tail"), None)
+        if tail is None:
+            return {"case": "tail_empty", "slot_reused": False}
+        pool = scheduler.token_to_kv_pool_allocator.get_kvcache()
+        descriptor = get_dsa_tail_state_indices(pool, int(req.kv.req_pool_idx), seq_len)
+        slot_ids = dsa_tail_slot_indices(descriptor)
+        if self._async_tail_h2d:
+            other = torch.tensor(slot_ids, dtype=torch.int64, device=self._device)
+        else:
+            other = async_h2d(slot_ids, dtype=torch.int64, device=self._device)
+        other_state = [
+            s._replace(indices=other) if s is tail else s for s in state_indices
+        ]
+        if kv_sum is not None:
+            digest_other = computer._compute_with_kv_sum(kv_sum, other_state)
+        else:
+            digest_other = computer._compute(page_indices_gpu, other_state)
+        page_size = scheduler.token_to_kv_pool_allocator.page_size
+        if not slot_ids:
+            case = "tail_empty"
+        elif descriptor[4] > 0:
+            case = "tail_wrap"
+        elif start_idx > 0 and seq_len % page_size != 0:
+            case = "last_partial_page"
+        else:
+            case = "tail_partial"
+        rid = str(req.rid)
+        reused = any(self._slot_owner.get(slot, rid) != rid for slot in slot_ids)
+        self._slot_owner.update(dict.fromkeys(slot_ids, rid))
+        return {
+            "paths": {
+                "equal_indices": tail.indices.dtype == other.dtype
+                and torch.equal(tail.indices.cpu(), other.cpu()),
+                "dtype": [str(tail.indices.dtype), str(other.dtype)],
+                "digest_main": digest_main,
+                "digest_other": digest_other,
+                "equal_digest": digest_main == digest_other,
+                "kinds": _items_summary(items),
+            },
+            "case": case,
+            "slot_reused": reused,
+        }
+
+    def write(self, row: Optional[dict], verdict: Optional[str] = None) -> None:
+        if row is not None:
+            row["verdict"] = verdict
+            self._write(row)
 
 
 # --- Opt-in chunk diagnostics (SGLANG_KV_CHECKSUM_CHUNK_DIAG) ---------------

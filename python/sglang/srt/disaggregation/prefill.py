@@ -34,6 +34,7 @@ from sglang.srt.disaggregation.base import KVPoll
 from sglang.srt.disaggregation.base.conn import StateType
 from sglang.srt.disaggregation.checksum import (
     KvChecksumComputer,
+    KvChecksumObs,
     KvChunkDiag,
     is_health_check_req,
     page_indices_for_request,
@@ -359,6 +360,12 @@ class PrefillBootstrapQueue:
             )
             self.scheduler.kv_checksum_computer.chunk_diag = diag
             self.kv_manager.kv_chunk_diag = diag
+            self.scheduler.kv_checksum_computer.obs = KvChecksumObs.from_env(
+                self.scheduler.kv_checksum_computer,
+                "prefill",
+                get_parallel().attn_tp_rank,
+                get_parallel().attn_tp_size,
+            )
         else:
             self.scheduler.kv_checksum_computer = None
 
@@ -1718,6 +1725,19 @@ class SchedulerDisaggregationPrefillMixin:
                     digest = computer.compute_with_kv_sum(kv_sum, state_indices)
                 else:
                     digest = computer.compute(page_indices_gpu, state_indices)
+                if computer.obs is not None:
+                    computer.obs.write(
+                        computer.obs.snapshot(
+                            computer,
+                            self,
+                            req,
+                            end_idx,
+                            start_idx,
+                            page_indices_gpu,
+                            state_indices,
+                            kv_sum,
+                        )
+                    )
                 signature = self.disagg_prefill_bootstrap_queue.kv_checksum_signature
                 if computer.per_state_indices:
                     # Prefill cannot see a mismatch, so log every request for
