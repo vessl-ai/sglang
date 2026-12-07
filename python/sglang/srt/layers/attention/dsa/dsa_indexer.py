@@ -73,7 +73,9 @@ from sglang.srt.layers.attention.dsa.utils import (
 from sglang.srt.layers.attention.graph_variants import DSA_DENSE
 from sglang.srt.layers.attention.mqa_logits_utils import (
     MQA_LOGITS_BYTES_PER_ELEM,
+    MQA_LOGITS_STATIC_SKIP_ELEMS,
     mqa_logits_budget_bytes,
+    mqa_logits_free_mem_fraction,
     mqa_logits_should_chunk,
     mqa_logits_static_budget_bytes,
 )
@@ -90,6 +92,7 @@ from sglang.srt.runtime_context import (
     get_exec,
     get_parallel,
     get_platform,
+    get_schedule,
 )
 from sglang.srt.state_capturer.indexer_topk import (
     maybe_capture_indexer_topk,
@@ -332,6 +335,7 @@ class HcTopkCompare:
         self.last_dsa_layer: Optional[int] = None
         self.index_topk: Optional[int] = None
         self.stopped = False
+        self.extra_meta: Dict[str, Any] = {}  # more keys for the meta line (hc INF-1074 split record)
         self._file = None
         self._seq = 0
         self._fwd: Optional[_HcForward] = None
@@ -459,6 +463,7 @@ class HcTopkCompare:
             "row_layers": None if self.row_min_len is None else sorted(self.row_layers or ()),
             "row_max": None if self.row_min_len is None else self.row_max,
             "order_replay": _hc_order.ENABLED,
+            **self.extra_meta,
         }) + "\n")
         logger.info(
             "%s applied: prefill top-k paths of global_rank %s tp_rank %s pid %d go to %s%s",
@@ -867,6 +872,222 @@ class _HcRowCapture:
 
 _HC_TOPK_COMPARE: Optional[HcTopkCompare] = HcTopkCompare.from_env()
 # --- hc INF-958 top-k compare (end) ---
+
+# --- hc INF-1074 split record (begin) ---
+# Diagnostic on top of the INF-958 recorder: with SGLANG_HC_TOPK_COMPARE_DIR and
+# SGLANG_HC_DSA_SPLIT_LAYERS (layer numbers) set, each dense prefill call of a listed
+# layer whose batch holds at least SGLANG_HC_DSA_SPLIT_MIN_REQS requests appends one
+# "split" line to the rank file: the requests in batch order, this rank's row range of
+# the attn-TP split, the logits budget it used and the chunks it actually ran. Only
+# values already on the host are read; nothing is synchronized and no result changes.
+HC_DSA_SPLIT_LAYERS_ENV = "SGLANG_HC_DSA_SPLIT_LAYERS"
+HC_DSA_SPLIT_MIN_REQS_ENV = "SGLANG_HC_DSA_SPLIT_MIN_REQS"
+HC_DSA_SPLIT_MAX_ENV = "SGLANG_HC_DSA_SPLIT_MAX"
+HC_DSA_SPLIT_MIN_REQS_DEFAULT = 2
+HC_DSA_SPLIT_MAX_DEFAULT = 32
+
+
+def _hc_split_reads(reads: Dict[str, Any]) -> Dict[str, Any]:
+    """Each value read on its own, so one failure keeps the rest."""
+    out: Dict[str, Any] = {}
+    for name, read in reads.items():
+        try:
+            out[name] = read()
+        except Exception as exc:
+            out[name] = {"error": repr(exc)}
+    return out
+
+
+def _hc_split_reason(indexer, forward_batch, q_offset: int) -> str:
+    """Why Indexer._indexer_tp_split returned None, tested in its order."""
+    if not (_is_cuda or _is_gfx95_supported):
+        return "not_cuda"
+    if indexer.tp_split_min_rows is None:
+        return "no_min_rows"
+    if indexer.dsa_enable_prefill_cp or is_cp_active(forward_batch):
+        return "prefill_cp"
+    if (get_is_capture_mode() and not _is_gfx95_supported) or (
+        torch.cuda.is_current_stream_capturing()
+    ):
+        return "capture"
+    group = get_parallel().attn_tp_group
+    tp = group.world_size
+    if tp <= 1:
+        return "tp1"
+    if q_offset < max(tp, indexer.tp_split_min_rows):
+        return "few_rows"
+    return "no_pynccl"
+
+
+class HcSplitCall:
+    """One recorded call: begin() fills the header, chunk() adds each chunk the call
+    ran, finish() writes the line."""
+
+    def __init__(self, rec: "HcSplitRecord", header: Dict[str, Any]):
+        self.rec, self.header = rec, header
+        self.chunks: List[list] = []
+        self.path: Optional[str] = None
+        self.max_rows: Optional[int] = None
+
+    def route(self, path: str, max_rows: Optional[int]) -> None:
+        self.path, self.max_rows = path, max_rows
+
+    def chunk(self, start: int, end: int, logits: torch.Tensor) -> None:
+        if self.rec.done:
+            return
+        try:
+            self.chunks.append([start, end, str(logits.dtype), int(logits.shape[0]),
+                                int(logits.shape[1]), int(logits.stride(0))])
+        except Exception as exc:
+            self.rec.fail(exc)
+
+    def finish(self) -> None:
+        self.rec.finish(self)
+
+
+class HcSplitRecord:
+    """Per-process state of the split record; built once at import from the environment."""
+
+    def __init__(self, compare: HcTopkCompare, layers: frozenset, min_reqs: int, max_lines: int):
+        self.compare, self.layers = compare, layers
+        self.min_reqs, self.max_lines = min_reqs, max_lines
+        self.call_seq: Dict[int, int] = {}
+        self.lines = 0
+        self.done = False  # the cap was reached or a record failed: nothing more is written
+
+    @classmethod
+    def from_env(cls, compare: HcTopkCompare) -> Tuple[Optional["HcSplitRecord"], Dict[str, Any]]:
+        """The recorder (None when off) and the keys it adds to the meta line."""
+        meta: Dict[str, Any] = {
+            "dsa_split_layers": None, "dsa_split_min_reqs": None, "dsa_split_max": None}
+        raw = os.environ.get(HC_DSA_SPLIT_LAYERS_ENV)
+        if not raw:
+            return None, meta
+        try:
+            layers = frozenset(int(x) for x in raw.replace(",", " ").split())
+        except ValueError:
+            logger.warning("%s=%r is not a list of layer numbers: no split records",
+                           HC_DSA_SPLIT_LAYERS_ENV, raw)
+            meta["dsa_split_error"] = f"{HC_DSA_SPLIT_LAYERS_ENV}={raw!r} is not a list of layer numbers"
+            return None, meta
+        min_reqs = HcTopkCompare._int_env(HC_DSA_SPLIT_MIN_REQS_ENV, HC_DSA_SPLIT_MIN_REQS_DEFAULT)
+        max_lines = HcTopkCompare._int_env(HC_DSA_SPLIT_MAX_ENV, HC_DSA_SPLIT_MAX_DEFAULT)
+        meta.update(dsa_split_layers=sorted(layers), dsa_split_min_reqs=min_reqs,
+                    dsa_split_max=max_lines)
+        return cls(compare, layers, min_reqs, max_lines), meta
+
+    def fail(self, exc: Exception) -> None:
+        if self.done:
+            return
+        self.done = True
+        self.compare._write({"kind": "split_skipped", "t": self.compare._now(),
+                             "reason": "error", "error": repr(exc)})
+
+    def begin(self, indexer, forward_batch, metadata, layer_id: int, batch_size: int,
+              q_offset: int, k_offset: int, device_index: int, tp_split, row_lo: int, row_hi: int,
+              need_chunk: bool, budget_bytes: int, hip_dcp_split: bool) -> Optional[HcSplitCall]:
+        """Called once the call's rows and budget are known; None when not recorded."""
+        if layer_id not in self.layers or batch_size < self.min_reqs or self.done:
+            return None
+        if self.compare.stopped or get_is_capture_mode():
+            return None
+        seq = self.call_seq.get(layer_id, 0)
+        self.call_seq[layer_id] = seq + 1
+        if self.lines >= self.max_lines:
+            self.done = True
+            self.compare._write({"kind": "split_skipped", "t": self.compare._now(),
+                                 "reason": "max", "layer": layer_id, "max": self.max_lines})
+            return None
+        try:
+            return HcSplitCall(self, self._header(
+                indexer, forward_batch, metadata, layer_id, seq, q_offset, k_offset, device_index,
+                tp_split, row_lo, row_hi, need_chunk, budget_bytes, hip_dcp_split))
+        except Exception as exc:
+            self.fail(exc)
+            return None
+
+    def _header(self, indexer, forward_batch, metadata, layer_id, seq, q_offset, k_offset,
+                device_index, tp_split, row_lo, row_hi, need_chunk, budget_bytes,
+                hip_dcp_split) -> Dict[str, Any]:
+        n = len(forward_batch.extend_seq_lens_cpu)
+        rids = list(getattr(forward_batch, "rids", None) or [])
+        indexer_lens = metadata.get_indexer_seq_len_cpu()
+        reqs = [{
+            "rid": rids[i] if i < len(rids) else None,
+            "extend_len": int(forward_batch.extend_seq_lens_cpu[i]),
+            "seq_len": int(forward_batch.seq_lens_cpu[i]),
+            "indexer_seq_len": int(indexer_lens[i]),
+        } for i in range(n)]
+        bounds = sizes = reason = None
+        if tp_split is not None:
+            bounds = indexer._indexer_tp_split_bounds(
+                seq_lens_cpu=forward_batch.seq_lens_cpu,
+                extend_lens=forward_batch.extend_seq_lens_cpu,
+                q_offset=q_offset,
+                tp=tp_split.group.world_size,
+            )
+            sizes = list(tp_split.rows_per_rank)
+        elif hip_dcp_split:
+            reason = "hip_dcp"
+        else:
+            reason = _hc_split_reason(indexer, forward_batch, q_offset)
+        cached = indexer._mqa_logits_budget_bytes.get(device_index)
+        fwd_seq = self.compare._fwd_info[0]
+        header: Dict[str, Any] = {
+            "kind": "split", "layer": layer_id, "call_seq": seq,
+            "forward_seq": fwd_seq if fwd_seq else None,
+            **_hc_split_reads({
+                "rank": lambda: get_parallel().attn_tp_group.rank_in_group,
+                "tp": lambda: get_parallel().attn_tp_group.world_size,
+                "global_rank": lambda: torch.distributed.get_rank(),
+                "dcp_size": lambda: get_parallel().attn_dcp_size,
+                "dcp_rank": lambda: get_parallel().attn_dcp_rank,
+                "shards_index_k": lambda: dsa_shards_index_k(),
+            }),
+            "reqs": reqs,
+            "q_offset": q_offset, "k_offset": k_offset, "index_topk": indexer.index_topk,
+            "bytes_per_elem": indexer._MQA_LOGITS_BYTES_PER_ELEM,
+            "static_skip_elems": MQA_LOGITS_STATIC_SKIP_ELEMS,
+            "tp_split": tp_split is not None, "bounds": bounds, "sizes": sizes,
+            "tp_split_reason": reason, "tp_split_min_rows": indexer.tp_split_min_rows,
+            "row_lo": row_lo, "row_hi": row_hi,
+            "need_chunk": need_chunk, "budget_bytes": budget_bytes, "budget_cached": cached,
+            **_hc_split_reads({
+                "static_budget_bytes": lambda: mqa_logits_static_budget_bytes(device_index=device_index),
+                "total_memory": lambda: torch.cuda.get_device_properties(device_index).total_memory,
+                "mem_fraction_static": lambda: get_schedule().mem_fraction_static,
+                "free_mem_fraction": lambda: mqa_logits_free_mem_fraction(),
+            }),
+            "logits_fn": _hc_split_reads({"fn": _hc_logits_fn_name})["fn"],
+            "topk_method": getattr(metadata.topk_transform_method, "name",
+                                   str(metadata.topk_transform_method)),
+            "topk_fused": _hc_split_reads({"v": lambda: envs.SGLANG_DSA_FUSE_TOPK.get()})["v"],
+            "topk_env": {k: v for k, v in sorted(os.environ.items()) if "TOPK" in k},
+            **_hc_split_reads({
+                "topk_backend": lambda: type(metadata.topk_backend).__name__,
+                "topk_backend_value": lambda: metadata.topk_backend.value,
+            }),
+        }
+        return header
+
+    def finish(self, call: HcSplitCall) -> None:
+        if self.done:
+            return
+        try:
+            self.compare._write({
+                **call.header, "t": self.compare._now(),
+                "max_rows": call.max_rows, "path": call.path, "chunks": call.chunks})
+            self.lines += 1
+        except Exception as exc:
+            self.fail(exc)
+
+
+_HC_SPLIT: Optional[HcSplitRecord] = None
+if _HC_TOPK_COMPARE is not None:
+    _HC_SPLIT, _meta = HcSplitRecord.from_env(_HC_TOPK_COMPARE)
+    _HC_TOPK_COMPARE.extra_meta.update(_meta)
+    del _meta
+# --- hc INF-1074 split record (end) ---
 
 
 class _IndexerTpSplit(NamedTuple):
@@ -2741,6 +2962,12 @@ class Indexer(DSANPUIndexerMixin, BaseFusedOp):
 
         if hc_row is not None:
             hc_row.layout(need_chunk or tp_split is not None, row_lo, row_hi, need_chunk)
+        hc_split = None
+        if _HC_SPLIT is not None:
+            hc_split = _HC_SPLIT.begin(
+                self, forward_batch, metadata, layer_id, batch_size, q_offset, k_offset,
+                device_index, tp_split, row_lo, row_hi, need_chunk, logits_budget_bytes, split,
+            )
 
         if not need_chunk and not split and tp_split is None:
             assert q_fp8[:q_offset].shape[0] != 0
@@ -2783,6 +3010,9 @@ class Indexer(DSANPUIndexerMixin, BaseFusedOp):
             assert logits.shape[0] == len(seq_lens_expanded)
             assert logits.shape[1] == k_offset
 
+            if hc_split is not None:
+                hc_split.route("whole", None)
+                hc_split.chunk(0, q_offset, logits)
             self._mask_init_and_local_tokens(logits, seq_lens_expanded, ks)
             if hc_row is not None:
                 hc_row.before(logits, ks, seq_lens_expanded, 0)
@@ -2792,6 +3022,8 @@ class Indexer(DSANPUIndexerMixin, BaseFusedOp):
             topk_result[:q_offset] = raw_topk_result
             if hc_row is not None:
                 hc_row.finish(topk_result[:q_offset])
+            if hc_split is not None:
+                hc_split.finish()
             return topk_result
 
         max_rows = max(1, row_hi - row_lo)
@@ -2799,6 +3031,8 @@ class Indexer(DSANPUIndexerMixin, BaseFusedOp):
             bytes_per_row = k_offset * self._MQA_LOGITS_BYTES_PER_ELEM
             max_rows = max(1, int(logits_budget_bytes // max(bytes_per_row, 1)))
             max_rows = min(max_rows, q_offset)
+        if hc_split is not None:
+            hc_split.route("chunked", max_rows)
 
         global_topk_offset = metadata.attn_metadata.topk_indices_offset
         cu_seqlens_q_full = None
@@ -2868,6 +3102,8 @@ class Indexer(DSANPUIndexerMixin, BaseFusedOp):
                         ke[start:end],
                     )
 
+            if hc_split is not None:
+                hc_split.chunk(start, end, logits_chunk)
             lengths_chunk = seq_lens_expanded[start:end]
             self._mask_init_and_local_tokens(logits_chunk, lengths_chunk, ks[start:end])
             if hc_row is not None:
@@ -2915,6 +3151,8 @@ class Indexer(DSANPUIndexerMixin, BaseFusedOp):
             )
         if hc_row is not None:
             hc_row.finish(topk_result[:q_offset])
+        if hc_split is not None:
+            hc_split.finish()
         return topk_result
 
     def _prefill_lite_topk(
