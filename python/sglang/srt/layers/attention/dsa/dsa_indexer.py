@@ -1178,6 +1178,11 @@ def hc_replay_diff(real: torch.Tensor, rep: torch.Tensor) -> Dict[str, Any]:
     return out
 
 
+def hc_replay_rows_ok(bounds: List[int], q_offset: int) -> bool:
+    """The ranks' rows run from 0 to q_offset without a gap or overlap, one row at least each."""
+    return bounds[0] == 0 and bounds[-1] == q_offset and all(b > a for a, b in zip(bounds[:-1], bounds[1:]))
+
+
 def hc_replay_checksum(out: torch.Tensor) -> int:
     rows = torch.arange(1, out.shape[0] + 1, device=out.device, dtype=torch.int64)
     # below 2**52 so the float64 gather keeps it exact
@@ -1245,22 +1250,24 @@ class HcSplitReplay:
             failed = line["stop"] == "error"
             if not failed:
                 line.pop("stage", None)
-        except Exception as exc:  # the run keeps its own collective order; this is a bug in the replay
+        except Exception as exc:  # a bug in the replay: every collective after it is still this one
             line.update(stop="error", error=repr(exc), stage=line.get("stage", "run"))
             failed = True
+        try:
+            compare._write({**line, "t": compare._now()})
+        except Exception as exc:
+            failed = True
+            try:
+                compare._write({"kind": "split_replay_skipped", "t": compare._now(), "reason": "error",
+                                "error": repr(exc)})
+            except Exception:
+                pass
         try:
             flag = inp.group.all_reduce(torch.tensor([int(failed)], dtype=torch.int32, device=inp.device))
             # all_reduce sums, so "any rank failed" is a positive sum (a max over 0/1 flags)
             self.halted = bool(int(flag[0]) > 0)
-        except Exception as exc:
+        except Exception:
             self.halted = True
-            line.update(stop="error", error=repr(exc), stage="halt_reduce")
-        try:
-            compare._write({**line, "t": compare._now()})
-        except Exception as exc:
-            self.halted = True
-            compare._write({"kind": "split_skipped", "t": compare._now(), "reason": "error",
-                            "error": repr(exc)})
 
 
 class _HcReplayRun:
@@ -1290,17 +1297,18 @@ class _HcReplayRun:
 
     def go(self) -> None:
         inp, line = self.inp, self.line
-        sizes = [hi - lo for lo, hi in zip(self.bounds[:-1], self.bounds[1:])]
-        line["orig"] = {
-            "bounds": self.bounds, "sizes": sizes, "need_chunk": inp.need_chunk,
-            "budget_bytes": inp.budget_bytes, "max_rows": inp.max_rows,
-            "chunks": hc_replay_chunk_plan(
-                self.indexer._MQA_LOGITS_BYTES_PER_ELEM, inp.row_lo, inp.row_hi, inp.k_offset,
-                inp.q_offset, lambda: inp.budget_bytes, inp.rocm)["chunks"]}
         # stage "budget": every rank's own budget, so every rank can plan every rank's chunks
         line["stage"] = "budget"
         err, budget = None, 0
         try:
+            sizes = [hi - lo for lo, hi in zip(self.bounds[:-1], self.bounds[1:])]
+            line["orig"] = {
+                "bounds": self.bounds, "sizes": sizes, "need_chunk": inp.need_chunk,
+                "budget_bytes": inp.budget_bytes, "max_rows": inp.max_rows,
+                # the chunks the real loop ran when the split record has them, else by the same rule
+                "chunks": inp.real_chunks or hc_replay_chunk_plan(
+                    self.indexer._MQA_LOGITS_BYTES_PER_ELEM, inp.row_lo, inp.row_hi, inp.k_offset,
+                    inp.q_offset, lambda: inp.budget_bytes, inp.rocm)["chunks"]}
             line["budget_was_cached"] = self.indexer._mqa_logits_budget_bytes.get(inp.device_index) is not None
             budget = int(inp.own_budget())
         except Exception as exc:
@@ -1331,6 +1339,9 @@ class _HcReplayRun:
         if line["stop"]:
             return
         cand_bounds = line["calib"]["cand_bounds"]
+        if not hc_replay_rows_ok(cand_bounds, inp.q_offset):
+            line.update(stop="error", error=f"bad_bounds {cand_bounds}")
+            return
         cand_plans = self.plans(cand_bounds)
         if any(len(p["chunks"]) > HC_REPLAY_MAX_CHUNKS for p in cand_plans):
             line.update(stop="error", error=f"more than {HC_REPLAY_MAX_CHUNKS} chunks on a rank")
@@ -1401,6 +1412,19 @@ class _HcReplayRun:
             rep_dst = torch.empty((hi - lo, topk), device=self.device, dtype=torch.int32)
             rep_out = torch.empty((inp.q_offset, topk), device=self.device, dtype=torch.int32)
             mem["dst_bytes"], mem["out_bytes"] = rep_dst.nbytes, rep_out.nbytes
+        except Exception as exc:
+            err = repr(exc)
+        # The two buffers are the only allocation a rank must have to join the gatherv below, and
+        # a rank short of memory is the likeliest to fail here: agree on them before any kernel
+        # runs, so a failure stops every rank at the same collective.
+        alloc_rows = self.gather([float(err is not None)])
+        if any(r[0] for r in alloc_rows):
+            if name is None:
+                return False
+            who = [r for r, v in enumerate(alloc_rows) if v[0]]
+            return {"record": {"bounds": bounds, "sizes": sizes, "error": err or f"buffers failed on rank {who}"},
+                    "error_ranks": who, "all_ok": False}
+        try:
             token = group.all_reduce(torch.ones(1, device=self.device, dtype=torch.float32))
             synced = True
             ev_start = torch.cuda.Event(enable_timing=True)
@@ -1428,9 +1452,12 @@ class _HcReplayRun:
                 group.all_reduce(torch.ones(1, device=self.device, dtype=torch.float32))
             except Exception as exc:
                 err = err or repr(exc)
-        if err is not None or rep_dst is None:
-            rep_dst = torch.zeros((hi - lo, topk), device=self.device, dtype=torch.int32)
-            rep_out = torch.zeros((inp.q_offset, topk), device=self.device, dtype=torch.int32)
+        if err is not None:  # nothing to allocate here: the buffers exist, only their content is lost
+            try:
+                rep_dst.zero_()
+                rep_out.zero_()
+            except Exception:
+                pass
         try:
             group.all_gatherv(rep_dst, sizes=sizes, output=rep_out)
             ev_done = torch.cuda.Event(enable_timing=True)
@@ -1480,6 +1507,7 @@ class _HcReplayRun:
             "max_rows": my["max_rows"],
             "chunks": [[c[0], c[1], chunk_ms[i] if i < len(chunk_ms) else None] for i, c in enumerate(my["chunks"])],
             "ready_ms": ready_ms, "done_ms": done_ms, "mem": mem,
+            "rows_ok": hc_replay_rows_ok(bounds, inp.q_offset),
             "local_equal": flags["local_equal"], "gather_equal": flags["gather_equal"],
             "owner_equal": flags["owner_equal"], "cross_rank": cross, "diff": diff,
         }
@@ -3600,7 +3628,8 @@ class Indexer(DSANPUIndexerMixin, BaseFusedOp):
                 q_fp8=q_fp8, weights=weights, kv_fp8=kv_fp8, ks=ks, ke=ke, metadata=metadata,
                 seq_lens_expanded=seq_lens_expanded, token_to_batch_idx=token_to_batch_idx,
                 global_topk_offset=global_topk_offset, cu_seqlens_q_full=cu_seqlens_q_full,
-                dst=dst, topk_result=topk_result))
+                dst=dst, topk_result=topk_result,
+                real_chunks=[c[:2] for c in hc_split.chunks] if hc_split is not None else None))
         return topk_result
 
     def _prefill_lite_topk(
