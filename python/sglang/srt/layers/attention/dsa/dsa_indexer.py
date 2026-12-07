@@ -40,6 +40,7 @@ from sglang.srt.layers.attention.dsa.dsa_dcp_sharded import (
     dcp_gather_request_rows,
     dcp_local_topk,
 )
+from sglang.srt.layers.attention.dsa import hc_order_replay as _hc_order
 from sglang.srt.layers.attention.dsa.dsa_indexer_metadata import (
     BaseIndexerMetadata,
     DSAIndexerMetadata,
@@ -457,6 +458,7 @@ class HcTopkCompare:
             "row_min_len": self.row_min_len,
             "row_layers": None if self.row_min_len is None else sorted(self.row_layers or ()),
             "row_max": None if self.row_min_len is None else self.row_max,
+            "order_replay": _hc_order.ENABLED,
         }) + "\n")
         logger.info(
             "%s applied: prefill top-k paths of global_rank %s tp_rank %s pid %d go to %s%s",
@@ -499,6 +501,8 @@ class HcTopkCompare:
     def on_call(self, forward_batch, layer_id: int, lite: bool, max_seq_len: int,
                 q_offset: int, k_offset: int, index_topk: int) -> bool:
         """Counts one EXTEND top-k call; True when this call should be compared."""
+        if _hc_order.ENABLED:
+            _hc_order.set_link(None)  # a link never outlives the call it came from
         if self.stopped or get_is_capture_mode():
             return False
         if self.compare_layers is None:
@@ -535,9 +539,12 @@ class HcTopkCompare:
     def row_targets(self, forward_batch, metadata, layer_id: int, lite: bool, q_offset: int,
                     unsupported: bool = False) -> Optional["_HcRowCapture"]:
         """Called right after on_call. The capture of this dense call's target rows, or None."""
-        if (self.row_min_len is None or self.row_done or self.stopped
-                or self.row_layers is None or layer_id not in self.row_layers
-                or get_is_capture_mode()):
+        if (self.row_min_len is None or self.stopped or self.row_layers is None
+                or layer_id not in self.row_layers or get_is_capture_mode()):
+            return None
+        if self.row_done:
+            if _hc_order.ENABLED:
+                self._link_after_done(forward_batch, layer_id, q_offset)
             return None
         try:
             extend = forward_batch.extend_seq_lens_cpu
@@ -548,6 +555,7 @@ class HcTopkCompare:
                 return None
             rids = list(getattr(forward_batch, "rids", None) or [])
             targets = []
+            capped = False
             first_row = 0
             for i, (pre, ext) in enumerate(zip(prefix, extend)):
                 qpos = pre + ext - 1
@@ -555,6 +563,7 @@ class HcTopkCompare:
                     if self.row_records >= self.row_max:
                         self.row_done = True
                         self._row_skipped("max", layer=layer_id, row_max=self.row_max)
+                        capped = True
                         break
                     self.row_records += 1
                     targets.append({
@@ -564,12 +573,19 @@ class HcTopkCompare:
                     })
                 first_row += ext
             if not targets:
+                if capped and _hc_order.ENABLED:
+                    _hc_order.set_link(_hc_order.Link(self, self._fwd_info[0], layer_id, self.index_topk, [
+                        _hc_order.Target(None, -1, -1, None, None, "row record skipped: max")]))
                 return None
             skip = "lite" if lite else "non_cuda" if unsupported else None
             if skip is not None:
                 for t in targets:
                     self._row_skipped(skip, layer=layer_id, rid=t["rid"], row=t["row"],
                                       qpos=t["qpos"], seq_len=t["seq_len"])
+                if _hc_order.ENABLED:
+                    _hc_order.set_link(_hc_order.Link(self, self._fwd_info[0], layer_id, self.index_topk, [
+                        _hc_order.Target(t["rid"], t["row"], t["qpos"], None, None, f"row record skipped: {skip}")
+                        for t in targets]))
                 return None
             for t in targets:
                 ids = forward_batch.input_ids[t["input_offset"]: t["input_offset"] + t["extend_len"]]
@@ -580,6 +596,25 @@ class HcTopkCompare:
         except Exception as exc:
             self._row_failed(exc)
             return None
+
+    def _link_after_done(self, forward_batch, layer_id: int, q_offset: int) -> None:
+        """Row recording has ended (cap or failure): a call that would have had a target says so."""
+        try:
+            extend, prefix = forward_batch.extend_seq_lens_cpu, forward_batch.extend_prefix_lens_cpu
+            if extend is None or prefix is None or len(extend) != len(prefix) or sum(extend) != q_offset:
+                return
+            rids = list(getattr(forward_batch, "rids", None) or [])
+            first_row, targets = 0, []
+            for i, (pre, ext) in enumerate(zip(prefix, extend)):
+                if ext > 0 and pre + ext >= self.row_min_len:
+                    targets.append(_hc_order.Target(
+                        rids[i] if i < len(rids) else None, first_row + ext - 1, pre + ext - 1, None, None,
+                        "row record ended before this call"))
+                first_row += ext
+            if targets:
+                _hc_order.set_link(_hc_order.Link(self, self._fwd_info[0], layer_id, self.index_topk, targets))
+        except Exception:
+            pass
 
     def _row_failed(self, exc: Exception) -> None:
         self.row_done = True
@@ -755,16 +790,18 @@ class _HcRowCapture:
                 continue
             out = raw[t["row"] - lo].tolist()
             s["out_raw"] = out
-            s["out_logical"], s["out_logical_reason"] = None, None
-            if self.unfused:
-                s["out_logical"], s["out_logical_reason"] = list(out), "unfused"
-            elif self.method != "RAGGED":
-                s["out_logical_reason"] = "paged"
-            elif self.offsets is None:
-                s["out_logical_reason"] = "no_offsets"
-            else:
-                off = int(self.offsets[t["row"]])
-                s["out_logical"] = [x - off if x >= 0 else x for x in out]
+            s["out_logical"], s["out_logical_reason"] = self._to_logical(out, t["row"])
+
+    def _to_logical(self, out: List[int], row: int) -> Tuple[Optional[List[int]], Optional[str]]:
+        """The returned keys of ``row`` as positions in the request, and why not when they cannot be."""
+        if self.unfused:
+            return list(out), "unfused"
+        if self.method != "RAGGED":
+            return None, "paged"
+        if self.offsets is None:
+            return None, "no_offsets"
+        off = int(self.offsets[row])
+        return [x - off if x >= 0 else x for x in out], None
 
     def finish(self, topk_result: torch.Tensor) -> None:
         """``topk_result`` is the call's result for rows [0, q_offset), after any gather."""
@@ -804,6 +841,28 @@ class _HcRowCapture:
                 # Only the chunked paths return through topk_result: the one-shot path's result is out_raw.
                 "out_gathered": topk_result[t["row"]].tolist() if self.split else None,
             })
+        if _hc_order.ENABLED:
+            self._link_targets(topk_result)
+
+    def _link_targets(self, topk_result) -> None:
+        """Hands each target's request-position order to this layer's attention call. Every rank
+        has the gathered rows, so a split call converts them the way out_logical is converted."""
+        targets = []
+        for t in self.targets:
+            s = self.snap.get(t["row"])
+            if self.split:
+                order, why = self._to_logical(topk_result[t["row"]].tolist(), t["row"])
+            else:
+                order, why = (s["out_logical"], s["out_logical_reason"]) if s is not None else (None, "no snapshot")
+            offset = 0
+            if order is not None and not self.unfused and self.offsets is not None:
+                offset = int(self.offsets[t["row"]])
+            targets.append(_hc_order.Target(
+                t["rid"], t["row"], t["qpos"], t["input_sha256"], order,
+                None if order is not None else
+                f"unsupported: the top-k method is {self.method}" if why == "paged" else f"no logical order: {why}",
+                offset))
+        _hc_order.set_link(_hc_order.Link(self.rec, self.seq, self.layer, self.index_topk, targets))
 
 
 _HC_TOPK_COMPARE: Optional[HcTopkCompare] = HcTopkCompare.from_env()

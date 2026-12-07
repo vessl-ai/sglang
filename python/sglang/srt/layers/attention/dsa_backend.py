@@ -64,6 +64,7 @@ from sglang.srt.configs.model_config import (
 )
 from sglang.srt.environ import envs
 from sglang.srt.layers.attention.base_attn_backend import AttentionBackend
+from sglang.srt.layers.attention.dsa import hc_order_replay as _hc_order
 from sglang.srt.layers.attention.dsa.dsa_backend_kpool import (
     DeepseekSparseAttnBackendKPoolMixin,
     _KPoolForwardInputs,
@@ -5141,6 +5142,13 @@ class DeepseekSparseAttnBackend(
         batch_size, num_heads, head_dim = q_all.shape
 
         if use_prims_ts:
+            hc_order = None
+            if _hc_order.ENABLED:
+                hc_order = self._hc_order_inputs(
+                    layer=layer, forward_batch=forward_batch, metadata=metadata, is_prefill=is_prefill,
+                    topk_indices=topk_indices, num_tokens=q.shape[0], sharded_dcp=sharded_dcp,
+                    dcp_partial=dcp_partial, replicated_dcp=replicated_dcp,
+                )
             return self._forward_prims_ts(
                 q_all=q_all,
                 kv_cache=kv_cache,
@@ -5153,6 +5161,7 @@ class DeepseekSparseAttnBackend(
                 partial=replicated_dcp or dcp_partial,
                 clamp_lengths=not dcp_partial,
                 row_plan=row_plan,
+                hc_order=hc_order,
             )
 
         multi_ctas_kv_counter_buffer = self._multi_ctas_kv_counter_for(batch_size)
@@ -5236,6 +5245,7 @@ class DeepseekSparseAttnBackend(
         partial: bool,
         clamp_lengths: bool,
         row_plan: _RowPlan,
+        hc_order: Optional[tuple] = None,
     ) -> Union[torch.Tensor, Tuple[torch.Tensor, torch.Tensor]]:
         assert self._prims_ts is not None
         if k_scale != 1.0:
@@ -5262,6 +5272,11 @@ class DeepseekSparseAttnBackend(
             sm_scale=layer.scaling,
             kv_scale=k_scale,
         )
+        if hc_order is not None:
+            self._hc_order_replay(
+                hc_order, q_all, kv_cache, page_table_1, lengths, layer, k_scale, out, lse,
+                page_table_1.shape[1] if clamp_lengths else None,
+            )
         out = _restore_live_rows(out, row_plan)
         if not partial:
             return out
@@ -5270,6 +5285,70 @@ class DeepseekSparseAttnBackend(
                 [lse, lse.new_full((row_plan.q_pad_rows, lse.shape[1]), -torch.inf)]
             )
         return out, lse
+
+    # --- hc INF-958 order replay (begin) ---
+    def _hc_order_inputs(
+        self, *, layer, forward_batch, metadata, is_prefill, topk_indices, num_tokens,
+        sharded_dcp, dcp_partial, replicated_dcp,
+    ) -> Optional[tuple]:
+        """(link, rebuild, topk, path, unsupported) of a target layer's prefill call, or None."""
+        link = _hc_order.take(layer.layer_id)
+        if link is None:
+            return None
+        mode = forward_batch.forward_mode
+        if not is_prefill or mode.is_target_verify() or mode.is_draft_extend_v2():
+            return None  # the link is of a plain EXTEND call; this one is not it
+        unsupported = None
+        if dcp_partial:
+            unsupported = "dcp_partial call"
+        elif topk_indices is None:
+            unsupported = "no top-k indices"
+        path = (
+            "replicated_dcp" if replicated_dcp else "dcp_partial" if dcp_partial
+            else "sharded_dcp" if sharded_dcp else "single"
+        )
+
+        def rebuild(topk):
+            # The same steps as the call's own: transform, pad, then the DCP localisation.
+            if self.use_fused_topk:
+                pt = self._get_fused_topk_page_table(topk)
+            else:
+                pt = transform_index_page_table_prefill(
+                    page_table=metadata.page_table_1,
+                    topk_indices=topk,
+                    extend_lens_cpu=metadata.dsa_extend_seq_lens_list,
+                    page_size=1,
+                    output_num_tokens=num_tokens,
+                    page_table_is_expanded=False,
+                    cu_seqlens_q=metadata.cu_seqlens_q,
+                )
+            pt, _ = self._pad_trtllm_sparse_page_table(pt)
+            if replicated_dcp:
+                from sglang.kernels.ops.attention.dsa.transform_index import (
+                    transform_index_page_table_dcp,
+                )
+
+                return transform_index_page_table_dcp(pt, self.attn_dcp_size, self.attn_dcp_rank)
+            return pt, None
+
+        return link, rebuild, topk_indices, path, unsupported
+
+    def _hc_order_replay(
+        self, hc_order, q_all, kv_cache, page_table_1, lengths, layer, k_scale, out, lse, clamp_width,
+    ) -> None:
+        link, rebuild, topk, path, unsupported = hc_order
+
+        def forward(pt, ln):
+            return self._prims_ts.forward(
+                q=q_all, kv_cache=kv_cache, indices=pt, lengths=ln,
+                sm_scale=layer.scaling, kv_scale=k_scale,
+            )
+
+        _hc_order.run_after_call(link, _hc_order.Ctx(
+            path=path, unsupported=unsupported, topk_indices=topk, rebuild=rebuild, forward=forward,
+            page_table=page_table_1, lengths=lengths, out=out, lse=lse, clamp_width=clamp_width,
+        ))
+    # --- hc INF-958 order replay (end) ---
 
     def _trtllm_q_fp8(
         self,
