@@ -288,7 +288,8 @@ class RecorderTest(unittest.TestCase):
              "rank_errors": {"global_rank": "E", "world_size": "E"}, "rank_source": "tp",
              "row_min_len": None, "row_layers": None, "row_max": None, "order_replay": False,
              "dsa_split_layers": None, "dsa_split_min_reqs": None, "dsa_split_max": None,
-             "dsa_replay": None, "dsa_replay_max": None, "dsa_replay_warmup": None},
+             "dsa_replay": None, "dsa_replay_max": None, "dsa_replay_warmup": None,
+             "dsa_replay_obs": False},
         )
         fwd = [x for x in lines if x["kind"] == "forward"]
         self.assertEqual(len(fwd), 2)

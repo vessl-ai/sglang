@@ -70,11 +70,18 @@ class FakeEvent:
     def __init__(self, enable_timing=False):
         self.t = None
 
+    trace = None  # per-rank lists of what the origin thread did, when a test wants the order
+
     def record(self):
         self.t = FakeEvent.clocks[TLS.rank]
+        if FakeEvent.trace is not None:
+            FakeEvent.trace[TLS.rank].append("record")
 
     def elapsed_time(self, end):
         return end.t - self.t
+
+    def query(self):
+        return True
 
 
 def big_scenario():
@@ -137,6 +144,7 @@ class ReplayTest(SplitTest):
                 mock.patch("torch.distributed.get_rank", lambda: TLS.rank), \
                 mock.patch("torch.cuda.Event", FakeEvent), \
                 mock.patch("torch.cuda.synchronize", lambda: None), \
+                mock.patch("torch.cuda.set_device", lambda device: None), \
                 mock.patch("torch.cuda.memory_allocated", lambda: 1000), \
                 mock.patch.dict(os.environ, mods[0].env):
             threads = [threading.Thread(target=work, args=(r,)) for r in range(tp)]
