@@ -460,6 +460,7 @@ class HcTopkCompare:
             "row_max": None if self.row_min_len is None else self.row_max,
             "order_ref": _hc_order.ENABLED,
             "order_replay": _hc_order.ENABLED,
+            "addr_sort": _hc_order.ENABLED,
         }) + "\n")
         logger.info(
             "%s applied: prefill top-k paths of global_rank %s tp_rank %s pid %d go to %s%s",

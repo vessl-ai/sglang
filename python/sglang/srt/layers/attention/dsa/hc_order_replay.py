@@ -105,7 +105,7 @@ def take(layer_id: int) -> Optional[Link]:
     link's layer consumes it, so a later decode call never sees a stale one."""
     global _link
     link = _link
-    if link is None or (_done and _ref_done) or link.layer != layer_id:
+    if link is None or link.layer != layer_id:
         return None
     _link = None
     return link
@@ -125,7 +125,10 @@ class Ctx:
                  page_table: torch.Tensor, lengths: torch.Tensor, out: torch.Tensor, lse: torch.Tensor,
                  clamp_width: Optional[int] = None, q: Optional[torch.Tensor] = None,
                  kv_cache: Optional[torch.Tensor] = None, k_scale: Optional[float] = None,
-                 sm_scale: Optional[float] = None, plan: Optional[Any] = None):
+                 sm_scale: Optional[float] = None, plan: Optional[Any] = None,
+                 visible: Optional[Callable[[], List[int]]] = None):
+        # visible() -> the number of keys each row of the call can see (position + 1); hc_addr_sort only.
+        self.visible = visible
         self.path, self.unsupported, self.topk_indices = path, unsupported, topk_indices
         # What the kernel reads, for the input fingerprint (None where the caller has no such thing).
         self.q, self.kv_cache, self.k_scale, self.sm_scale, self.plan = q, kv_cache, k_scale, sm_scale, plan

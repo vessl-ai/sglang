@@ -64,6 +64,7 @@ from sglang.srt.configs.model_config import (
 )
 from sglang.srt.environ import envs
 from sglang.srt.layers.attention.base_attn_backend import AttentionBackend
+from sglang.srt.layers.attention.dsa import hc_addr_sort as _hc_addr
 from sglang.srt.layers.attention.dsa import hc_order_replay as _hc_order
 from sglang.srt.layers.attention.dsa.dsa_backend_kpool import (
     DeepseekSparseAttnBackendKPoolMixin,
@@ -5331,12 +5332,22 @@ class DeepseekSparseAttnBackend(
                 return transform_index_page_table_dcp(pt, self.attn_dcp_size, self.attn_dcp_rank)
             return pt, None
 
-        return link, rebuild, topk_indices, path, unsupported
+        def visible():
+            # Row k of request i sees prefix_i + k + 1 keys; rows past the requests' (padding) see none.
+            extend, prefix = forward_batch.extend_seq_lens_cpu, forward_batch.extend_prefix_lens_cpu
+            if extend is None or prefix is None or len(extend) != len(prefix):
+                raise ValueError("no per-request extend lengths")
+            rows = [pre + k + 1 for pre, ext in zip(prefix, extend) for k in range(ext)]
+            if len(rows) > num_tokens:
+                raise ValueError(f"{len(rows)} request rows but the call has {num_tokens}")
+            return rows + [0] * (num_tokens - len(rows))
+
+        return link, rebuild, topk_indices, path, unsupported, visible
 
     def _hc_order_replay(
         self, hc_order, q_all, kv_cache, page_table_1, lengths, layer, k_scale, out, lse, clamp_width,
     ) -> None:
-        link, rebuild, topk, path, unsupported = hc_order
+        link, rebuild, topk, path, unsupported, visible = hc_order
 
         def forward(pt, ln):
             return self._prims_ts.forward(
@@ -5344,16 +5355,21 @@ class DeepseekSparseAttnBackend(
                 sm_scale=layer.scaling, kv_scale=k_scale,
             )
 
-        try:
-            plan = self._prims_ts._plan_args(
-                rows=q_all.shape[0], heads=q_all.shape[1], width=page_table_1.shape[1])[0]
-        except Exception:
-            plan = None
-        _hc_order.run_after_call(link, _hc_order.Ctx(
+        plan = None  # only the reference capture's fingerprint reads the plan
+        if not _hc_order._ref_done:
+            try:
+                plan = self._prims_ts._plan_args(
+                    rows=q_all.shape[0], heads=q_all.shape[1], width=page_table_1.shape[1])[0]
+            except Exception:
+                pass
+        ctx = _hc_order.Ctx(
             path=path, unsupported=unsupported, topk_indices=topk, rebuild=rebuild, forward=forward,
             page_table=page_table_1, lengths=lengths, out=out, lse=lse, clamp_width=clamp_width,
             q=q_all, kv_cache=kv_cache, k_scale=k_scale, sm_scale=layer.scaling, plan=plan,
-        ))
+            visible=visible,
+        )
+        _hc_order.run_after_call(link, ctx)
+        _hc_addr.run_after_call(link, ctx)  # after the two replays have put the outputs back
     # --- hc INF-958 order replay (end) ---
 
     def _trtllm_q_fp8(
