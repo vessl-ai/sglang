@@ -211,15 +211,28 @@ class TestSharedMemory(unittest.TestCase):
             self.assertEqual(asked, [(-self.HELD, {"swa": -50})] * 3)
 
     def test_verdict_equals_the_loops_own_answer(self):
-        for rid, need, want in (("B", 100, "fit"), ("C", 800, "kv")):
+        needs = {"B": 100, "C": 800, "D": 700, "E": 701}
+        with tempfile.TemporaryDirectory() as tmp:
+            rec = make_recorder(tmp, K)
+            env, asked = self.make(rec)
+            env.add(DReq("A", need=2000), *(DReq(r, need=n) for r, n in needs.items()))
+            env.round()
+            rec.close()
+            (line,) = lines(rec, "lookahead")
+            judged = dict(verdicts(line))
+            lookahead_budget = asked[-1]
+        self.assertEqual(sorted(judged.values()), ["fit", "fit", "kv", "kv"])
+        for rid, need in needs.items():
+            # The loop on the same budgets with ``rid`` in the refused request's place.
             with self.subTest(rid=rid), tempfile.TemporaryDirectory() as tmp:
                 rec = make_recorder(tmp, 0)
-                env, _ = self.make(rec)
+                env, asked = self.make(rec)
                 env.add(DReq(rid, need=need))
                 admitted, _ = env.round()
                 rec.close()
+                self.assertEqual(asked, [lookahead_budget])
                 loop = "fit" if [d.req.rid for d in admitted] == [rid] else "kv"
-                self.assertEqual(loop, want)
+                self.assertEqual(judged[rid], loop)
 
 
 class TestHowMany(unittest.TestCase):
