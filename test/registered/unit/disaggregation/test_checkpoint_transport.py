@@ -1038,6 +1038,38 @@ class TestHttpStartupPrepare(unittest.TestCase):
     def test_refusal_fails_the_boot(self):
         self.assertFalse(self._run((400, {"state": "running"}), []))
 
+    def test_prepare_request_timeout_comes_from_the_env(self):
+        import sglang.srt.entrypoints.http_server as hs
+
+        name = "SGLANG_CHECKPOINT_PREPARE_ON_STARTUP_TIMEOUT_S"
+        for value, expected in ((None, 60), ("1800", 1800)):
+            with self.subTest(value=value), patch.dict(os.environ):
+                os.environ.pop(name, None)
+                if value is not None:
+                    os.environ[name] = value
+                with patch.object(hs.requests, "post") as post:
+                    post.return_value = SimpleNamespace(
+                        status_code=200,
+                        json=lambda: {"state": "preparing"},
+                        text="",
+                    )
+                    with (
+                        patch.object(hs, "ssl_verify_of", return_value=True),
+                        patch.object(
+                            hs,
+                            "get_serving",
+                            return_value=SimpleNamespace(
+                                admin_api_key=None, api_key=None
+                            ),
+                        ),
+                    ):
+                        self.assertTrue(
+                            hs._prepare_on_startup(
+                                SimpleNamespace(url=lambda: "http://127.0.0.1:1")
+                            )
+                        )
+                self.assertEqual(post.call_args.kwargs["timeout"], expected)
+
 
 class TestSchedulerRefusesRequestsDuringAbortPrepare(unittest.TestCase):
     def test_refusal_rule(self):
