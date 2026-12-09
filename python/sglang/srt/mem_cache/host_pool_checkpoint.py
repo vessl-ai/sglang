@@ -26,7 +26,11 @@ Restore (``/checkpoint/restore``, before the L3 client is attached):
 4. The pages are faulted in again in this process, several threads at once
    (``MADV_POPULATE_WRITE``). A restore step outside the process may fault
    the same pages in while the GPU state is restored; when the sampled
-   residency shows them already present, this step is skipped.
+   residency shows them already present, this step is skipped. A private
+   buffer of ``SGLANG_HICACHE_HOST_PARALLEL_ALLOC_THREADS`` first gets
+   ``MADV_DONTFORK`` and ``MADV_HUGEPAGE`` again, as at boot: the pages come
+   back huge, and the pinning does not depend on the checkpoint tool having
+   restored the two flags.
 5. The same ranges are registered with CUDA again, one thread per buffer, and
    the kernel pointer tables of the pools are checked to be unchanged.
 
@@ -64,6 +68,8 @@ logger = logging.getLogger(__name__)
 
 MADV_DONTNEED = 4
 MADV_REMOVE = 9
+MADV_DONTFORK = 10
+MADV_HUGEPAGE = 14
 MADV_POPULATE_WRITE = 23
 PAGE = os.sysconf("SC_PAGE_SIZE") if hasattr(os, "sysconf") else 4096
 # A populate or register task covers at most this many bytes.
@@ -276,6 +282,46 @@ def _page_span(t: torch.Tensor, ranges: list[tuple[int, int]]) -> tuple[int, int
     return start, max(start, end)
 
 
+def _advise_private_buffers(released: ReleasedHostPool) -> None:
+    """Set MADV_DONTFORK and MADV_HUGEPAGE again on the private buffers of
+    SGLANG_HICACHE_HOST_PARALLEL_ALLOC_THREADS > 0, over the pages that hold
+    their registered bytes (the mapping the allocator advised at boot).
+
+    Shared buffers never had the flags and are left alone, and so is every
+    buffer when the variable is 0. A private mapping may only be pinned with
+    MADV_DONTFORK (mmap_allocator._mmap_private_parallel_prefaulted), so a
+    failure of that call fails the restore; MADV_HUGEPAGE is best effort, as
+    at boot.
+    """
+    if envs.SGLANG_HICACHE_HOST_PARALLEL_ALLOC_THREADS.get() <= 0:
+        return
+    ops = get_ops()
+    nbytes, buffers, huge_errors = 0, 0, set()
+    for buf in released.buffers:
+        if buf.kind != "private_anon" or not buf.ranges:
+            continue
+        lo = min(p for p, _ in buf.ranges) // PAGE * PAGE
+        hi = -(-max(p + s for p, s in buf.ranges) // PAGE) * PAGE
+        err = ops.madvise(lo, hi - lo, MADV_DONTFORK)
+        if err:
+            raise RuntimeError(
+                f"madvise({lo:#x}, {hi - lo}, MADV_DONTFORK) failed: "
+                f"{os.strerror(err)}; a private host pool buffer cannot be "
+                "registered without it"
+            )
+        err = ops.madvise(lo, hi - lo, MADV_HUGEPAGE)
+        if err:
+            huge_errors.add(os.strerror(err))
+        buffers += 1
+        nbytes += hi - lo
+    if buffers:
+        logger.info(
+            f"Checkpoint restore: MADV_DONTFORK and MADV_HUGEPAGE set again on "
+            f"{buffers} private host pool buffers ({nbytes} bytes), "
+            f"hugepage_errno={','.join(sorted(huge_errors)) or '-'}"
+        )
+
+
 def _log(stage: str, phase: str, seconds: float, **fields: Any) -> None:
     extra = "".join(f" {k}={v}" for k, v in fields.items())
     logger.info(f"Checkpoint {stage} phase={phase} seconds={seconds:.3f}{extra}")
@@ -444,6 +490,7 @@ def restore_host_pool(scheduler: Scheduler) -> None:
     device = ops.current_device()
 
     tic = time.perf_counter()
+    _advise_private_buffers(released)
     before = [ops.resident_fraction(b.start, b.nbytes) for b in released.buffers]
     # Already populated from outside the process while the GPU state was
     # restored: walking the full page tables again would only cost time.

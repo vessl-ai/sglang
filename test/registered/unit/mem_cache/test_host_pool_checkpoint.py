@@ -6,11 +6,15 @@ GPU-free: a fake allocator stands in for the pages and the CUDA registration.
 It keeps one residency bit per page and the set of registered (pointer, size)
 ranges, and fails the way cudart does on a double register or unregister.
 The real madvise/mincore/memfd behaviour is not covered by this suite; it
-needs Linux.
+needs Linux. The one exception is TestPrivateThpRealPages (Linux only), which
+runs the release and the restore on the real pages of a private THP buffer.
 """
 
 import contextlib
+import ctypes
+import mmap
 import os
+import sys
 import threading
 import unittest
 from types import SimpleNamespace
@@ -29,7 +33,7 @@ from sglang.srt.mem_cache import host_pool_checkpoint as hp
 from sglang.srt.mem_cache.pool_host.common import (
     _CUDA_HOST_REGISTERED_RANGES_ATTR as ATTR,
 )
-from sglang.srt.mem_cache.storage.mmap import mmap_allocator
+from sglang.srt.mem_cache.storage.mmap import alloc_mmap, mmap_allocator
 from sglang.test.ci.ci_register import register_cpu_ci
 
 register_cpu_ci(est_time=3, suite="base-a-test-cpu")
@@ -62,6 +66,7 @@ _ENVS = (
     "SGLANG_CHECKPOINT_RESTORE_KV_FILL",
     "SGLANG_CHECKPOINT_LOG_KV_REGIONS",
     "SGLANG_CHECKPOINT_KV_REGION_IMAGE",
+    "SGLANG_HICACHE_HOST_PARALLEL_ALLOC_THREADS",
 )
 
 
@@ -443,6 +448,266 @@ class TestRestoreTiming(_Case):
         self.assertEqual(sum("chunks=2" in l for l in register), 1)
         for b in buffers:
             self.assertTrue(any(f"addr={b.start:#x}" in l for l in populate))
+
+
+class TestPrivateThpBuffers(_Case):
+    """Buffers of SGLANG_HICACHE_HOST_PARALLEL_ALLOC_THREADS > 0: private
+    anonymous mappings that carry MADV_DONTFORK and MADV_HUGEPAGE from boot."""
+
+    FLAGS = (hp.MADV_DONTFORK, hp.MADV_HUGEPAGE)
+
+    def advised(self):
+        return [c for c in self.ops.calls if c[0] == "madvise" and c[3] in self.FLAGS]
+
+    def cycle(self, pools):
+        s = FakeScheduler(pools)
+        boot = dict(self.ops.registered)
+        released = hp.release_host_pool(s)
+        buffers = list(released.buffers)
+        self.ops.calls.clear()
+        with self.assertLogs(hp.logger, level="INFO") as logs:
+            hp.restore_host_pool(s)
+        self.assertEqual(self.ops.registered, boot)
+        return buffers, logs.output
+
+    def test_restore_advises_private_buffers_before_populating_them(self):
+        os.environ["SGLANG_HICACHE_HOST_PARALLEL_ALLOC_THREADS"] = "8"
+        # A buffer whose private allocation failed at boot fell back to the
+        # shared mapping: the two kinds can sit side by side.
+        private = FakePool(self.ops, "kv", 2, 4 * PAGE, kind="private_anon")
+        shared = FakePool(self.ops, "mamba", 2, 4 * PAGE)
+        buffers, logs = self.cycle([private, shared])
+        self.assertEqual(
+            [b.kind for b in buffers], ["private_anon"] * 2 + ["shared"] * 2
+        )
+        expected = []
+        for b in buffers[:2]:
+            expected.append(("madvise", b.start, b.nbytes, hp.MADV_DONTFORK))
+            expected.append(("madvise", b.start, b.nbytes, hp.MADV_HUGEPAGE))
+        self.assertEqual(self.advised(), expected)
+        # Both flags are on before the first page is faulted in.
+        kinds = [c[3] if c[0] == "madvise" else c[0] for c in self.ops.calls]
+        self.assertLess(
+            max(i for i, k in enumerate(kinds) if k in self.FLAGS),
+            min(i for i, k in enumerate(kinds) if k == hp.MADV_POPULATE_WRITE),
+        )
+        populated = {c[1] for c in self.ops.calls if c[3:] == (hp.MADV_POPULATE_WRITE,)}
+        self.assertEqual(populated, {b.start for b in buffers})
+        line = [l for l in logs if "set again" in l]
+        self.assertEqual(len(line), 1)
+        self.assertIn("2 private host pool buffers", line[0])
+        self.assertIn(f"({8 * PAGE} bytes)", line[0])
+        self.assertIn("hugepage_errno=-", line[0])
+
+    def test_variable_unset_leaves_every_buffer_unadvised(self):
+        # 0 (the default) is today's behaviour, whatever the mapping kind.
+        for value in (None, "0"):
+            with self.subTest(value=value):
+                if value is not None:
+                    os.environ["SGLANG_HICACHE_HOST_PARALLEL_ALLOC_THREADS"] = value
+                private = FakePool(self.ops, "kv", 2, 4 * PAGE, kind="private_anon")
+                shared = FakePool(self.ops, "mamba", 2, 4 * PAGE)
+                _, logs = self.cycle([private, shared])
+                self.assertEqual(self.advised(), [])
+                self.assertFalse(any("set again" in l for l in logs))
+                advice = {c[3] for c in self.ops.calls if c[0] == "madvise"}
+                self.assertEqual(advice, {hp.MADV_POPULATE_WRITE})
+
+    def test_flags_cover_the_partial_pages_the_release_keeps(self):
+        os.environ["SGLANG_HICACHE_HOST_PARALLEL_ALLOC_THREADS"] = "8"
+        # Registered bytes that start and end inside a page: the release
+        # returns the whole pages between, the flags go on every page that
+        # holds a registered byte.
+        raw = _page_aligned(6 * PAGE)
+        t = raw[100 : 5 * PAGE + 50]
+        t._keep = raw
+        self.ops.map(t, "private_anon")
+        self.ops.register_like_boot(t)
+        base = raw.data_ptr()
+        pool = SimpleNamespace(pool_name="kv", kv_buffer=t)
+        s = FakeScheduler([pool])
+        boot = dict(self.ops.registered)
+
+        released = hp.release_host_pool(s)
+        (buf,) = released.buffers
+        self.assertEqual((buf.start, buf.end), (base + PAGE, base + 5 * PAGE))
+        self.assertEqual(
+            [c[1:] for c in self.ops.calls if c[0] == "madvise"],
+            [(base + PAGE, 4 * PAGE, hp.MADV_DONTNEED)],
+        )
+        self.assertEqual(self.ops.resident, {base, base + 5 * PAGE})
+
+        self.ops.calls.clear()
+        hp.restore_host_pool(s)
+        self.assertEqual(
+            self.advised(),
+            [
+                ("madvise", base, 6 * PAGE, hp.MADV_DONTFORK),
+                ("madvise", base, 6 * PAGE, hp.MADV_HUGEPAGE),
+            ],
+        )
+        self.assertIn(
+            ("madvise", base + PAGE, 4 * PAGE, hp.MADV_POPULATE_WRITE), self.ops.calls
+        )
+        self.assertEqual(self.ops.resident, {base + i * PAGE for i in range(6)})
+        self.assertEqual(self.ops.registered, boot)
+
+    def test_dontfork_failure_fails_the_restore_before_any_registration(self):
+        os.environ["SGLANG_HICACHE_HOST_PARALLEL_ALLOC_THREADS"] = "8"
+        pool = FakePool(self.ops, "kv", 2, 4 * PAGE, kind="private_anon")
+        s = FakeScheduler([pool])
+        released = hp.release_host_pool(s)
+        self.ops.calls.clear()
+        self.ops.fail_madvise = {hp.MADV_DONTFORK: 22}
+        with self.assertRaisesRegex(RuntimeError, "MADV_DONTFORK"):
+            hp.restore_host_pool(s)
+        self.assertEqual(self.ops.registered, {})
+        self.assertFalse(any(c[0] == "register" for c in self.ops.calls))
+        # Still released: a retry of the restore starts from the same state.
+        self.assertIs(s.released_host_pool, released)
+
+    def test_hugepage_failure_only_costs_the_huge_pages(self):
+        os.environ["SGLANG_HICACHE_HOST_PARALLEL_ALLOC_THREADS"] = "8"
+        pool = FakePool(self.ops, "kv", 2, 4 * PAGE, kind="private_anon")
+        self.ops.fail_madvise = {hp.MADV_HUGEPAGE: 22}
+        _, logs = self.cycle([pool])
+        line = [l for l in logs if "set again" in l]
+        self.assertEqual(len(line), 1)
+        self.assertIn(f"hugepage_errno={os.strerror(22)}", line[0])
+        self.assertEqual(len(self.advised()), 4)
+
+
+class _RealPageOps(hp.HostOps):
+    """The real madvise, mincore and /proc/self/maps; CUDA left out."""
+
+    def __init__(self):
+        super().__init__()
+        self.registered = {}
+
+    def cuda_register(self, ptr, size):
+        self.registered[ptr] = size
+        return 0
+
+    def cuda_unregister(self, ptr):
+        del self.registered[ptr]
+        return 0
+
+    def synchronize(self):
+        pass
+
+    def current_device(self):
+        return None
+
+
+@unittest.skipUnless(sys.platform == "linux", "real madvise/mincore: Linux only")
+class TestPrivateThpRealPages(_Case):
+    """release_host_pool and restore_host_pool on the pages of a buffer that
+    alloc_mmap mapped private (MADV_DONTFORK, MADV_HUGEPAGE), with registered
+    bytes that start and end off the page and the 2 MiB boundaries."""
+
+    THP = 2 * 1024 * 1024
+    MADV_DOFORK = 11
+    MADV_NOHUGEPAGE = 15
+
+    def setUp(self):
+        super().setUp()
+        if not mmap_allocator._has_madv_populate_write():
+            self.skipTest("kernel without MADV_POPULATE_WRITE")
+        self.ops = _RealPageOps()
+        hp.set_ops(self.ops)
+        os.environ["SGLANG_HICACHE_HOST_PARALLEL_ALLOC_THREADS"] = "4"
+        self.assertEqual(PAGE, mmap.PAGESIZE)
+
+    def resident(self, addr, npages):
+        vec = (ctypes.c_ubyte * npages)()
+        self.assertEqual(self.ops._libc.mincore(addr, npages * PAGE, vec), 0)
+        return [v & 1 for v in vec]
+
+    def vm_flags(self, addr):
+        """VmFlags of the VMA that holds addr (/proc/self/smaps)."""
+        inside = False
+        with open("/proc/self/smaps") as f:
+            for line in f:
+                head = line.split(None, 1)[0]
+                if "-" in head and not head.endswith(":"):
+                    lo, hi = (int(x, 16) for x in head.split("-"))
+                    inside = lo <= addr < hi
+                elif inside and head == "VmFlags:":
+                    return line.split()[1:]
+        self.fail(f"no VMA at {addr:#x}")
+
+    def buffer(self):
+        """A private THP buffer and a view of it whose first and last whole
+        pages are off the 2 MiB grid, wherever the kernel put the mapping."""
+        npages = 5 * self.THP // PAGE + 3
+        whole = alloc_mmap((npages * PAGE,), torch.uint8, timed=True)
+        base = whole.data_ptr()
+        self.assertEqual(base % PAGE, 0)
+        lo = next(k for k in (1, 2) if (base + k * PAGE) % self.THP)
+        hi = next(k for k in (1, 2) if (base + (npages - k) * PAGE) % self.THP)
+        view = whole[lo * PAGE - 100 : (npages - hi) * PAGE + 100]
+        view._keep = whole
+        setattr(view, ATTR, [(view.data_ptr(), view.nbytes)])
+        self.ops.registered[view.data_ptr()] = view.nbytes
+        return whole, view, base, npages, lo, hi
+
+    def test_release_and_restore_of_a_span_off_the_huge_page_boundaries(self):
+        whole, view, base, npages, lo, hi = self.buffer()
+        start, end = base + lo * PAGE, base + (npages - hi) * PAGE
+        self.assertTrue(start % self.THP and end % self.THP)
+        self.assertEqual(self.ops.mapping_kind(start), "private_anon")
+        self.assertIn("dc", self.vm_flags(start))
+        self.assertEqual(self.resident(base, npages), [1] * npages)
+        whole.fill_(7)
+        pool = SimpleNamespace(pool_name="kv", kv_buffer=view)
+        s = FakeScheduler([pool])
+        boot = dict(self.ops.registered)
+
+        with self.assertLogs(hp.logger, level="INFO") as logs:
+            released = hp.release_host_pool(s)
+        (buf,) = released.buffers
+        self.assertEqual((buf.start, buf.end, buf.kind), (start, end, "private_anon"))
+        self.assertIn("kinds=private_anon", logs.output[-1])
+        self.assertIn("max_resident_after=0.0000", logs.output[-1])
+        self.assertEqual(self.ops.registered, {})
+        # Every page of the span is gone, 4 KiB pages and pieces of huge pages
+        # alike; the partial pages around it keep their bytes.
+        inner = npages - lo - hi
+        self.assertEqual(self.resident(base, npages), [1] * lo + [0] * inner + [1] * hi)
+        self.assertTrue(bool(whole[: lo * PAGE].eq(7).all()))
+        self.assertTrue(bool(whole[(npages - hi) * PAGE :].eq(7).all()))
+
+        # A checkpoint tool that does not put the two flags back.
+        for advice in (self.MADV_DOFORK, self.MADV_NOHUGEPAGE):
+            self.assertEqual(self.ops.madvise(base, npages * PAGE, advice), 0)
+        flags = self.vm_flags(start)
+        self.assertNotIn("dc", flags)
+        self.assertNotIn("hg", flags)
+
+        # Populate tasks that end off the 2 MiB grid, several per buffer.
+        with (
+            patch.object(hp, "_CHUNK", self.THP + PAGE),
+            self.assertLogs(hp.logger, level="INFO") as logs,
+        ):
+            hp.restore_host_pool(s)
+        populate = [l for l in logs.output if "phase=host_pool_populate" in l]
+        self.assertIn("resident_before=0.0000", populate[0])
+        self.assertIn("skipped=0", populate[0])
+        self.assertIn("errno=-", populate[0])
+        self.assertTrue(any("set again on 1 private" in l for l in logs.output))
+        self.assertEqual(self.resident(base, npages), [1] * npages)
+        for a in (base, start, end - PAGE, end):
+            flags = self.vm_flags(a)
+            self.assertIn("dc", flags)
+            if os.path.exists("/sys/kernel/mm/transparent_hugepage/enabled"):
+                self.assertIn("hg", flags)
+                self.assertNotIn("nh", flags)
+        self.assertEqual(self.ops.registered, boot)
+        self.assertEqual(getattr(view, ATTR), [(view.data_ptr(), view.nbytes)])
+        # The returned pages come back as zeros, the kept ones unchanged.
+        self.assertTrue(bool(whole[lo * PAGE : (npages - hi) * PAGE].eq(0).all()))
+        self.assertTrue(bool(whole[: lo * PAGE].eq(7).all()))
+        self.assertTrue(bool(whole[(npages - hi) * PAGE :].eq(7).all()))
 
 
 class TestValidation(_Case):

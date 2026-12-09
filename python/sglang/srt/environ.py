@@ -741,6 +741,11 @@ class Envs:
     # "use_direct_io": false key in --hicache-storage-backend-extra-config.
     SGLANG_HICACHE_NIXL_USE_DIRECT_IO = EnvBool(True)
     SGLANG_HUGEPAGE_SIZE = EnvStr("")
+    # Above 0, alloc_mmap maps a private anonymous THP buffer (MADV_DONTFORK,
+    # MADV_HUGEPAGE) and faults it in with this many threads; 0 keeps the shared
+    # mapping. Every alloc_mmap caller is affected, not only the host pools.
+    # /checkpoint/restore sets the two flags again on such host pool buffers.
+    SGLANG_HICACHE_HOST_PARALLEL_ALLOC_THREADS = EnvInt(0)
 
     # ===================================================================
     # KV-transfer staging and Mooncake transport
