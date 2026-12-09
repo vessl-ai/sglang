@@ -23,6 +23,8 @@ a check reads a row the way the indexer does.
 """
 
 import os
+import shutil
+import tempfile
 import unittest
 from array import array
 from types import SimpleNamespace
@@ -39,16 +41,35 @@ from sglang.srt.mem_cache.allocator import PagedTokenToKVPoolAllocator
 from sglang.srt.mem_cache.base_prefix_cache import EvictParams
 from sglang.srt.mem_cache.cache_init_params import CacheInitParams
 from sglang.srt.mem_cache.common import release_kv_cache
+from sglang.srt.mem_cache.hicache_storage import (
+    HiCacheFile,
+    HiCacheStorageConfig,
+    PoolHitPolicy,
+    PoolName,
+    PoolTransfer,
+    PoolTransferResult,
+)
+from sglang.srt.mem_cache.hybrid_cache import hybrid_cache_controller
+from sglang.srt.mem_cache.hybrid_cache.hybrid_cache_controller import (
+    HybridCacheController,
+)
 from sglang.srt.mem_cache.memory_pool import (
     HybridLinearKVPool,
     HybridReqToTokenPool,
     MHATokenToKVPool,
     ReqToTokenPool,
 )
+from sglang.srt.mem_cache.radix_cache import RadixKey
+from sglang.srt.mem_cache.unified_cache import unified_tree_core
 from sglang.srt.mem_cache.unified_cache.components.tree_component import (
     ComponentType,
 )
 from sglang.srt.mem_cache.unified_radix_cache import UnifiedRadixCache
+from sglang.srt.mem_cache.utils import (
+    compute_node_hash_values,
+    get_hash_str,
+    kpool_storage_keys,
+)
 from sglang.srt.runtime_context import (
     get_exec,
     kpool_branch_safe_status,
@@ -87,7 +108,7 @@ def _pool_sig(tokens, j: int) -> int:
 class _PrefillCell:
     """One P/D prefill's radix cache and pools, plus the pooled-key model."""
 
-    def __init__(self, branch_safe: bool):
+    def __init__(self, branch_safe: bool, storage_hashes: bool = False):
         self._env = patch.dict(
             os.environ, {"SGLANG_KPOOL_BRANCH_SAFE": "1" if branch_safe else "0"}
         )
@@ -165,6 +186,10 @@ class _PrefillCell:
         # Pages each request allocated itself (the ones it computes into).
         self.fresh_pages: dict[str, set[int]] = {}
         self._rid = 0
+        if storage_hashes:
+            # Nodes carry their storage page keys, as with a storage backend
+            # attached (the file store itself is driven by the test).
+            self.cache.tree_core.enable_storage = True
 
     def close(self):
         self._model_config.stop()
@@ -619,6 +644,258 @@ class TestChunkedSendKeepsSentPages(unittest.TestCase):
         end, freed_in_flight, _ = self._run(False)
         self.assertEqual(end, 5 * PAGE)
         self.assertEqual(freed_in_flight, set())
+
+
+_SIG_MASK = (1 << 63) - 1
+
+
+class _FileStore:
+    """A real file L3 store (HiCacheFile) plus the real storage hit query
+    (HybridCacheController._storage_hit_query) on a bare controller."""
+
+    def __init__(self, test: unittest.TestCase, group_pages: int):
+        d = tempfile.mkdtemp(prefix="kpool-l3-")
+        test.addCleanup(shutil.rmtree, d, True)
+        cfg = HiCacheStorageConfig(
+            tp_rank=0,
+            tp_size=1,
+            pp_rank=0,
+            pp_size=1,
+            attn_cp_rank=0,
+            attn_cp_size=1,
+            is_mla_model=True,
+            enable_storage_metrics=False,
+            is_page_first_layout=True,
+            model_name="glm",
+            extra_config=None,
+        )
+        self.backend = HiCacheFile(cfg, file_path=d)
+        ctl = HybridCacheController.__new__(HybridCacheController)
+        ctl.page_size = PAGE
+        ctl.storage_backend = self.backend
+        ctl.get_hash_str = get_hash_str
+        ctl.kpool_group_pages = group_pages
+        self.ctl = ctl
+
+    # ---- write: every tree node, its pages under node.hash_value ----
+
+    @staticmethod
+    def _page_bytes(cell, page_id: int) -> torch.Tensor:
+        """A page as the pooled-key model holds it: slot -> pooled key."""
+        return torch.tensor(
+            [cell.packed.get((page_id, slot), 0) & _SIG_MASK for slot in range(PAGE)],
+            dtype=torch.int64,
+        )
+
+    def write_tree(self, cell):
+        """Back up every node in insertion order (parents first), the way
+        write-through then storage backup does: one key per page, the Mamba
+        state under the node's last page key. The file backend does not
+        overwrite a key it already has."""
+        tree = cell.cache.tree_core
+        stack = [tree.root_node]
+        while stack:
+            node = stack.pop(0)
+            stack.extend(node.children.values())
+            if node is tree.root_node:
+                continue
+            keys = node.hash_value
+            assert keys is not None and len(keys) * PAGE == len(node.key)
+            value = node.component_data[ComponentType.FULL].value
+            for k, key in enumerate(keys):
+                page_id = int(value[k * PAGE]) // PAGE
+                self.backend.set(key, self._page_bytes(cell, page_id))
+            if node.component_data[ComponentType.MAMBA].value is not None:
+                self.backend.set(
+                    f"{keys[-1]}.{PoolName.MAMBA.value}",
+                    torch.zeros(8, dtype=torch.int64),
+                )
+
+    # ---- read: the storage hit query, then each group's packed page ----
+
+    def query(self, tokens, with_mamba: bool = True):
+        # Page-aligned only: the query itself must read whole groups (the
+        # cache also aligns its prefetch span to the tree's unit).
+        op = SimpleNamespace(
+            token_ids=RadixKey(array("q", tokens)).page_aligned(PAGE),
+            last_hash=None,
+            prefix_keys=None,
+            pool_transfers=(
+                [
+                    PoolTransfer(
+                        name=PoolName.MAMBA,
+                        keys=["__placeholder__"],
+                        hit_policy=PoolHitPolicy.TRAILING_PAGES,
+                    )
+                ]
+                if with_mamba
+                else None
+            ),
+            pool_storage_result=PoolTransferResult.empty(),
+        )
+        return self.ctl._storage_hit_query(op)
+
+    def wrong_groups(self, tokens, keys, hit_tokens) -> list[int]:
+        """Groups whose restored packed page holds pooled keys that are not
+        this request's."""
+        wrong = []
+        for g in range(hit_tokens // GROUP):
+            got = self.backend.get(
+                keys[g * KPOOL], torch.empty(PAGE, dtype=torch.int64)
+            )
+            want = torch.tensor(
+                [
+                    _pool_sig(tokens, g * PAGE + slot) & _SIG_MASK
+                    for slot in range(PAGE)
+                ],
+                dtype=torch.int64,
+            )
+            if got is None or not torch.equal(got, want):
+                wrong.append(g)
+        return wrong
+
+
+class TestKpoolBranchSafeFileStore(unittest.TestCase):
+    """SSD stage (file L3) under SGLANG_KPOOL_BRANCH_SAFE: two branches that
+    diverge inside a group, backed up to the file store and restored."""
+
+    def _branches(self, on: bool, order: str, shared: int):
+        cell = _PrefillCell(branch_safe=on, storage_hashes=True)
+        self.addCleanup(cell.close)
+        # A tail long enough that each branch's node runs past the group
+        # after the divergence group.
+        a, b = _pair(shared, tail=300)
+        getattr(_Scenarios, order)(cell, a, b)
+        return cell, a, b
+
+    def test_each_branch_restores_its_own_packed_page(self):
+        for order in ("sequential", "concurrent"):
+            for shared in MID_GROUP + ON_BOUNDARY:
+                with self.subTest(order=order, shared=shared):
+                    cell, a, b = self._branches(True, order, shared)
+                    store = _FileStore(self, GROUP // PAGE)
+                    store.write_tree(cell)
+                    for tokens in (a, b):
+                        keys, hit = store.query(tokens)
+                        # Restored up to the node end of the branch, a group
+                        # boundary past the divergence group.
+                        self.assertEqual(hit % GROUP, 0)
+                        self.assertGreater(hit, shared // GROUP * GROUP)
+                        self.assertEqual(store.wrong_groups(tokens, keys, hit), [])
+                    cell.drain_and_check(self)
+
+    def test_page_keys_alone_restore_the_other_branch(self):
+        """Before the fix: the same tree, keyed by the plain page chain, hands
+        the later branch the earlier branch's packed page."""
+        identity = lambda chain, group_pages: chain  # noqa: E731
+        with (
+            patch.object(unified_tree_core, "kpool_storage_keys", identity),
+            patch.object(hybrid_cache_controller, "kpool_storage_keys", identity),
+        ):
+            cell, a, b = self._branches(True, "sequential", MID_GROUP[0])
+            store = _FileStore(self, GROUP // PAGE)
+            store.write_tree(cell)
+            keys, hit = store.query(a)
+            self.assertEqual(store.wrong_groups(a, keys, hit), [])
+            keys, hit = store.query(b)
+            self.assertEqual(store.wrong_groups(b, keys, hit), [MID_GROUP[0] // GROUP])
+        cell.drain_and_check(self)
+
+    def test_partial_group_in_store_restores_to_the_group_floor(self):
+        cell, a, _ = self._branches(True, "sequential", MID_GROUP[0])
+        store = _FileStore(self, GROUP // PAGE)
+        store.write_tree(cell)
+        keys, hit = store.query(a, with_mamba=False)
+        self.assertEqual(hit, len(a) // GROUP * GROUP)
+        # Drop the last two pages of the last stored group: the KV pages run
+        # into the middle of that group, the restored prefix stops before it.
+        last = hit // PAGE
+        for key in keys[last - 2 : last]:
+            os.remove(
+                os.path.join(
+                    store.backend.file_path,
+                    f"{store.backend._get_component_key(key)}.bin",
+                )
+            )
+        _, hit2 = store.query(a, with_mamba=False)
+        self.assertEqual(hit2, hit - GROUP)
+        cell.drain_and_check(self)
+
+    def test_off_keys_and_query_are_the_page_chain(self):
+        """Flag off: node keys and the query's keys are the plain page chain,
+        and the restored length is not cut to groups."""
+        cell, a, b = self._branches(False, "sequential", MID_GROUP[0])
+        tree = cell.cache.tree_core
+        stack = list(tree.root_node.children.values())
+        while stack:
+            node = stack.pop()
+            stack.extend(node.children.values())
+            self.assertEqual(node.hash_value, compute_node_hash_values(node, PAGE))
+        store = _FileStore(self, 0)
+        store.write_tree(cell)
+        for tokens in (a, b):
+            keys, hit = store.query(tokens, with_mamba=False)
+            n = len(tokens) // PAGE * PAGE
+            chain = get_hash_str(RadixKey(array("q", tokens[:n])), None, page_size=PAGE)
+            self.assertGreater(hit, 0)
+            self.assertEqual(keys, chain[: hit // PAGE])
+        # A's node ends on its last page (no group cut): 64-token granularity.
+        self.assertEqual(store.query(a, with_mamba=False)[1], len(a) // PAGE * PAGE)
+        cell.drain_and_check(self)
+
+    def test_storage_guard(self):
+        """Storage under the flag: the file backend with the Mamba component
+        and without KV events; anything else is refused."""
+        server_args = ServerArgs(model_path="dummy", page_size=PAGE)
+        set_global_server_args_for_scheduler(server_args)
+        file_backend = HiCacheFile.__new__(HiCacheFile)
+        cases = [
+            ("file+mamba", file_backend, True, False, None),
+            ("other backend", object(), True, False, ValueError),
+            ("no mamba", file_backend, False, False, ValueError),
+            ("kv events", file_backend, True, True, ValueError),
+        ]
+        for name, backend, mamba, events, err in cases:
+            with self.subTest(name):
+                cache = UnifiedRadixCache.__new__(UnifiedRadixCache)
+                cache.tree_core = SimpleNamespace(
+                    branch_unit=GROUP,
+                    page_size=PAGE,
+                    enable_storage=False,
+                    kv_events=SimpleNamespace(enabled=events),
+                )
+                cache.cache_controller = SimpleNamespace(storage_backend=backend)
+                cache.is_mamba_enabled = mamba
+                if err is None:
+                    cache.enable_storage = True
+                    self.assertTrue(cache.tree_core.enable_storage)
+                else:
+                    with self.assertRaises(err):
+                        cache.enable_storage = True
+                    self.assertFalse(cache.tree_core.enable_storage)
+        cache = UnifiedRadixCache.__new__(UnifiedRadixCache)
+        cache.tree_core = SimpleNamespace(branch_unit=GROUP, page_size=PAGE)
+        with self.assertRaises(ValueError):
+            cache.init_cache_linker(object())
+
+
+class TestKpoolStorageKeys(unittest.TestCase):
+    def test_only_packed_pages_change_and_off_is_identity(self):
+        a = [5_000_000 + i for i in range(2 * GROUP)]
+        b = a[: GROUP + 2 * PAGE] + [9_000_000 + i for i in range(GROUP - 2 * PAGE)]
+        ca, cb = (get_hash_str(t, None, page_size=PAGE) for t in (a, b))
+        ka, kb = kpool_storage_keys(ca, KPOOL), kpool_storage_keys(cb, KPOOL)
+        self.assertEqual(kpool_storage_keys(ca, 0), ca)
+        for i in range(len(ca)):
+            if i % KPOOL:
+                self.assertEqual(ka[i], ca[i])
+            else:
+                self.assertNotIn(ka[i], ca)
+        # Same group tokens: same keys. Group 1 diverges in its third page:
+        # its first page shares the chain hash but not the packed key.
+        self.assertEqual(ka[0], kb[0])
+        self.assertEqual(ca[KPOOL], cb[KPOOL])
+        self.assertNotEqual(ka[KPOOL], kb[KPOOL])
 
 
 class TestBranchUnitFromModelConfig(unittest.TestCase):

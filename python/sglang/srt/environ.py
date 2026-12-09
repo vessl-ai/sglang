@@ -756,7 +756,9 @@ class Envs:
     # from a mid-group prefix, overwrites) the other's pooled keys. On: the
     # radix tree matches, splits and keeps prefixes only in whole groups, and
     # the Mamba checkpoint grid widens to whole groups so states land on them.
-    # Off keeps the page grid.
+    # With the file storage backend, each group's packed page is also stored
+    # under a key that covers the whole group, and storage restores whole
+    # groups only. Off keeps the page grid and the page keys.
     SGLANG_KPOOL_BRANCH_SAFE = EnvBool(False)
     SGLANG_HUGEPAGE_SIZE = EnvStr("")
 

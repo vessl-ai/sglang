@@ -35,6 +35,7 @@ from sglang.srt.mem_cache.buffer_mode.storage_existence_cache import (
 )
 from sglang.srt.mem_cache.common import RetractionBackup
 from sglang.srt.mem_cache.hicache_storage import (
+    HiCacheFile,
     PoolName,
     PoolTransfer,
     SidecarPoolSpec,
@@ -362,14 +363,34 @@ class UnifiedRadixCache(BasePrefixCache):
             )
 
     def _refuse_kpool_branch_safe_storage(self, what: str) -> None:
-        # Storage keys are per-page token hashes, so the packed page of two
-        # branches that diverge inside a group gets one key for two contents,
-        # and the prefetch path inserts page-aligned spans.
+        # Only the file backend is verified with packed-page keys
+        # (kpool_storage_keys) and whole-group prefetch.
         if self.branch_unit != self.page_size:
             raise ValueError(
-                f"SGLANG_KPOOL_BRANCH_SAFE does not support {what}: storage "
-                "keys a kpool packed page by its own page's tokens, which two "
-                "branches of one group share."
+                f"SGLANG_KPOOL_BRANCH_SAFE does not support {what}; only the "
+                "file storage backend keys kpool packed pages by their group."
+            )
+
+    def _check_kpool_branch_safe_storage(self) -> None:
+        """Storage under SGLANG_KPOOL_BRANCH_SAFE: the file backend only, with
+        the Mamba component (its all-or-nothing prefetch keeps a restored
+        prefix on a node end, a whole group) and without KV events (which
+        would set node page hashes without the packed-page keys)."""
+        if self.branch_unit == self.page_size:
+            return
+        backend = getattr(self.cache_controller, "storage_backend", None)
+        if not isinstance(backend, HiCacheFile):
+            self._refuse_kpool_branch_safe_storage(
+                f"the {type(backend).__name__} storage backend"
+            )
+        if not self.is_mamba_enabled:
+            raise ValueError(
+                "SGLANG_KPOOL_BRANCH_SAFE with storage needs the Mamba component."
+            )
+        if self.tree_core.kv_events.enabled:
+            raise ValueError(
+                "SGLANG_KPOOL_BRANCH_SAFE with storage does not support KV cache "
+                "events."
             )
 
     def init_cache_linker(self, cache_linker: UnifiedCacheLinker) -> None:
@@ -469,6 +490,11 @@ class UnifiedRadixCache(BasePrefixCache):
         # Tag HiCache enablement on the TreeCore.
         if self.cache_controller is not None:
             self.tree_core.set_hicache_enabled()
+            if self.branch_unit != self.page_size:
+                # SGLANG_KPOOL_BRANCH_SAFE: storage queries read whole groups.
+                self.cache_controller.kpool_group_pages = (
+                    self.branch_unit // self.page_size
+                )
             if self.supports_swa():
                 swa = self.components[ComponentType.SWA]
                 self.tree_core.has_swa_host_pool = swa._swa_kv_pool_host is not None
@@ -1726,7 +1752,7 @@ class UnifiedRadixCache(BasePrefixCache):
             extra_key=extra_key,
             is_bigram=self.tree_core.is_eagle,
             cache_salt=cache_salt,
-        ).page_aligned(self.page_size)
+        ).page_aligned(self.branch_unit)
         if len(prefetch_key) < self.prefetch_threshold:
             return 0
 
@@ -1746,7 +1772,7 @@ class UnifiedRadixCache(BasePrefixCache):
             storage_hit_count_tensor, torch.distributed.ReduceOp.MIN
         )
         storage_hit_count = storage_hit_count_tensor.item()
-        storage_hit_count -= storage_hit_count % self.page_size
+        storage_hit_count -= storage_hit_count % self.branch_unit
         return storage_hit_count
 
     def prefetch_from_storage(
@@ -1781,7 +1807,7 @@ class UnifiedRadixCache(BasePrefixCache):
             extra_key=extra_key,
             is_bigram=self.tree_core.is_eagle,
             cache_salt=cache_salt,
-        ).page_aligned(self.page_size)
+        ).page_aligned(self.branch_unit)
         prefetch_length = len(prefetch_key)
         stats = self._prefetch_outcome_stats
         if prefetch_length > 0:
@@ -2493,12 +2519,13 @@ class UnifiedRadixCache(BasePrefixCache):
                 self.evict_host(alloc_len)
                 host_indices = cc.mem_pool_host.alloc(alloc_len)
             if host_indices is None and not buffer_mode:
-                # Memory-pressure fallback: a shorter page-aligned prefix.
+                # Memory-pressure fallback: a shorter page-aligned prefix
+                # (whole kpool groups under SGLANG_KPOOL_BRANCH_SAFE).
                 # (Cache mode only — buffer mode parks for the full hit.)
                 available_size = cc.mem_pool_host.available_size()
                 alloc_len = min(
                     hit_tokens,
-                    available_size - (available_size % self.page_size),
+                    available_size - (available_size % self.branch_unit),
                 )
                 if alloc_len >= self.prefetch_threshold:
                     host_indices = cc.mem_pool_host.alloc(alloc_len)
@@ -3278,7 +3305,7 @@ class UnifiedRadixCache(BasePrefixCache):
     @enable_storage.setter
     def enable_storage(self, value) -> None:
         if value:
-            self._refuse_kpool_branch_safe_storage("a HiCache storage backend")
+            self._check_kpool_branch_safe_storage()
         self.tree_core.enable_storage = value
 
     @property

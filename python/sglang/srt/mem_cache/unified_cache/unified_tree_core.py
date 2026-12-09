@@ -80,6 +80,7 @@ from sglang.srt.mem_cache.unified_cache.unified_tree_core_interface import (
 from sglang.srt.mem_cache.utils import (
     compute_node_hash_values,
     get_eviction_strategy,
+    kpool_storage_keys,
     split_node_hash_value,
 )
 from sglang.srt.runtime_context import kpool_branch_unit
@@ -444,6 +445,15 @@ class UnifiedTreeCore(UnifiedTreeCoreInterface):
         keys) stay per page."""
         return self.kpool_branch_unit or self.page_size
 
+    def _storage_hash_values(self, node: UnifiedTreeNode) -> list[str]:
+        """A node's storage page keys: its hash chain, with the packed page of
+        each kpool group keyed by the whole group under
+        SGLANG_KPOOL_BRANCH_SAFE (``kpool_storage_keys``)."""
+        chain = compute_node_hash_values(node, self.page_size)
+        if not self.kpool_branch_unit:
+            return chain
+        return kpool_storage_keys(chain, self.kpool_branch_unit // self.page_size)
+
     # ==== Tree API ====
 
     def _session_lru_predicate(self, ct: ComponentType):
@@ -602,7 +612,7 @@ class UnifiedTreeCore(UnifiedTreeCoreInterface):
             node = stack.pop()
             # The root anchors every chain and is seeded with an empty hash list.
             if node is not self.root_node and node.hash_value is None:
-                node.hash_value = compute_node_hash_values(node, self.page_size)
+                node.hash_value = self._storage_hash_values(node)
                 filled += 1
             stack.extend(node.children.values())
         return filled
@@ -1253,7 +1263,7 @@ class UnifiedTreeCore(UnifiedTreeCoreInterface):
         parent.children[key.child_key(self.branch_unit)] = new_node
         self.component_evictable_size_[BASE_COMPONENT_TYPE] += len(value)
         if self.enable_storage or self.enable_external_cache_linker:
-            new_node.hash_value = compute_node_hash_values(new_node, self.page_size)
+            new_node.hash_value = self._storage_hash_values(new_node)
 
         self._update_evictable_leaf_sets(new_node)
         self._update_evictable_leaf_sets(parent)
