@@ -612,6 +612,39 @@ class TestKvInitialState(_EnvCase):
         cap.assert_not_called()
         ct.apply_kv_region_image(off)  # nothing captured, nothing applied
 
+    def test_verify_scratch_is_zeroed_before_the_region_image(self):
+        import torch
+
+        import sglang.srt.mem_cache.kv_region_image as kri
+
+        scratch = torch.ones(2, 3, dtype=torch.bfloat16)
+        conv = torch.ones(4)
+        pool = SimpleNamespace(
+            mamba_pool=SimpleNamespace(
+                mamba_cache=SimpleNamespace(intermediate_ssm=scratch, conv=[conv])
+            )
+        )
+        s = SimpleNamespace(req_to_token_pool=pool)
+        seen = []
+        with patch.object(
+            kri,
+            "capture_kv_region",
+            side_effect=lambda *a, **k: seen.append(scratch.abs().sum().item()),
+        ):
+            ct.capture_kv_region_image(s)
+        self.assertEqual(seen, [0.0])  # zero when the image is taken
+        self.assertEqual(conv.sum().item(), 4.0)  # other mamba state kept
+        # No mamba pool, or a pool without the scratch (ReplaySSM): nothing to do.
+        self.assertEqual(ct.zero_verify_scratch(SimpleNamespace()), 0)
+        none = SimpleNamespace(
+            req_to_token_pool=SimpleNamespace(
+                mamba_pool=SimpleNamespace(
+                    mamba_cache=SimpleNamespace(intermediate_ssm=None)
+                )
+            )
+        )
+        self.assertEqual(ct.zero_verify_scratch(none), 0)
+
 
 class TestCheckpointManagerAfterRestore(unittest.TestCase):
     def _manager(self, after_restore):

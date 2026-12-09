@@ -408,10 +408,37 @@ def capture_kv_region_image(scheduler: Scheduler) -> None:
     from sglang.srt.constants import GPU_MEMORY_TYPE_KV_CACHE
     from sglang.srt.mem_cache.kv_region_image import capture_kv_region
 
+    zero_verify_scratch(scheduler)
     scheduler.kv_region_image = capture_kv_region(
         GPU_MEMORY_TYPE_KV_CACHE,
         max_bytes=envs.SGLANG_CHECKPOINT_KV_REGION_IMAGE_MAX_MB.get() << 20,
     )
+
+
+def zero_verify_scratch(scheduler: Scheduler) -> int:
+    """Zero the mamba pool's target-verify intermediate SSM scratch before the
+    KV region image is taken; returns the bytes zeroed.
+
+    The scratch lives in the KV region, and CUDA graph capture of target_verify
+    fills rows 0..max_bs-1 of it on every mamba layer before any request is
+    served, so without this the image would hold most of the scratch (for
+    example rows 0..47 of 49 with max_bs 48, which can exceed the image cap).
+    Every verify writes the rows and steps that its commit then reads
+    (scatter_mamba_states_after_mtp_verify), so no byte of it carries from one
+    step to the next and zeros are as good as what capture left. The
+    conv-window scratch stays in the image: it is small."""
+    mamba_pool = getattr(
+        getattr(scheduler, "req_to_token_pool", None), "mamba_pool", None
+    )
+    scratch = getattr(
+        getattr(mamba_pool, "mamba_cache", None), "intermediate_ssm", None
+    )
+    if scratch is None:
+        return 0
+    scratch.zero_()
+    nbytes = scratch.numel() * scratch.element_size()
+    logger.info(f"KV region image: zeroed the verify SSM scratch, bytes={nbytes}")
+    return nbytes
 
 
 def before_kv_release(scheduler: Scheduler) -> None:
