@@ -2578,11 +2578,16 @@ def _prepare_on_startup(server_args: ServerArgs) -> bool:
     # pid; the engine prepares only with the last report, so no warmup request
     # can run after the KV cache is released.
     url = f"{server_args.url()}/checkpoint/prepare?startup_worker={os.getpid()}"
+    # The last worker's request returns only when the prepare is done.
+    timeout = envs.SGLANG_CHECKPOINT_PREPARE_ON_STARTUP_TIMEOUT_S.get()
     # Without warmup this runs before the server listens, so retry like warmup.
     for _ in range(120):
         try:
             res = requests.post(
-                url, headers=headers, timeout=60, verify=ssl_verify_of(server_args)
+                url,
+                headers=headers,
+                timeout=timeout,
+                verify=ssl_verify_of(server_args),
             )
         except requests.exceptions.ConnectionError:
             time.sleep(1)

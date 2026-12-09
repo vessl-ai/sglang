@@ -612,6 +612,39 @@ class TestKvInitialState(_EnvCase):
         cap.assert_not_called()
         ct.apply_kv_region_image(off)  # nothing captured, nothing applied
 
+    def test_verify_scratch_is_zeroed_before_the_region_image(self):
+        import torch
+
+        import sglang.srt.mem_cache.kv_region_image as kri
+
+        scratch = torch.ones(2, 3, dtype=torch.bfloat16)
+        conv = torch.ones(4)
+        pool = SimpleNamespace(
+            mamba_pool=SimpleNamespace(
+                mamba_cache=SimpleNamespace(intermediate_ssm=scratch, conv=[conv])
+            )
+        )
+        s = SimpleNamespace(req_to_token_pool=pool)
+        seen = []
+        with patch.object(
+            kri,
+            "capture_kv_region",
+            side_effect=lambda *a, **k: seen.append(scratch.abs().sum().item()),
+        ):
+            ct.capture_kv_region_image(s)
+        self.assertEqual(seen, [0.0])  # zero when the image is taken
+        self.assertEqual(conv.sum().item(), 4.0)  # other mamba state kept
+        # No mamba pool, or a pool without the scratch (ReplaySSM): nothing to do.
+        self.assertEqual(ct.zero_verify_scratch(SimpleNamespace()), 0)
+        none = SimpleNamespace(
+            req_to_token_pool=SimpleNamespace(
+                mamba_pool=SimpleNamespace(
+                    mamba_cache=SimpleNamespace(intermediate_ssm=None)
+                )
+            )
+        )
+        self.assertEqual(ct.zero_verify_scratch(none), 0)
+
 
 class TestCheckpointManagerAfterRestore(unittest.TestCase):
     def _manager(self, after_restore):
@@ -1001,6 +1034,38 @@ class TestHttpStartupPrepare(unittest.TestCase):
 
     def test_refusal_fails_the_boot(self):
         self.assertFalse(self._run((400, {"state": "running"}), []))
+
+    def test_prepare_request_timeout_comes_from_the_env(self):
+        import sglang.srt.entrypoints.http_server as hs
+
+        name = "SGLANG_CHECKPOINT_PREPARE_ON_STARTUP_TIMEOUT_S"
+        for value, expected in ((None, 60), ("1800", 1800)):
+            with self.subTest(value=value), patch.dict(os.environ):
+                os.environ.pop(name, None)
+                if value is not None:
+                    os.environ[name] = value
+                with patch.object(hs.requests, "post") as post:
+                    post.return_value = SimpleNamespace(
+                        status_code=200,
+                        json=lambda: {"state": "preparing"},
+                        text="",
+                    )
+                    with (
+                        patch.object(hs, "ssl_verify_of", return_value=True),
+                        patch.object(
+                            hs,
+                            "get_serving",
+                            return_value=SimpleNamespace(
+                                admin_api_key=None, api_key=None
+                            ),
+                        ),
+                    ):
+                        self.assertTrue(
+                            hs._prepare_on_startup(
+                                SimpleNamespace(url=lambda: "http://127.0.0.1:1")
+                            )
+                        )
+                self.assertEqual(post.call_args.kwargs["timeout"], expected)
 
 
 class TestSchedulerRefusesRequestsDuringAbortPrepare(unittest.TestCase):

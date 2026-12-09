@@ -23,7 +23,12 @@ Prepare (``before_release``, before the KV cache is released):
 
 Restore (``/checkpoint/restore``, before the L3 client is attached):
 
-4. The pages are faulted in again in this process, several threads at once
+4. A buffer of the private THP mapping
+   (``SGLANG_HICACHE_HOST_PARALLEL_ALLOC_THREADS``) first gets
+   ``MADV_DONTFORK`` and ``MADV_HUGEPAGE`` on its whole mapping again: the
+   populate only takes huge pages with the second, and the restored process
+   is not assumed to have kept either. A shared buffer gets neither. Then
+   the pages are faulted in again in this process, several threads at once
    (``MADV_POPULATE_WRITE``). A restore step outside the process may fault
    the same pages in while the GPU state is restored; when the sampled
    residency shows them already present, this step is skipped.
@@ -55,6 +60,9 @@ from sglang.srt.mem_cache.pool_host.common import (
     _CUDA_HOST_REGISTERED_RANGES_ATTR,
     make_kernel_ptr_table,
 )
+from sglang.srt.mem_cache.storage.mmap.mmap_allocator import (
+    PRIVATE_THP_MAPPING_ATTR,
+)
 
 if TYPE_CHECKING:
     from sglang.srt.managers.scheduler import Scheduler
@@ -63,6 +71,8 @@ logger = logging.getLogger(__name__)
 
 MADV_DONTNEED = 4
 MADV_REMOVE = 9
+MADV_DONTFORK = 10
+MADV_HUGEPAGE = 14
 MADV_POPULATE_WRITE = 23
 PAGE = os.sysconf("SC_PAGE_SIZE") if hasattr(os, "sysconf") else 4096
 # A populate or register task covers at most this many bytes.
@@ -397,6 +407,42 @@ def _parallel(tasks: list[Callable[[], Any]], threads: int, device) -> list:
         return list(pool.map(run, tasks))
 
 
+def _advise_private_thp(released: ReleasedHostPool) -> None:
+    """Before the populate, repeat the madvise flags of the allocation on every
+    buffer of the private THP mapping (mmap_allocator), over the same whole
+    mapping. MADV_DONTFORK is what makes pinning a private mapping safe, so
+    its failure fails the restore; MADV_HUGEPAGE only costs speed, as at boot.
+    Shared buffers, and private ones of any other allocator, are left alone."""
+    ops = get_ops()
+    tic = time.perf_counter()
+    advised, nbytes, errors = 0, 0, []
+    for buf in released.buffers:
+        mapping = getattr(buf.tensor, PRIVATE_THP_MAPPING_ATTR, None)
+        if buf.kind != "private_anon" or mapping is None:
+            continue
+        addr, length = mapping
+        err = ops.madvise(addr, length, MADV_DONTFORK)
+        if err:
+            raise RuntimeError(
+                f"madvise({addr:#x}, {length}, MADV_DONTFORK) failed before the "
+                f"host pool populate: {os.strerror(err)}"
+            )
+        err = ops.madvise(addr, length, MADV_HUGEPAGE)
+        if err:
+            errors.append(err)
+        advised += 1
+        nbytes += length
+    if advised:
+        _log(
+            "restore",
+            "host_pool_advise",
+            time.perf_counter() - tic,
+            buffers=advised,
+            bytes=nbytes,
+            hugepage_errno=",".join(sorted({os.strerror(e) for e in errors})) or "-",
+        )
+
+
 def restore_host_pool(scheduler: Scheduler) -> None:
     """Restore side; see the module docstring. A no-op when nothing was
     released. Raises (the restore then fails) on any registration failure or a
@@ -409,6 +455,7 @@ def restore_host_pool(scheduler: Scheduler) -> None:
     ops = get_ops()
     threads = max(1, envs.SGLANG_CHECKPOINT_HOST_POOL_THREADS.get())
     device = ops.current_device()
+    _advise_private_thp(released)
 
     tic = time.perf_counter()
     before = [ops.resident_fraction(b.start, b.nbytes) for b in released.buffers]
