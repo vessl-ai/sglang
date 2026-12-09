@@ -745,6 +745,10 @@ class Envs:
     # the KV + MAMBA stack, whose host and storage hits restore KV without its
     # index-K, so the indexer then reads whatever the device slots last held.
     SGLANG_HICACHE_MAMBA_DSA_INDEXER = EnvBool(False)
+    # Load DSA index-K from host to the device with the JIT HiCache kernel
+    # the KV host pool uses, instead of the slower AOT per-layer kernel.
+    # 0: the AOT kernel, as before.
+    SGLANG_HICACHE_DSA_INDEXER_JIT_LOAD = EnvBool(True)
     # DSA models whose index keys are kpool-compressed (GLM-5.3-Flash: kpool 4)
     # keep the pooled keys of a whole page x kpool token group in the group's
     # first page. A radix prefix shared page by page lets two branches that

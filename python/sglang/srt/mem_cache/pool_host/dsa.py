@@ -2,7 +2,7 @@ from __future__ import annotations
 
 import logging
 import threading
-from typing import TYPE_CHECKING
+from typing import TYPE_CHECKING, Optional
 
 if TYPE_CHECKING:
     from sglang.srt.mem_cache.pool_host.mla import MLATokenToKVPoolHost
@@ -10,11 +10,16 @@ if TYPE_CHECKING:
 import torch
 
 from sglang.kernels.ops.kvcache.hicache import (
+    can_use_hicache_jit_kernel,
     can_use_write_back_jit_kernel,
 )
 from sglang.kernels.ops.kvcache.hicache import (
     transfer_hicache_all_layer_mla_staged_lf_pf as jit_transfer_hicache_all_layer_mla_staged_lf_pf,
 )
+from sglang.kernels.ops.kvcache.hicache import (
+    transfer_hicache_one_layer_mla as jit_transfer_hicache_one_layer_mla,
+)
+from sglang.srt.environ import envs
 from sglang.srt.mem_cache.memory_pool import DSATokenToKVPool
 from sglang.srt.mem_cache.pool_host.base import (
     _WRITE_BACK_STAGING_PAGE_CHUNK,
@@ -45,11 +50,22 @@ if _is_cuda or _is_hip:
 
 logger = logging.getLogger(__name__)
 
+# The JIT HiCache kernel copies an element of up to 512 bytes with 16-byte
+# loads, all issued before the stores (its unroll-4 shape, the one the KV
+# pool's 512-byte elements run in).
+_JIT_LOAD_MAX_ELEMENT_BYTES = 512
+_JIT_LOAD_ELEMENT_STEP_BYTES = 128
+# Its 16-byte vector loads and stores need 16-byte aligned addresses.
+_JIT_LOAD_ALIGN_BYTES = 16
+
 
 class DSAIndexerPoolHost(HostKVCache):
     """Host-side DSA index buffers only. Slot layout matches the anchor MLA host pool."""
 
     device_pool: DSATokenToKVPool
+    # Element size (bytes) of the JIT host->device load; None: the AOT kernel.
+    jit_load_element_size: Optional[int] = None
+    _jit_load_parts: Optional[torch.Tensor] = None
 
     def __init__(
         self,
@@ -121,6 +137,7 @@ class DSAIndexerPoolHost(HostKVCache):
             )
         self.init_kv_buffer()
         self.can_use_jit = False
+        self.jit_load_element_size = self._init_jit_load()
         self.can_use_write_back_jit = False
         self._init_write_back_staging_buffers()
         self.lock = threading.RLock()
@@ -200,6 +217,110 @@ class DSAIndexerPoolHost(HostKVCache):
             device=self.device_pool.device,
         )
 
+    @staticmethod
+    def _jit_load_element_bytes(page_bytes: int) -> Optional[int]:
+        """The largest element the JIT kernel copies with 16-byte loads that
+        divides one layer's page, or None."""
+        for element in range(
+            _JIT_LOAD_MAX_ELEMENT_BYTES, 0, -_JIT_LOAD_ELEMENT_STEP_BYTES
+        ):
+            if page_bytes % element == 0:
+                return element
+        return None
+
+    def _init_jit_load(self) -> Optional[int]:
+        """Element size (bytes) for loading index-K to the device with the
+        JIT HiCache kernel, or None to keep the AOT per-layer kernel.
+
+        The AOT kernel moves 8 bytes per thread per host round trip (load,
+        then store), which made index-K, a quarter of KV's bytes, take as
+        long as KV in a host-to-device load-back. The JIT kernel, which the
+        KV host pool uses, issues all loads of an element before its stores.
+        It takes elements of a multiple of 128 bytes, so one layer's page
+        (64 x 132 bytes for DSA) is copied as equal elements (22 x 384).
+        """
+        if not (_is_cuda or _is_hip):
+            return None
+        if not envs.SGLANG_HICACHE_DSA_INDEXER_JIT_LOAD.get():
+            return None
+        if self.layout not in ("layer_first", "page_first"):
+            return None
+        page_bytes = self.indexer_page_stride_size * self.indexer_dtype.itemsize
+        element = self._jit_load_element_bytes(page_bytes)
+        misaligned = None if element is None else self._jit_load_misaligned_buffer()
+        if misaligned is not None:
+            logger.warning(
+                "DSA indexer host->device load falls back to the AOT kernel: "
+                "%s does not start on a %d-byte boundary.",
+                misaligned,
+                _JIT_LOAD_ALIGN_BYTES,
+            )
+            return None
+        if element is None or not can_use_hicache_jit_kernel(element_size=element):
+            logger.warning(
+                "DSA indexer host->device load falls back to the AOT kernel "
+                "(page of %d bytes, element %s).",
+                page_bytes,
+                element,
+            )
+            return None
+        logger.info(
+            "DSA indexer host->device load uses the JIT HiCache kernel: "
+            "%d-byte elements, %d per page and layer (layout=%s).",
+            element,
+            page_bytes // element,
+            self.layout,
+        )
+        return element
+
+    def _jit_load_misaligned_buffer(self) -> Optional[str]:
+        """The first index buffer, host or device, whose start the JIT kernel
+        cannot address with aligned vector accesses, or None. Element offsets
+        are multiples of 128 bytes from the start (the page and layer strides
+        are multiples of the element), so the starts are all that matter."""
+        if self.index_k_with_scale_buffer.data_ptr() % _JIT_LOAD_ALIGN_BYTES:
+            return "the host index buffer"
+        for i, buffer in enumerate(self.packed_device_index_buffers):
+            if buffer.numel() and buffer.data_ptr() % _JIT_LOAD_ALIGN_BYTES:
+                return f"device index buffer {i}"
+        return None
+
+    def _jit_load_per_layer(
+        self,
+        device_pool,
+        host_page_indices,
+        device_page_indices,
+        host_layer_id: int,
+        device_layer_id: int,
+    ) -> None:
+        """Copy one layer's pages host->device as ``jit_load_element_size``
+        byte elements: element k of page p is element ``p * n + k`` of the
+        device layer buffer, and of the host buffer counted from its start
+        (page_first: pages hold ``layer_num`` layers of n elements each)."""
+        element = self.jit_load_element_size
+        itemsize = self.indexer_dtype.itemsize
+        per_page = self.indexer_page_stride_size * itemsize // element
+        parts = self._jit_load_parts
+        if parts is None or parts.device != device_page_indices.device:
+            parts = torch.arange(
+                per_page, dtype=torch.int64, device=device_page_indices.device
+            )
+            self._jit_load_parts = parts
+        if self.layout == "layer_first":
+            src = self.index_k_with_scale_buffer[host_layer_id]
+            src_first = host_page_indices * per_page
+        else:
+            src = self.index_k_with_scale_buffer
+            src_first = (host_page_indices * self.layer_num + host_layer_id) * per_page
+        dst_first = device_page_indices * per_page
+        jit_transfer_hicache_one_layer_mla(
+            cache_dst=device_pool.index_k_with_scale_buffer[device_layer_id],
+            cache_src=src,
+            indices_dst=(dst_first.unsqueeze(1) + parts).reshape(-1),
+            indices_src=(src_first.unsqueeze(1) + parts).reshape(-1),
+            element_dim=element // itemsize,
+        )
+
     def get_hybrid_pool_buffer(self):
         return [self.index_k_with_scale_buffer]
 
@@ -238,7 +359,15 @@ class DSAIndexerPoolHost(HostKVCache):
             host_indices, device_indices
         )
         use_kernel = io_backend == "kernel" and self.indexer_page_stride_size % 8 == 0
-        if use_kernel:
+        if io_backend == "kernel" and self.jit_load_element_size is not None:
+            self._jit_load_per_layer(
+                device_pool,
+                host_page_indices,
+                device_page_indices,
+                host_layer_id,
+                device_layer_id,
+            )
+        elif use_kernel:
             if self.layout == "layer_first":
                 transfer_kv_per_layer_mla(
                     src=self.index_k_with_scale_buffer[host_layer_id],
