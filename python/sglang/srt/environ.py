@@ -740,6 +740,11 @@ class Envs:
     # Disable with SGLANG_HICACHE_NIXL_USE_DIRECT_IO=0 or via the
     # "use_direct_io": false key in --hicache-storage-backend-extra-config.
     SGLANG_HICACHE_NIXL_USE_DIRECT_IO = EnvBool(True)
+    # Hybrid Mamba + DSA models (e.g. GLM-5.3-Flash): keep the DSA index-K in
+    # the HiCache host stack and storage next to KV (upstream #40915). Off keeps
+    # the KV + MAMBA stack, whose host and storage hits restore KV without its
+    # index-K, so the indexer then reads whatever the device slots last held.
+    SGLANG_HICACHE_MAMBA_DSA_INDEXER = EnvBool(False)
     SGLANG_HUGEPAGE_SIZE = EnvStr("")
 
     # ===================================================================
