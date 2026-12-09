@@ -52,6 +52,9 @@ _MADV_HUGEPAGE = getattr(mmap, "MADV_HUGEPAGE", 14)
 _PROT_RW = mmap.PROT_READ | mmap.PROT_WRITE
 # Prefault chunks are THP-aligned so no huge page straddles two threads.
 _THP_SIZE = 2 * 1024 * 1024
+# Set on a tensor of the private THP mapping: its (address, bytes), for the
+# checkpoint restore to repeat the mapping's madvise flags on.
+PRIVATE_THP_MAPPING_ATTR = "_sglang_private_thp_mapping"
 
 
 @functools.cache
@@ -219,9 +222,11 @@ def alloc_mmap(dims: tuple, dtype: torch.dtype) -> torch.Tensor:
     if num_threads > 0:
         try:
             mm = _mmap_private_parallel_prefaulted(alloc_bytes, num_threads)
-            return torch.frombuffer(mm, dtype=dtype, count=math.prod(dims)).reshape(
+            tensor = torch.frombuffer(mm, dtype=dtype, count=math.prod(dims)).reshape(
                 dims
             )
+            setattr(tensor, PRIVATE_THP_MAPPING_ATTR, (tensor.data_ptr(), alloc_bytes))
+            return tensor
         except OSError as e:
             logger.error(
                 "Parallel private host allocation failed (%s); falling back to the "

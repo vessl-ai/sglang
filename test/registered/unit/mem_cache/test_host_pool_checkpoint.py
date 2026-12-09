@@ -6,11 +6,15 @@ GPU-free: a fake allocator stands in for the pages and the CUDA registration.
 It keeps one residency bit per page and the set of registered (pointer, size)
 ranges, and fails the way cudart does on a double register or unregister.
 The real madvise/mincore/memfd behaviour is not covered by this suite; it
-needs Linux.
+needs Linux. The one exception is TestPrivateThpOnTheKernel (Linux only): the
+private THP mapping released and restored with the real madvise and mincore.
 """
 
 import contextlib
+import ctypes
+import mmap
 import os
+import sys
 import threading
 import unittest
 from types import SimpleNamespace
@@ -31,6 +35,10 @@ from sglang.srt.mem_cache.pool_host.common import (
 )
 from sglang.srt.mem_cache.pool_host.common import (
     make_kernel_ptr_table,
+)
+from sglang.srt.mem_cache.storage.mmap import alloc_mmap
+from sglang.srt.mem_cache.storage.mmap.mmap_allocator import (
+    PRIVATE_THP_MAPPING_ATTR as PRIVATE_THP,
 )
 from sglang.test.ci.ci_register import register_cpu_ci
 
@@ -64,6 +72,7 @@ _ENVS = (
     "SGLANG_CHECKPOINT_RESTORE_KV_FILL",
     "SGLANG_CHECKPOINT_LOG_KV_REGIONS",
     "SGLANG_CHECKPOINT_KV_REGION_IMAGE",
+    "SGLANG_HICACHE_HOST_PARALLEL_ALLOC_THREADS",
 )
 
 
@@ -415,6 +424,233 @@ class TestRestoreFailures(_Case):
             hp.restore_host_pool(s)
         self.assertEqual(len(self.ops.registered), 7)
         self.assertIn("errno=Invalid argument", logs.output[0])
+
+
+class TestPrivateThpRestore(_Case):
+    """A buffer of the private THP mapping (SGLANG_HICACHE_HOST_PARALLEL_ALLOC_THREADS)
+    gets MADV_DONTFORK and MADV_HUGEPAGE again before the restore populates it."""
+
+    _FLAGS = (hp.MADV_DONTFORK, hp.MADV_HUGEPAGE)
+
+    @staticmethod
+    def mark(t: torch.Tensor) -> tuple[int, int]:
+        """What alloc_mmap's private path leaves on its tensor: the mapping, from
+        the first byte to the page-rounded end."""
+        mapping = (t.data_ptr(), (t.nbytes + PAGE - 1) // PAGE * PAGE)
+        setattr(t, PRIVATE_THP, mapping)
+        return mapping
+
+    def released(self, pools):
+        s = FakeScheduler(pools)
+        boot = dict(self.ops.registered)
+        hp.release_host_pool(s)
+        self.ops.calls.clear()
+        return s, boot
+
+    def restore(self, s):
+        with self.assertLogs(hp.logger, level="INFO") as logs:
+            hp.restore_host_pool(s)
+        return [l for l in logs.output if "phase=" in l]
+
+    def test_whole_mapping_is_advised_before_any_populate(self):
+        # A ragged size: the buffer ends 100 bytes into its fifth page.
+        private = FakePool(self.ops, "kv", 2, 4 * PAGE + 100, kind="private_anon")
+        shared = FakePool(self.ops, "index", 1, 4 * PAGE)
+        mappings = [self.mark(t) for t in private.kv_buffer]
+        s, boot = self.released([private, shared])
+        spans = {b.start: b.nbytes for b in s.released_host_pool.buffers}
+
+        lines = self.restore(s)
+        madvise = [c[1:] for c in self.ops.calls if c[0] == "madvise"]
+        # First both flags on each private mapping, all five pages of it ...
+        self.assertEqual(
+            madvise[:4],
+            [(a, n, flag) for a, n in mappings for flag in self._FLAGS],
+        )
+        self.assertTrue(all(n == 5 * PAGE for _, n in mappings))
+        # ... then only populates, of the four whole pages that were returned;
+        # the shared buffer is populated and gets no flag.
+        self.assertEqual({c[2] for c in madvise[4:]}, {hp.MADV_POPULATE_WRITE})
+        self.assertEqual({c[0]: c[1] for c in madvise[4:]}, spans)
+        self.assertTrue(all(n == 4 * PAGE for n in spans.values()))
+        self.assertIn("phase=host_pool_advise", lines[0])
+        self.assertIn(f"buffers=2 bytes={2 * 5 * PAGE} hugepage_errno=-", lines[0])
+        self.assertIn("phase=host_pool_populate", lines[1])
+        self.assertEqual(self.ops.registered, boot)
+
+    def test_other_buffers_get_no_flag_and_no_log_line(self):
+        # A private buffer of another allocator (no mark), and a shared buffer
+        # even if it carried the mark: the restore is what it was.
+        private = FakePool(self.ops, "kv", 2, 4 * PAGE, kind="private_anon")
+        shared = FakePool(self.ops, "index", 1, 4 * PAGE)
+        self.mark(shared.kv_buffer[0])
+        s, boot = self.released([private, shared])
+        lines = self.restore(s)
+        advice = {c[3] for c in self.ops.calls if c[0] == "madvise"}
+        self.assertEqual(advice, {hp.MADV_POPULATE_WRITE})
+        self.assertIn("phase=host_pool_populate", lines[0])
+        self.assertEqual(self.ops.registered, boot)
+
+    def test_dontfork_failure_fails_the_restore_before_the_populate(self):
+        private = FakePool(self.ops, "kv", 1, 4 * PAGE, kind="private_anon")
+        self.mark(private.kv_buffer[0])
+        s, _ = self.released([private])
+        self.ops.fail_madvise[hp.MADV_DONTFORK] = 12
+        with self.assertRaisesRegex(RuntimeError, "MADV_DONTFORK"):
+            hp.restore_host_pool(s)
+        self.assertEqual(
+            [c[3] for c in self.ops.calls if c[0] == "madvise"], [hp.MADV_DONTFORK]
+        )
+        self.assertEqual(self.ops.registered, {})
+        self.assertIsNotNone(s.released_host_pool)
+
+    def test_hugepage_failure_only_costs_speed(self):
+        private = FakePool(self.ops, "kv", 1, 4 * PAGE, kind="private_anon")
+        self.mark(private.kv_buffer[0])
+        s, boot = self.released([private])
+        self.ops.fail_madvise[hp.MADV_HUGEPAGE] = 22  # EINVAL: a kernel without THP
+        lines = self.restore(s)
+        self.assertIn("hugepage_errno=Invalid argument", lines[0])
+        self.assertEqual(self.ops.registered, boot)
+
+
+class _KernelOps(hp.HostOps):
+    """The real madvise, mincore and /proc/self/maps; only CUDA is faked."""
+
+    def __init__(self):
+        super().__init__()
+        self.registered = {}
+
+    def cuda_register(self, ptr, size):
+        self.registered[ptr] = size
+        return 0
+
+    def cuda_unregister(self, ptr):
+        del self.registered[ptr]
+        return 0
+
+    def synchronize(self):
+        pass
+
+    def current_device(self):
+        return None
+
+    def set_device(self, device):
+        pass
+
+
+@unittest.skipUnless(sys.platform.startswith("linux"), "madvise, mincore, /proc")
+class TestPrivateThpOnTheKernel(_Case):
+    """The release (MADV_DONTNEED, sampled residency) and the restore (flags,
+    MADV_POPULATE_WRITE) on a real private mapping with MADV_HUGEPAGE, whose
+    ends are not on 2 MiB boundaries."""
+
+    THP = 2 * 1024 * 1024
+    MADV_DOFORK = 11
+    MADV_NOHUGEPAGE = 15
+
+    def setUp(self):
+        super().setUp()
+        self.ops = _KernelOps()
+        hp.set_ops(self.ops)
+        self.libc = ctypes.CDLL(None, use_errno=True)
+        self.libc.madvise.argtypes = (ctypes.c_void_p, ctypes.c_size_t, ctypes.c_int)
+        self.libc.mincore.argtypes = (
+            ctypes.c_void_p,
+            ctypes.c_size_t,
+            ctypes.POINTER(ctypes.c_ubyte),
+        )
+
+    def resident(self, addr: int, length: int) -> list[int]:
+        vec = (ctypes.c_ubyte * (length // PAGE))()
+        self.assertEqual(self.libc.mincore(addr, length, vec), 0)
+        return [v & 1 for v in vec]
+
+    def vm_flags(self, addr: int) -> set:
+        inside = False
+        with open("/proc/self/smaps") as f:
+            for line in f:
+                head = line.split(None, 1)[0]
+                if "-" in head and not head.endswith(":"):
+                    lo, hi = (int(x, 16) for x in head.split("-"))
+                    inside = lo <= addr < hi
+                elif inside and head == "VmFlags:":
+                    return set(line.split()[1:])
+        self.fail(f"no mapping at {addr:#x}")
+
+    def cycle(self, t: torch.Tensor):
+        """Release and restore `t`; in between, drop the two flags as a restored
+        process that did not keep them would have. Returns the released span."""
+        mapping, length = getattr(t, PRIVATE_THP)
+        setattr(t, ATTR, [(t.data_ptr(), t.nbytes)])
+        self.ops.registered[t.data_ptr()] = t.nbytes
+        pool = SimpleNamespace(pool_name="kv", pin_memory=True, kv_buffer=t)
+        s = FakeScheduler([pool])
+        t.fill_(7)
+
+        released = hp.release_host_pool(s)
+        (buf,) = released.buffers
+        self.assertEqual(buf.kind, "private_anon")
+        self.assertEqual(self.ops.registered, {})
+        # Every whole page of the buffer is gone, huge or not.
+        self.assertEqual(sum(self.resident(buf.start, buf.nbytes)), 0)
+
+        self.assertEqual(self.libc.madvise(mapping, length, self.MADV_DOFORK), 0)
+        thp = self.libc.madvise(mapping, length, self.MADV_NOHUGEPAGE) == 0
+        self.assertNotIn("dc", self.vm_flags(mapping))
+
+        with self.assertLogs(hp.logger, level="INFO") as logs:
+            hp.restore_host_pool(s)
+        self.assertEqual(
+            self.resident(buf.start, buf.nbytes), [1] * (buf.nbytes // PAGE)
+        )
+        flags = self.vm_flags(mapping)
+        self.assertIn("dc", flags)
+        if thp:  # a kernel with THP: the advice is back on the mapping
+            self.assertIn("hugepage_errno=-", logs.output[0])
+            self.assertIn("hg", flags)
+            self.assertNotIn("nh", flags)
+        self.assertEqual(self.ops.registered, {t.data_ptr(): t.nbytes})
+        self.assertEqual(getattr(t, ATTR), [(t.data_ptr(), t.nbytes)])
+        # The returned pages come back as zeros; a partial page at either end
+        # was never returned and keeps its bytes.
+        flat = t.view(-1)
+        lo, hi = buf.start - t.data_ptr(), buf.end - t.data_ptr()
+        self.assertEqual(int(flat[lo:hi].count_nonzero()), 0)
+        self.assertTrue(bool((flat[:lo] == 7).all()) and bool((flat[hi:] == 7).all()))
+        return buf
+
+    def test_allocator_buffer_with_a_ragged_end(self):
+        nbytes = 3 * self.THP + 3 * PAGE + 100
+        os.environ["SGLANG_HICACHE_HOST_PARALLEL_ALLOC_THREADS"] = "2"
+        t = alloc_mmap((nbytes,), torch.uint8)
+        mapping, length = getattr(t, PRIVATE_THP)
+        self.assertEqual((mapping, length), (t.data_ptr(), nbytes - 100 + PAGE))
+        self.assertLessEqual({"dc", "hg"} - self.vm_flags(mapping), {"hg"})
+        buf = self.cycle(t)
+        # The last page holds 100 bytes of the buffer: it is not released.
+        self.assertEqual((buf.start, buf.end), (mapping, mapping + length - PAGE))
+
+    def test_buffer_inside_a_mapping_off_the_huge_page_boundaries(self):
+        # Five huge pages' worth of private memory; the buffer starts one page
+        # after a 2 MiB boundary and ends two pages and 100 bytes after another.
+        mm = mmap.mmap(-1, 5 * self.THP, flags=mmap.MAP_PRIVATE | mmap.MAP_ANONYMOUS)
+        whole = torch.frombuffer(mm, dtype=torch.uint8)
+        base = whole.data_ptr()
+        self.libc.madvise(base, len(mm), hp.MADV_HUGEPAGE)
+        whole.fill_(0x5A)
+        off = (-base) % self.THP + PAGE
+        nbytes = 2 * self.THP + PAGE + 100
+        t = whole[off : off + nbytes]
+        setattr(t, PRIVATE_THP, (base + off, nbytes - 100 + PAGE))
+        buf = self.cycle(t)
+        self.assertEqual((buf.start, buf.end), (base + off, base + off + nbytes - 100))
+        self.assertTrue((buf.start % self.THP) and (buf.end % self.THP))
+        # The neighbours in the same mapping, and in the same huge pages, are
+        # still there with their bytes.
+        self.assertTrue(bool((whole[:off] == 0x5A).all()))
+        self.assertTrue(bool((whole[off + nbytes :] == 0x5A).all()))
+        self.assertEqual(self.resident(base, off), [1] * (off // PAGE))
 
 
 class TestValidation(_Case):

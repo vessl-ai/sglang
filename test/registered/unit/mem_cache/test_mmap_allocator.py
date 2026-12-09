@@ -16,7 +16,7 @@ import unittest.mock
 import torch
 
 from sglang.srt.mem_cache.pool_host.common import ShmHostTensorAllocator
-from sglang.srt.mem_cache.storage.mmap import alloc_mmap, alloc_shm
+from sglang.srt.mem_cache.storage.mmap import alloc_mmap, alloc_shm, mmap_allocator
 from sglang.srt.mem_cache.storage.mmap.mmap_allocator import (
     _mmap_prefaulted,
     _mmap_private_parallel_prefaulted,
@@ -204,6 +204,35 @@ class TestMmapAllocator(unittest.TestCase):
         ):
             tensor = alloc_mmap((2, 1024), torch.uint8)
         self.assertEqual(tensor.shape, (2, 1024))
+
+    def test_alloc_mmap_private_path_marks_its_whole_mapping(self):
+        """The checkpoint restore repeats the madvise flags on what this names:
+        the mapping from its first byte to its page-rounded end. A tensor of
+        the shared fallback carries no mark."""
+        page = mmap.PAGESIZE
+        attr = mmap_allocator.PRIVATE_THP_MAPPING_ATTR
+        name = "SGLANG_HICACHE_HOST_PARALLEL_ALLOC_THREADS"
+        for failing in (False, True):
+            mm = mmap.mmap(-1, 2 * page)
+            with (
+                self.subTest(private_path_fails=failing),
+                unittest.mock.patch.dict(os.environ, {name: "4"}),
+                unittest.mock.patch.object(
+                    mmap_allocator,
+                    "_mmap_private_parallel_prefaulted",
+                    side_effect=OSError("boom") if failing else None,
+                    return_value=mm,
+                ),
+                unittest.mock.patch.object(
+                    mmap_allocator, "_mmap_prefaulted", return_value=mm
+                ),
+            ):
+                # A ragged size: the mapping is rounded up to whole pages.
+                tensor = alloc_mmap((page + 100,), torch.uint8)
+            if failing:
+                self.assertFalse(hasattr(tensor, attr))
+            else:
+                self.assertEqual(getattr(tensor, attr), (tensor.data_ptr(), 2 * page))
 
     def test_alloc_shm_hugepage_warning(self):
         from sglang.srt.environ import envs
