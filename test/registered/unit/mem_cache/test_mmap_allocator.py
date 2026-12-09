@@ -14,9 +14,22 @@ import unittest.mock
 
 import torch
 
+from sglang.srt.mem_cache.pool_host import common as host_common
 from sglang.srt.mem_cache.pool_host.common import ShmHostTensorAllocator
-from sglang.srt.mem_cache.storage.mmap import alloc_mmap, alloc_shm
+from sglang.srt.mem_cache.storage.mmap import alloc_mmap, alloc_shm, mmap_allocator
 from sglang.srt.mem_cache.storage.mmap.mmap_allocator import _mmap_prefaulted
+
+_ALLOCATOR = "sglang.srt.mem_cache.storage.mmap.mmap_allocator"
+
+
+class _NoPopulateMmap(mmap.mmap):
+    """An mmap whose madvise only records its calls (no MADV_POPULATE_WRITE
+    outside Linux)."""
+
+    calls = []
+
+    def madvise(self, *args):
+        type(self).calls.append(args)
 
 
 class TestMmapAllocator(unittest.TestCase):
@@ -95,6 +108,75 @@ class TestMmapAllocator(unittest.TestCase):
                 self._assert_resident(mm, alloc_bytes)
             finally:
                 mm.close()
+
+    def test_timed_keeps_the_single_madvise_and_logs(self):
+        from sglang.srt.environ import envs
+
+        alloc_bytes = 8 * mmap.PAGESIZE
+        flags = mmap.MAP_SHARED | mmap.MAP_ANONYMOUS
+        _NoPopulateMmap.calls = []
+        with (
+            envs.SGLANG_CHECKPOINT_RELEASE_HOST_POOL.override(True),
+            unittest.mock.patch.object(
+                mmap_allocator, "_has_madv_populate_write", return_value=True
+            ),
+            unittest.mock.patch.object(mmap_allocator.mmap, "mmap", _NoPopulateMmap),
+            self.assertLogs(_ALLOCATOR, level="INFO") as logs,
+        ):
+            mm = _mmap_prefaulted(-1, alloc_bytes, flags, timed=True)
+        mm.close()
+        self.assertEqual(
+            _NoPopulateMmap.calls, [(mmap_allocator._MADV_POPULATE_WRITE,)]
+        )
+        self.assertEqual(len(logs.output), 2)
+        self.assertIn("HOST_POOL_TIMING path=cold stage=map ", logs.output[0])
+        self.assertIn("HOST_POOL_TIMING path=cold stage=populate ", logs.output[1])
+        self.assertIn("threads=1 ", logs.output[1])
+
+    def test_untimed_logs_nothing(self):
+        from sglang.srt.environ import envs
+
+        _NoPopulateMmap.calls = []
+        with (
+            envs.SGLANG_CHECKPOINT_RELEASE_HOST_POOL.override(True),
+            unittest.mock.patch.object(
+                mmap_allocator, "_has_madv_populate_write", return_value=True
+            ),
+            unittest.mock.patch.object(mmap_allocator.mmap, "mmap", _NoPopulateMmap),
+            self.assertNoLogs(_ALLOCATOR, level="DEBUG"),
+        ):
+            mm = _mmap_prefaulted(
+                -1, mmap.PAGESIZE, mmap.MAP_SHARED | mmap.MAP_ANONYMOUS
+            )
+        mm.close()
+        self.assertEqual(len(_NoPopulateMmap.calls), 1)
+
+    def test_timing_lines_are_debug_without_the_host_pool_release(self):
+        """Only an engine that releases its host pool for a checkpoint logs the
+        HOST_POOL_TIMING lines at INFO."""
+        from sglang.srt.environ import envs
+
+        _NoPopulateMmap.calls = []
+        with (
+            envs.SGLANG_CHECKPOINT_RELEASE_HOST_POOL.override(False),
+            unittest.mock.patch.object(
+                mmap_allocator, "_has_madv_populate_write", return_value=True
+            ),
+            unittest.mock.patch.object(mmap_allocator.mmap, "mmap", _NoPopulateMmap),
+            self.assertNoLogs(_ALLOCATOR, level="INFO"),
+            self.assertLogs(_ALLOCATOR, level="DEBUG") as logs,
+        ):
+            mm = _mmap_prefaulted(
+                -1, mmap.PAGESIZE, mmap.MAP_SHARED | mmap.MAP_ANONYMOUS, timed=True
+            )
+        mm.close()
+        self.assertEqual(len(logs.output), 2)
+        self.assertTrue(all(l.startswith("DEBUG:") for l in logs.output))
+
+    def test_host_tensor_allocator_times_its_buffers(self):
+        with unittest.mock.patch.object(host_common, "alloc_mmap") as alloc:
+            host_common.HostTensorAllocator().allocate((4,), torch.uint8, "cpu")
+        alloc.assert_called_once_with((4,), torch.uint8, timed=True)
 
     def test_shm_host_tensor_allocator(self):
         allocator = ShmHostTensorAllocator()

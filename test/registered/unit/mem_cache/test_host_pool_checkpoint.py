@@ -29,6 +29,7 @@ from sglang.srt.mem_cache import host_pool_checkpoint as hp
 from sglang.srt.mem_cache.pool_host.common import (
     _CUDA_HOST_REGISTERED_RANGES_ATTR as ATTR,
 )
+from sglang.srt.mem_cache.storage.mmap import mmap_allocator
 from sglang.test.ci.ci_register import register_cpu_ci
 
 register_cpu_ci(est_time=3, suite="base-a-test-cpu")
@@ -412,6 +413,36 @@ class TestRestoreFailures(_Case):
             hp.restore_host_pool(s)
         self.assertEqual(len(self.ops.registered), 7)
         self.assertIn("errno=Invalid argument", logs.output[0])
+
+
+class TestRestoreTiming(_Case):
+    """The HOST_POOL_TIMING lines of the restore: one per buffer and stage."""
+
+    def test_each_buffer_logs_its_populate_and_register(self):
+        pools = self.pools()
+        s = FakeScheduler(pools)
+        boot = dict(self.ops.registered)
+        hp.release_host_pool(s)
+        buffers = list(s.released_host_pool.buffers)
+        with (
+            self.assertLogs(hp.logger, level="INFO") as logs,
+            self.assertLogs(mmap_allocator.logger, level="INFO") as timing,
+        ):
+            hp.restore_host_pool(s)
+        self.assertEqual(self.ops.registered, boot)
+        lines = [l for l in logs.output if "phase=" in l]
+        self.assertIn("threads=4", lines[0])
+        populate = [l for l in timing.output if "path=restore stage=populate" in l]
+        register = [l for l in timing.output if "path=restore stage=register " in l]
+        self.assertEqual(len(populate), len(buffers))
+        self.assertEqual(len(register), len(buffers))
+        # threads= is the number of threads that ran that buffer's tasks: each
+        # buffer here is one populate task and one register task.
+        self.assertTrue(all("threads=1 " in l for l in populate + register))
+        # The page_first buffer keeps its two boot ranges.
+        self.assertEqual(sum("chunks=2" in l for l in register), 1)
+        for b in buffers:
+            self.assertTrue(any(f"addr={b.start:#x}" in l for l in populate))
 
 
 class TestValidation(_Case):

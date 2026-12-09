@@ -30,6 +30,9 @@ Restore (``/checkpoint/restore``, before the L3 client is attached):
 5. The same ranges are registered with CUDA again, one thread per buffer, and
    the kernel pointer tables of the pools are checked to be unchanged.
 
+Both use ``SGLANG_CHECKPOINT_HOST_POOL_THREADS`` threads. Each buffer's step 4
+and 5 also log a ``HOST_POOL_TIMING`` line.
+
 The L3 client (Mooncake store) registers the pool with its own transfer
 engine when it is attached, so the pool must not be registered with an L3
 client while it is released: the feature requires the deferred L3 client
@@ -52,6 +55,7 @@ import torch
 
 from sglang.srt.environ import envs
 from sglang.srt.mem_cache.pool_host.common import _CUDA_HOST_REGISTERED_RANGES_ATTR
+from sglang.srt.mem_cache.storage.mmap.mmap_allocator import log_host_pool_timing
 
 if TYPE_CHECKING:
     from sglang.srt.managers.scheduler import Scheduler
@@ -394,6 +398,38 @@ def _parallel(tasks: list[Callable[[], Any]], threads: int, device) -> list:
         return list(pool.map(run, tasks))
 
 
+class _Spans:
+    """Wall-clock span of each buffer's tasks and the threads that ran them,
+    for the HOST_POOL_TIMING lines."""
+
+    def __init__(self) -> None:
+        self.lock = threading.Lock()
+        self.spans: dict[int, list[float]] = {}
+        self.idents: dict[int, set[int]] = {}
+
+    def timed(self, index: int, fn: Callable[[], Any]) -> Callable[[], Any]:
+        def run():
+            tic = time.perf_counter()
+            try:
+                return fn()
+            finally:
+                toc = time.perf_counter()
+                with self.lock:
+                    span = self.spans.setdefault(index, [tic, toc])
+                    span[0], span[1] = min(span[0], tic), max(span[1], toc)
+                    self.idents.setdefault(index, set()).add(threading.get_ident())
+
+        return run
+
+    def seconds(self, index: int) -> float:
+        span = self.spans.get(index)
+        return span[1] - span[0] if span else 0.0
+
+    def threads(self, index: int) -> int:
+        """How many threads ran a task of this buffer (0 when none ran)."""
+        return len(self.idents.get(index, ()))
+
+
 def restore_host_pool(scheduler: Scheduler) -> None:
     """Restore side; see the module docstring. A no-op when nothing was
     released. Raises (the restore then fails) on any registration failure or a
@@ -414,7 +450,8 @@ def restore_host_pool(scheduler: Scheduler) -> None:
     skip = bool(before) and min(before) >= _POPULATED
     tasks, errors = [], []
     lock = threading.Lock()
-    for buf in [] if skip else released.buffers:
+    spans = _Spans()
+    for i, buf in enumerate([] if skip else released.buffers):
         for a in range(buf.start, buf.end, _CHUNK):
             n = min(_CHUNK, buf.end - a)
 
@@ -424,7 +461,7 @@ def restore_host_pool(scheduler: Scheduler) -> None:
                     with lock:
                         errors.append(err)
 
-            tasks.append(populate)
+            tasks.append(spans.timed(i, populate))
     _parallel(tasks, threads, device)
     # A kernel without MADV_POPULATE_WRITE (EINVAL) only costs speed:
     # cudaHostRegister faults the pages in itself.
@@ -438,8 +475,19 @@ def restore_host_pool(scheduler: Scheduler) -> None:
         threads=threads,
         errno=",".join(sorted({os.strerror(e) for e in errors})) or "-",
     )
+    for i, buf in enumerate(released.buffers):
+        log_host_pool_timing(
+            "restore",
+            "populate",
+            buf.start,
+            buf.nbytes,
+            spans.seconds(i),
+            spans.threads(i),
+            skipped=int(skip),
+        )
 
     tic = time.perf_counter()
+    spans = _Spans()
 
     def register(buf: ReleasedBuffer):
         done = []
@@ -456,13 +504,28 @@ def restore_host_pool(scheduler: Scheduler) -> None:
     failures = [
         f
         for f in _parallel(
-            [lambda b=b: register(b) for b in released.buffers], threads, device
+            [
+                spans.timed(i, lambda b=b: register(b))
+                for i, b in enumerate(released.buffers)
+            ],
+            threads,
+            device,
         )
         if f
     ]
     if failures:
         raise RuntimeError(
             "re-registering the host pool failed: " + "; ".join(failures)
+        )
+    for i, buf in enumerate(released.buffers):
+        log_host_pool_timing(
+            "restore",
+            "register",
+            buf.start,
+            buf.nbytes,
+            spans.seconds(i),
+            spans.threads(i),
+            chunks=len(buf.ranges),
         )
     checked = _check_pointer_tables(host_pools(scheduler.tree_cache))
     scheduler.released_host_pool = None

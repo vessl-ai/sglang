@@ -5,6 +5,7 @@ import logging
 import math
 import mmap
 import os
+import time
 import uuid
 import weakref
 
@@ -43,6 +44,39 @@ _MAP_HUGE_1GB = 30 << 26  # 0x78000000
 _MAP_FAILED = ctypes.c_void_p(-1).value
 _MADV_POPULATE_WRITE = getattr(mmap, "MADV_POPULATE_WRITE", 23)
 _PROT_RW = mmap.PROT_READ | mmap.PROT_WRITE
+# Every host pool timing line starts with this, for grep.
+HOST_POOL_TIMING = "HOST_POOL_TIMING"
+
+
+def log_host_pool_timing(
+    path: str, stage: str, addr: int, nbytes: int, seconds: float, threads: int, **extra
+) -> None:
+    """One `HOST_POOL_TIMING` line: a stage of one host pool buffer.
+
+    path is "cold" (allocation) or "restore" (/checkpoint/restore); stage is
+    "map", "populate", "map_populate" (MAP_POPULATE: both in one mmap call) or
+    "register". addr names the buffer across its stages.
+
+    INFO on an engine that releases its host pool for a checkpoint
+    (SGLANG_CHECKPOINT_RELEASE_HOST_POOL), whose restore these stages make up;
+    DEBUG on any other engine.
+    """
+    level = (
+        logging.INFO
+        if envs.SGLANG_CHECKPOINT_RELEASE_HOST_POOL.get()
+        else logging.DEBUG
+    )
+    if not logger.isEnabledFor(level):
+        return
+    gib = nbytes / (1 << 30)
+    rate = gib / seconds if seconds > 0 else 0.0
+    fields = "".join(f" {k}={v}" for k, v in extra.items())
+    logger.log(
+        level,
+        f"{HOST_POOL_TIMING} path={path} stage={stage} addr={addr:#x} "
+        f"gib={gib:.3f} seconds={seconds:.3f} gib_s={rate:.2f} threads={threads} "
+        f"pid={os.getpid()}{fields}",
+    )
 
 
 @functools.cache
@@ -70,7 +104,18 @@ def _has_madv_populate_write() -> bool:
         probe.close()
 
 
-def _mmap_prefaulted(fileno: int, alloc_bytes: int, flags: int) -> mmap.mmap:
+def _mmap_address(mm: mmap.mmap) -> int:
+    view = ctypes.c_char.from_buffer(mm)
+    try:
+        return ctypes.addressof(view)
+    finally:
+        # Drop the buffer export at once, or mm can no longer be closed.
+        del view
+
+
+def _mmap_prefaulted(
+    fileno: int, alloc_bytes: int, flags: int, timed: bool = False
+) -> mmap.mmap:
     """mmap `alloc_bytes` with every page already faulted in and writable.
 
     cudaHostRegister has to pin real, pre-faulted pages, so these mappings can
@@ -79,12 +124,34 @@ def _mmap_prefaulted(fileno: int, alloc_bytes: int, flags: int) -> mmap.mmap:
     whole mapping twice. Prefer the madvise, which additionally reports a
     failure (e.g. ENOMEM) instead of leaving pages quietly unpopulated, and fall
     back to MAP_POPULATE only where the kernel lacks it.
+
+    timed (a host pool buffer) logs the `HOST_POOL_TIMING` lines.
     """
     if _has_madv_populate_write():
+        tic = time.perf_counter()
         mm = mmap.mmap(fileno, alloc_bytes, flags=flags, prot=_PROT_RW)
+        mapped = time.perf_counter()
         mm.madvise(_MADV_POPULATE_WRITE)
+        if timed:
+            done = time.perf_counter()
+            addr = _mmap_address(mm)
+            log_host_pool_timing("cold", "map", addr, alloc_bytes, mapped - tic, 1)
+            log_host_pool_timing(
+                "cold", "populate", addr, alloc_bytes, done - mapped, 1
+            )
         return mm
-    return mmap.mmap(fileno, alloc_bytes, flags=flags | _MAP_POPULATE, prot=_PROT_RW)
+    tic = time.perf_counter()
+    mm = mmap.mmap(fileno, alloc_bytes, flags=flags | _MAP_POPULATE, prot=_PROT_RW)
+    if timed:
+        log_host_pool_timing(
+            "cold",
+            "map_populate",
+            _mmap_address(mm),
+            alloc_bytes,
+            time.perf_counter() - tic,
+            1,
+        )
+    return mm
 
 
 def _alloc_hugepage(n_bytes: int, alloc_bytes: int, extra_flags: int) -> ctypes.Array:
@@ -109,7 +176,7 @@ def _alloc_hugepage(n_bytes: int, alloc_bytes: int, extra_flags: int) -> ctypes.
     return array
 
 
-def alloc_mmap(dims: tuple, dtype: torch.dtype) -> torch.Tensor:
+def alloc_mmap(dims: tuple, dtype: torch.dtype, timed: bool = False) -> torch.Tensor:
     """Allocate a host tensor via anonymous mmap. Set SGLANG_HUGEPAGE_SIZE=2MB or 1GB for hugepages.
 
     MAP_SHARED + MAP_POPULATE are both required so cudaHostRegister pins real,
@@ -117,6 +184,7 @@ def alloc_mmap(dims: tuple, dtype: torch.dtype) -> torch.Tensor:
     faults and the device ends up reading stale data).
 
     The tensor owns the mapping; munmap fires when the tensor is freed.
+    timed (a host pool buffer) logs the `HOST_POOL_TIMING` lines of the mapping.
     """
     # Re-read per call (not cached) so that envs.SGLANG_HUGEPAGE_SIZE.override()
     # works correctly in tests.
@@ -148,7 +216,18 @@ def alloc_mmap(dims: tuple, dtype: torch.dtype) -> torch.Tensor:
             )
         else:
             try:
+                tic = time.perf_counter()
                 array = _alloc_hugepage(n_bytes, alloc_bytes, extra_flags)
+                if timed:
+                    log_host_pool_timing(
+                        "cold",
+                        "map_populate",
+                        ctypes.addressof(array),
+                        alloc_bytes,
+                        time.perf_counter() - tic,
+                        1,
+                        hugepage=hugepage_size,
+                    )
                 return torch.frombuffer(
                     array, dtype=dtype, count=math.prod(dims)
                 ).reshape(dims)
@@ -164,14 +243,16 @@ def alloc_mmap(dims: tuple, dtype: torch.dtype) -> torch.Tensor:
     # Plain mmap path -- used directly when no hugepages requested, or as fallback.
     # torch.frombuffer keeps a reference to mm inside the tensor storage, so mm
     # stays alive until the tensor is freed and mmap.mmap.__del__ calls munmap.
-    mm = _mmap_prefaulted(-1, alloc_bytes, mmap.MAP_SHARED | mmap.MAP_ANONYMOUS)
+    mm = _mmap_prefaulted(-1, alloc_bytes, mmap.MAP_SHARED | mmap.MAP_ANONYMOUS, timed)
     return torch.frombuffer(mm, dtype=dtype, count=math.prod(dims)).reshape(dims)
 
 
-def alloc_shm(dims: tuple, dtype: torch.dtype) -> tuple[torch.Tensor, int, mmap.mmap]:
+def alloc_shm(
+    dims: tuple, dtype: torch.dtype, timed: bool = False
+) -> tuple[torch.Tensor, int, mmap.mmap]:
     """Allocate a host tensor via shared memory (/dev/shm).
 
-    Returns a tuple of (tensor, fd, mm).
+    Returns a tuple of (tensor, fd, mm). timed: see alloc_mmap.
     The caller is responsible for keeping the fd open if they need to share it,
     and closing it when they are done.
     """
@@ -211,7 +292,7 @@ def alloc_shm(dims: tuple, dtype: torch.dtype) -> tuple[torch.Tensor, int, mmap.
 
     try:
         os.ftruncate(fd, alloc_bytes)
-        mm = _mmap_prefaulted(fd, alloc_bytes, mmap.MAP_SHARED)
+        mm = _mmap_prefaulted(fd, alloc_bytes, mmap.MAP_SHARED, timed)
     except Exception as e:
         if fd is not None:
             os.close(fd)

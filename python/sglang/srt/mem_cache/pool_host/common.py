@@ -3,12 +3,14 @@ from __future__ import annotations
 import json
 import logging
 import os
+import time
 from collections import defaultdict
 
 import torch
 
 from sglang.srt.environ import envs
 from sglang.srt.mem_cache.storage.mmap import alloc_mmap
+from sglang.srt.mem_cache.storage.mmap.mmap_allocator import log_host_pool_timing
 from sglang.srt.runtime_context import get_memory
 
 logger = logging.getLogger(__name__)
@@ -28,7 +30,7 @@ class HostTensorAllocator:
         )
         self.dtype = dtype
         self.dims = dims
-        return alloc_mmap(dims, dtype)
+        return alloc_mmap(dims, dtype, timed=True)
 
 
 class ShmHostTensorAllocator(HostTensorAllocator):
@@ -53,7 +55,7 @@ class ShmHostTensorAllocator(HostTensorAllocator):
         self.dims = dims
         from sglang.srt.mem_cache.storage.mmap import alloc_shm
 
-        tensor, fd, mm = alloc_shm(dims, dtype)
+        tensor, fd, mm = alloc_shm(dims, dtype, timed=True)
         self.fds.append(fd)
         self.mms.append(mm)
         return tensor
@@ -150,6 +152,7 @@ def _cuda_host_register(
         chunk_bytes = (
             chunk_limit_bytes // registration_granularity_bytes
         ) * registration_granularity_bytes
+    tic = time.perf_counter()
     registered_ranges: list[tuple[int, int]] = []
     try:
         offset = 0
@@ -178,6 +181,15 @@ def _cuda_host_register(
         if remaining_ranges:
             setattr(buffer, _CUDA_HOST_REGISTERED_RANGES_ATTR, remaining_ranges)
         raise
+    log_host_pool_timing(
+        "cold",
+        "register",
+        base,
+        total,
+        time.perf_counter() - tic,
+        1,
+        chunks=len(registered_ranges),
+    )
 
 
 def _cuda_host_unregister_ranges(
