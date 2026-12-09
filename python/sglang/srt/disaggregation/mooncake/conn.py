@@ -1,7 +1,9 @@
 from __future__ import annotations
 
+import atexit
 import concurrent.futures
 import dataclasses
+import json
 import logging
 import os
 import struct
@@ -114,6 +116,300 @@ class FailedSessionProbe:
     last_requested: float
     next_probe_at: float
     interval: float
+
+
+# Diagnostic timing of the prefill KV send path, off unless the env var below
+# names a directory. Per chunk attempt it records when the chunk was queued,
+# dequeued, and ready (GPU events done), around each synchronous write, and
+# when the worker is done with it.
+SEND_TIMING_DIR_ENV = "SGLANG_HC_KV_SEND_TIMING_DIR"
+
+# Writes whose time is recorded, by the name the worker calls them under.
+_TIMED_WRITES = {
+    "send_kvcache": "kv",
+    "send_kvcache_dcp": "kv",
+    "send_kvcache_slice": "kv",
+    "send_kvcache_page_row_slice": "kv",
+    "_do_staging_transfer": "staging",
+    "maybe_send_extra": "state",
+    "send_aux": "aux",
+}
+
+
+class KVSendTimingRecorder:
+    """Collects one JSON line per chunk attempt into
+    ``<dir>/send-timing-rank<rank>.jsonl``.
+
+    Transfer threads only append to an in-memory list; a writer thread appends
+    it to the file every second or every ``flush_lines`` lines. A failed write
+    warns once and stops recording; the transfer itself never sees an error.
+    """
+
+    _instances: Dict[str, "KVSendTimingRecorder"] = {}
+    _instances_lock = threading.Lock()
+
+    @classmethod
+    def for_rank(cls, directory: str, rank: int) -> "KVSendTimingRecorder":
+        # One recorder per file: a manager torn down and rebuilt in the same
+        # process keeps appending through the same writer.
+        path = os.path.join(directory, f"send-timing-rank{rank}.jsonl")
+        with cls._instances_lock:
+            recorder = cls._instances.get(path)
+            if recorder is None:
+                recorder = cls(path, rank)
+                cls._instances[path] = recorder
+            return recorder
+
+    def __init__(
+        self,
+        path: str,
+        rank: int,
+        flush_interval_s: float = 1.0,
+        flush_lines: int = 1000,
+    ):
+        self.path = path
+        self.rank = rank
+        self.stopped = False
+        self._flush_interval_s = flush_interval_s
+        self._flush_lines = flush_lines
+        self._lock = threading.Lock()
+        self._write_lock = threading.Lock()
+        self._lines: List[dict] = []
+        self._wake = threading.Event()
+        self._closed = threading.Event()
+        self._file = None
+        # Per room: the next chunk number. Per shard: chunks put and taken.
+        self._next_seq: Dict[int, int] = {}
+        self._enqueued: Dict[int, int] = defaultdict(int)
+        self._dequeued: Dict[int, int] = defaultdict(int)
+        self._sessions: Dict[Optional[str], int] = {}
+        self._local = threading.local()
+        self._missing_writes: Set[str] = set()
+        try:
+            self._file = open(path, "a", encoding="utf-8")
+        except OSError as exc:
+            self._stop(exc)
+            return
+        self._lines.append(
+            {
+                "type": "clock",
+                "rank": rank,
+                "pid": os.getpid(),
+                "wall_minus_perf_ns": time.time_ns() - time.perf_counter_ns(),
+            }
+        )
+        logger.info(
+            "%s applied: KV send timing of rank %d goes to %s",
+            SEND_TIMING_DIR_ENV,
+            rank,
+            path,
+        )
+        self._writer = threading.Thread(
+            target=self._write_loop, name="KVSendTimingWriter", daemon=True
+        )
+        self._writer.start()
+        atexit.register(self.close)
+
+    def _stop(self, exc: BaseException) -> None:
+        if not self.stopped:
+            self.stopped = True
+            logger.warning(
+                "KV send timing stopped, cannot write %s: %s", self.path, exc
+            )
+
+    # Called on the thread that puts the chunk, right before the put.
+    def enqueued(self, kv_chunk: TransferKVChunk, shard: int) -> None:
+        if self.stopped:
+            return
+        with self._lock:
+            seq = self._next_seq.get(kv_chunk.room, 0)
+            if kv_chunk.is_last_chunk:
+                self._next_seq.pop(kv_chunk.room, None)
+            else:
+                self._next_seq[kv_chunk.room] = seq + 1
+            qsize = self._enqueued[shard] - self._dequeued[shard]
+            self._enqueued[shard] += 1
+        kv_chunk.hc_send_timing = self._attempt(kv_chunk, seq, 0, shard, qsize)
+
+    # Called by the worker right before it puts a deferred chunk back.
+    def requeued(self, kv_chunk: TransferKVChunk) -> None:
+        current = getattr(kv_chunk, "hc_send_timing", None)
+        if self.stopped or current is None:
+            return
+        shard = current["queue"]
+        with self._lock:
+            qsize = self._enqueued[shard] - self._dequeued[shard]
+            self._enqueued[shard] += 1
+        kv_chunk.hc_send_timing_next = self._attempt(
+            kv_chunk, current["seq"], current["attempt"] + 1, shard, qsize
+        )
+
+    def _attempt(self, kv_chunk, seq, attempt, shard, qsize) -> dict:
+        return {
+            "type": "chunk",
+            "rank": self.rank,
+            "room": kv_chunk.room,
+            "seq": seq,
+            "attempt": attempt,
+            "queue": shard,
+            "worker": None,
+            "qsize_at_enq": qsize,
+            "is_last_chunk": kv_chunk.is_last_chunk,
+            "t_enq": time.perf_counter_ns(),
+            "t_deq": None,
+            "t_ready": None,
+            "t_end": None,
+            "skipped": False,
+            "deferred": False,
+            "writes": [],
+        }
+
+    def dequeued(self, kv_chunk: TransferKVChunk, worker: int) -> None:
+        t_deq = time.perf_counter_ns()
+        record = getattr(kv_chunk, "hc_send_timing", None)
+        self._local.record = record
+        if record is None:
+            return
+        record["t_deq"] = t_deq
+        record["worker"] = worker
+        # Without GPU events to wait for, the chunk is ready when dequeued.
+        if kv_chunk.wait_event is None and kv_chunk.indices_event is None:
+            record["t_ready"] = t_deq
+        with self._lock:
+            self._dequeued[record["queue"]] += 1
+
+    def ready(self) -> None:
+        record = getattr(self._local, "record", None)
+        if record is not None and record["t_ready"] is None:
+            record["t_ready"] = time.perf_counter_ns()
+
+    def finished(
+        self, kv_chunk: TransferKVChunk, skipped: bool = False, deferred: bool = False
+    ) -> None:
+        record = getattr(self._local, "record", None)
+        if record is None:
+            return
+        record["skipped"] = skipped
+        record["deferred"] = deferred
+        if skipped:
+            # A failed room queues no further chunks.
+            with self._lock:
+                self._next_seq.pop(kv_chunk.room, None)
+        if deferred:
+            kv_chunk.hc_send_timing = getattr(kv_chunk, "hc_send_timing_next", None)
+            kv_chunk.hc_send_timing_next = None
+
+    # Called by the worker right before it takes the next chunk, and right
+    # before it dies on an exception: the attempt it held is done.
+    def ended(self) -> None:
+        record = getattr(self._local, "record", None)
+        self._local.record = None
+        if record is None:
+            return
+        record["t_end"] = time.perf_counter_ns()
+        if self.stopped:
+            return
+        with self._lock:
+            self._lines.append(record)
+            if len(self._lines) >= self._flush_lines:
+                self._wake.set()
+
+    def time_writes(self, manager) -> None:
+        """Wrap the manager's synchronous writes so that, on a transfer worker
+        handling a chunk, each call adds one entry to that chunk's line."""
+        for name, kind in _TIMED_WRITES.items():
+            write = getattr(manager, name, None)
+            if write is None:
+                # Kept in _TIMED_WRITES so that every source the patch is
+                # ported to writes the same line format.
+                if name not in self._missing_writes:
+                    self._missing_writes.add(name)
+                    logger.info("KV send timing: no method %s, not timed", name)
+                continue
+            setattr(manager, name, self._timed(kind, write, manager))
+
+    def _destination(self, manager, session: Optional[str]) -> dict:
+        # A small number per session instead of its host:port.
+        with self._lock:
+            number = self._sessions.setdefault(session, len(self._sessions))
+        info = manager.decode_kv_args_table.get(session)
+        return {
+            "dst_session": number,
+            "dst_rank": getattr(info, "dst_tp_rank", None),
+        }
+
+    def _timed(self, kind: str, write, manager):
+        local = self._local
+
+        def timed(*args, **kwargs):
+            record = getattr(local, "record", None)
+            # Not on a worker, or nested in another timed write.
+            if record is None or getattr(local, "in_write", False):
+                return write(*args, **kwargs)
+            local.in_write = True
+            t_w0 = time.perf_counter_ns()
+            try:
+                result = write(*args, **kwargs)
+            finally:
+                t_w1 = time.perf_counter_ns()
+                local.in_write = False
+            if isinstance(result, tuple) and result[1]:
+                # A deferred staging attempt wrote nothing; it is requeued.
+                return result
+            record["writes"].append(
+                {
+                    "kind": kind,
+                    **self._destination(manager, _write_session(args, kwargs)),
+                    "t_w0": t_w0,
+                    "t_w1": t_w1,
+                    "ret": result[0] if isinstance(result, tuple) else result,
+                    "bytes": None,
+                }
+            )
+            return result
+
+        return timed
+
+    def _write_loop(self) -> None:
+        while not self._closed.is_set():
+            self._wake.wait(self._flush_interval_s)
+            self._wake.clear()
+            self.flush()
+
+    def flush(self) -> None:
+        with self._lock:
+            lines, self._lines = self._lines, []
+        if not lines or self.stopped or self._file is None:
+            return
+        with self._write_lock:
+            try:
+                self._file.write(
+                    "".join(
+                        json.dumps(line, separators=(",", ":")) + "\n"
+                        for line in lines
+                    )
+                )
+                self._file.flush()
+            except Exception as exc:
+                self._stop(exc)
+
+    def close(self) -> None:
+        self._closed.set()
+        self._wake.set()
+        self.flush()
+
+
+def _write_session(args, kwargs) -> Optional[str]:
+    """The Mooncake session a timed write goes to."""
+    session = kwargs.get("mooncake_session_id")
+    if session is not None:
+        return session
+    for arg in args[:3]:
+        if isinstance(arg, str):
+            return arg
+        if isinstance(arg, TransferInfo):
+            return arg.mooncake_session_id
+    return None
 
 
 # decode
@@ -354,6 +650,13 @@ class MooncakeKVManager(StagingManagerMixin, CommonKVManager):
             if transfer_thread_pool_size is None:
                 transfer_thread_pool_size = min(max(4, int(0.5 * cpu_count) // 8), 12)
             transfer_queue_size = envs.SGLANG_DISAGGREGATION_QUEUE_SIZE.get()
+            self.send_timing: Optional[KVSendTimingRecorder] = None
+            send_timing_dir = os.environ.get(SEND_TIMING_DIR_ENV)
+            if send_timing_dir:
+                self.send_timing = KVSendTimingRecorder.for_rank(
+                    send_timing_dir, self.attn_tp_rank
+                )
+                self.send_timing.time_writes(self)
             self.transfer_queues: List[FastQueue] = [
                 FastQueue() for _ in range(transfer_queue_size)
             ]
@@ -660,6 +963,8 @@ class MooncakeKVManager(StagingManagerMixin, CommonKVManager):
             # block other rooms on this single worker thread.
             with self._staging_ctx.watermark_cv:
                 self._staging_ctx.watermark_cv.wait(STAGING_WATERMARK_WAIT_S)
+            if self.send_timing is not None:
+                self.send_timing.requeued(kv_chunk)
             queue.put(kv_chunk)
             return (-1, True)
 
@@ -2853,12 +3158,16 @@ class MooncakeKVManager(StagingManagerMixin, CommonKVManager):
         while True:
             kv_chunk: Optional[TransferKVChunk] = None
             try:
+                if self.send_timing is not None:
+                    self.send_timing.ended()
                 kv_chunk = queue.get()
                 # teardown() pushes a None sentinel to unblock get() and stop
                 # the worker: FastQueue.get() blocks indefinitely, so checking
                 # _stopped alone can never wake a parked worker during a role switch.
                 if kv_chunk is None:
                     break
+                if self.send_timing is not None:
+                    self.send_timing.dequeued(kv_chunk, worker_index)
                 if self.enable_trace:
                     kv_chunk.trace_ctx.rebuild_thread_context()
                     kv_chunk.trace_ctx.trace_slice_start(
@@ -2889,6 +3198,8 @@ class MooncakeKVManager(StagingManagerMixin, CommonKVManager):
                 if kv_chunk.indices_event is not None:
                     kv_chunk.indices_event.synchronize()
                     kv_chunk.indices_event = None
+                if self.send_timing is not None:
+                    self.send_timing.ready()
                 if isinstance(kv_chunk.prefill_kv_indices, torch.Tensor):
                     kv_chunk.prefill_kv_indices = kv_chunk.prefill_kv_indices.numpy()
 
@@ -2905,6 +3216,8 @@ class MooncakeKVManager(StagingManagerMixin, CommonKVManager):
                             MooncakeRequestStage.MOONCAKE_WORKER_SEND.level,
                             thread_finish_flag=True,
                         )
+                    if self.send_timing is not None:
+                        self.send_timing.finished(kv_chunk, skipped=True)
                     self._staging_outstanding.pop(kv_chunk.room, None)
                     if self.enable_deferred_decode_kv_release:
                         # Skipped => nothing written for this aborted room; ack.
@@ -3223,6 +3536,9 @@ class MooncakeKVManager(StagingManagerMixin, CommonKVManager):
                         thread_finish_flag=True,
                     )
 
+                if self.send_timing is not None:
+                    self.send_timing.finished(kv_chunk, deferred=staging_deferred)
+
                 if staging_deferred:
                     continue
 
@@ -3271,6 +3587,8 @@ class MooncakeKVManager(StagingManagerMixin, CommonKVManager):
                     # waits for a send it will never finish.
                     self.record_failure(kv_chunk.room, f"Transfer worker failed: {e}")
                     self.update_status(kv_chunk.room, KVPoll.Failed)
+                if self.send_timing is not None:
+                    self.send_timing.ended()
                 raise RuntimeError(
                     f"Transfer thread failed because of {e}. Prefill instance with bootstrap_port={self.bootstrap_port} is dead."
                 )
@@ -3515,21 +3833,22 @@ class MooncakeKVManager(StagingManagerMixin, CommonKVManager):
         if trace_ctx is None:
             trace_ctx = TraceNullContext()
 
-        self.transfer_queues[shard_idx].put(
-            TransferKVChunk(
-                room=bootstrap_room,
-                prefill_kv_indices=kv_indices,
-                index_slice=index_slice,
-                is_last_chunk=is_last_chunk,
-                prefill_aux_index=aux_index,
-                state_indices=state_indices,
-                num_kv_tokens=num_kv_tokens,
-                trace_ctx=trace_ctx,
-                wait_event=wait_event,
-                indices_event=indices_event,
-                send_record=self.send_record(bootstrap_room),
-            )
+        kv_chunk = TransferKVChunk(
+            room=bootstrap_room,
+            prefill_kv_indices=kv_indices,
+            index_slice=index_slice,
+            is_last_chunk=is_last_chunk,
+            prefill_aux_index=aux_index,
+            state_indices=state_indices,
+            num_kv_tokens=num_kv_tokens,
+            trace_ctx=trace_ctx,
+            wait_event=wait_event,
+            indices_event=indices_event,
+            send_record=self.send_record(bootstrap_room),
         )
+        if self.send_timing is not None:
+            self.send_timing.enqueued(kv_chunk, shard_idx)
+        self.transfer_queues[shard_idx].put(kv_chunk)
         self.note_send_enqueued(bootstrap_room)
 
     def get_session_id(self):
