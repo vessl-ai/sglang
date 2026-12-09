@@ -406,6 +406,7 @@ class UnifiedRadixCache(BasePrefixCache):
     def _reset_full(self) -> None:
         """Full reset: destroy entire tree and all state."""
         self.tree_core.reset()
+        self._mamba_defer_forget_all()
         self.session_refs.reset()
 
         # Reset Controller.
@@ -1696,15 +1697,27 @@ class UnifiedRadixCache(BasePrefixCache):
         if spec is None:
             return
 
+        comp_xfers = spec.comp_xfers
+        defer = self._mamba_storage_defer()
+        if defer is not None and ComponentType.MAMBA in comp_xfers:
+            # SGLANG_HICACHE_STORAGE_MAMBA_DEFER_RATIO: KV and its sidecars go
+            # to storage now; the node's Mamba snapshot waits (see below).
+            comp_xfers = {
+                ct: xfers
+                for ct, xfers in comp_xfers.items()
+                if ct != ComponentType.MAMBA
+            }
+            self._defer_mamba_storage_write(defer, node_id)
+
         kv_xfer = PoolTransfer(
             name=PoolName.KV,
             host_indices=spec.host_value,
             keys=spec.hash_value,
         )
         sidecar_xfers = self._build_sidecar_transfers(
-            CacheTransferPhase.BACKUP_STORAGE, kv_xfer, spec.comp_xfers
+            CacheTransferPhase.BACKUP_STORAGE, kv_xfer, comp_xfers
         )
-        aux_xfers = [x for xfers in spec.comp_xfers.values() for x in xfers]
+        aux_xfers = [x for xfers in comp_xfers.values() for x in xfers]
         aux_xfers.extend(sidecar_xfers)
 
         operation_id = self.cache_controller.write_storage(
@@ -1718,6 +1731,321 @@ class UnifiedRadixCache(BasePrefixCache):
             node_id,
             self.inc_host_lock_ref(node_id).to_dec_params(),
         )
+        if defer is not None:
+            self._mamba_defer_tick(defer)
+
+    # ---- SGLANG_HICACHE_STORAGE_MAMBA_DEFER_RATIO ----
+    #
+    # A storage restore reads one Mamba snapshot: the deepest one at or below
+    # its KV hit (TRAILING_PAGES). Every node written to storage carries its
+    # own snapshot, so on a conversation that grows turn by turn all but the
+    # last are never read. Here a node's snapshot is not written with its KV
+    # but kept pending:
+    # - It is written (a storage operation with no KV pages) when it has no
+    #   pending descendant and either enough newer snapshots have been backed
+    #   up ("aged") or its host copy can be evicted and nothing newer is about
+    #   to replace it ("exposed"). A snapshot's host copy can be evicted once
+    #   its device copy is gone, and --mamba-max-states-per-path frees device
+    #   copies above a newly inserted tail, possibly before the snapshots in
+    #   between are backed up; so an entry is exposed only when no node below
+    #   it on the same branch still holds a snapshot on the device.
+    # - It is dropped when a descendant's snapshot write has been acked, up
+    #   to the first fork (other branches need a fork's snapshot). Until then
+    #   an entry with a pending descendant is neither written nor dropped,
+    #   unless a fork appears between the two: once the other branch has a
+    #   snapshot of its own, the entry stops waiting.
+    # - If a pending snapshot is lost (its node or host copy is gone), the
+    #   pending one that waited on it is written instead ("rescued").
+    # Every input is the radix tree, a count of backups and the order of
+    # storage acks, the same on every TP rank, so the rank-sharded Mamba
+    # files stay complete across ranks. For the same reason a failed file
+    # write is not an input (it is local to a rank): an acked write counts as
+    # written. Only what storage holds changes: a restore that finds no
+    # snapshot restores less (or nothing) and the request recomputes.
+    #
+    # Pending entries hold no lock. A host lock would keep the node's whole
+    # root path in the host pool (host eviction is leaf first), a conversation
+    # per entry, and with enough entries leave nothing evictable for new
+    # backups.
+
+    # A pending snapshot cannot outlive its host copy; half the host slots is
+    # already more waiting than the rule needs.
+    _MAMBA_DEFER_MAX_RATIO = 0.5
+
+    def _mamba_storage_defer(self) -> Optional[dict]:
+        """Deferral state when the env is on, this cache has Mamba and the
+        storage backend is the file backend."""
+        state = getattr(self, "_mamba_defer_state", False)
+        if state is False:
+            state = None
+            ratio = envs.SGLANG_HICACHE_STORAGE_MAMBA_DEFER_RATIO.get()
+            mamba = self.components.get(ComponentType.MAMBA)
+            host_pool = getattr(mamba, "_mamba_pool_host", None)
+            backend = getattr(self.cache_controller, "storage_backend", None)
+            if (
+                ratio > 0
+                and host_pool is not None
+                and not isinstance(backend, HiCacheFile)
+            ):
+                # The Mamba-only storage write (no KV pages) is verified on the
+                # file backend only.
+                logger.warning(
+                    "SGLANG_HICACHE_STORAGE_MAMBA_DEFER_RATIO=%s is ignored: the "
+                    "%s storage backend is not supported, Mamba snapshots are "
+                    "written with their KV pages",
+                    ratio,
+                    type(backend).__name__,
+                )
+                ratio = 0
+            if ratio > 0 and host_pool is not None:
+                if ratio > self._MAMBA_DEFER_MAX_RATIO:
+                    logger.warning(
+                        "SGLANG_HICACHE_STORAGE_MAMBA_DEFER_RATIO=%s is above "
+                        "%s; using %s",
+                        ratio,
+                        self._MAMBA_DEFER_MAX_RATIO,
+                        self._MAMBA_DEFER_MAX_RATIO,
+                    )
+                    ratio = self._MAMBA_DEFER_MAX_RATIO
+                state = {
+                    # Newer snapshots after which a pending one is written.
+                    "after": max(1, int(ratio * host_pool.size)),
+                    "seq": 0,
+                    # node id -> {"seq", "above", "below"}: below is the
+                    # snapshot this one waits on (the next one down its
+                    # branch, pending or being written), above the pending
+                    # one that waits on this.
+                    "pending": {},
+                    "uncovered": {},  # ids in pending that wait on nothing
+                    "writing": {},  # storage op id -> (node id, above)
+                    # deferred = pending + writing + written + superseded + lost
+                    "deferred": 0,
+                    "superseded": 0,
+                    "written": 0,  # acked
+                    "lost": 0,
+                    # Writes issued, by reason (= writing + written, until a
+                    # cache reset drops writes in flight).
+                    "w_aged": 0,
+                    "w_exposed": 0,
+                    "w_rescued": 0,
+                }
+                logger.info(
+                    "HiCache storage Mamba deferral on: a snapshot is written "
+                    "after %d newer ones (ratio %.3f of %d Mamba host slots) or "
+                    "when its device copy is gone with no later one on the device",
+                    state["after"],
+                    ratio,
+                    host_pool.size,
+                )
+            self._mamba_defer_state = state
+        return state
+
+    def _defer_mamba_storage_write(self, defer: dict, node_id: NodeId) -> None:
+        pending = defer["pending"]
+        if node_id in pending:
+            return  # backed up again while waiting: its age stands
+        defer["seq"] += 1
+        defer["deferred"] += 1
+        # This snapshot will supersede the pending ones above it, up to the
+        # first fork. The nearest waits for this one's write instead of its
+        # own (and the ones above it already wait on that one).
+        above = None
+        root = self.tree_core.root_node
+        node = self.tree_core._node_arena.get(node_id)
+        ancestor = node.parent if node is not None else None
+        while ancestor is not None and ancestor is not root:
+            if len(ancestor.children) != 1:
+                self._mamba_defer_release_at_fork(defer, ancestor)
+                break
+            entry = pending.get(ancestor.id)
+            if entry is not None:
+                if entry["below"] is None:
+                    entry["below"] = node_id
+                    defer["uncovered"].pop(ancestor.id, None)
+                    above = ancestor.id
+                break
+            ancestor = ancestor.parent
+        pending[node_id] = {"seq": defer["seq"], "above": above, "below": None}
+        defer["uncovered"][node_id] = None
+
+    def _mamba_defer_release_at_fork(self, defer: dict, fork) -> None:
+        """A branch below ``fork`` got a snapshot of its own. If the nearest
+        pending snapshot at or above the fork waits on a snapshot of another
+        branch (the fork appeared, by an insert or a node split, after it
+        started to wait), it serves more than one branch now: it stops
+        waiting, keeps its age, and is written by the usual rule, like a
+        snapshot whose node was a fork from the start."""
+        pending = defer["pending"]
+        root = self.tree_core.root_node
+        node = fork
+        while node is not None and node is not root:
+            entry = pending.get(node.id)
+            if entry is not None:
+                below = entry["below"]
+                if below is not None and not any(
+                    ancestor is node for ancestor in self._single_child_ancestors(below)
+                ):
+                    entry["below"] = None
+                    defer["uncovered"][node.id] = None
+                    if below in pending:
+                        pending[below]["above"] = None
+                return
+            node = node.parent
+
+    def _single_child_ancestors(self, node_id: NodeId):
+        """The node's ancestors up to, not including, the first fork or root."""
+        node = self.tree_core._node_arena.get(node_id)
+        ancestor = node.parent if node is not None else None
+        while (
+            ancestor is not None
+            and ancestor is not self.tree_core.root_node
+            and len(ancestor.children) == 1
+        ):
+            yield ancestor
+            ancestor = ancestor.parent
+
+    def _mamba_host_snapshot_state(self, node_id: NodeId) -> Optional[bool]:
+        """None when the node or its host snapshot is gone; else whether the
+        snapshot is exposed: its device copy is gone and no node below it,
+        down to the first fork, holds a snapshot on the device."""
+        node = self.tree_core._node_arena.get(node_id)
+        if node is None:
+            return None
+        mamba = node.component_data[ComponentType.MAMBA]
+        if mamba.host_value is None:
+            return None
+        if not node.evicted and mamba.value is not None:
+            return False
+        while len(node.children) == 1:
+            (node,) = node.children.values()
+            if node.component_data[ComponentType.MAMBA].value is not None:
+                return False
+        return True
+
+    def _mamba_defer_tick(self, defer: dict) -> None:
+        """Write the pending snapshots that are due. Runs after each storage
+        backup and once per scheduler pass (check_hicache_events), both at
+        the same points on every rank."""
+        uncovered = defer["uncovered"]
+        if not uncovered:
+            return
+        pending = defer["pending"]
+        for node_id in list(uncovered):
+            entry = pending.get(node_id)
+            if entry is None or entry["below"] is not None:
+                uncovered.pop(node_id, None)
+                continue
+            exposed = self._mamba_host_snapshot_state(node_id)
+            if exposed is None:
+                reason = None
+            elif defer["seq"] - entry["seq"] >= defer["after"]:
+                reason = "w_aged"
+            elif exposed:
+                reason = "w_exposed"
+            else:
+                continue
+            if reason is None or not self._mamba_defer_write(defer, node_id, reason):
+                self._mamba_defer_lost(defer, node_id)
+
+    def _mamba_defer_write(self, defer: dict, node_id: NodeId, reason: str) -> bool:
+        """Issue a pending snapshot's storage write. False when the node or
+        its host snapshot is gone."""
+        operation_id = self._write_mamba_storage(node_id)
+        if operation_id is None:
+            return False
+        entry = defer["pending"].pop(node_id)
+        defer["uncovered"].pop(node_id, None)
+        defer["writing"][operation_id] = (node_id, entry["above"])
+        defer[reason] += 1
+        return True
+
+    def _mamba_defer_lost(self, defer: dict, node_id: Optional[NodeId]) -> None:
+        """The pending snapshot is gone: write the pending one that waited on
+        it instead, or the next one up if that is gone as well."""
+        pending = defer["pending"]
+        while node_id is not None:
+            entry = pending.pop(node_id, None)
+            defer["uncovered"].pop(node_id, None)
+            if entry is None:
+                return
+            defer["lost"] += 1
+            node_id = self._mamba_defer_uncover(defer, entry["above"], node_id)
+            if node_id is not None and self._mamba_defer_write(
+                defer, node_id, "w_rescued"
+            ):
+                return
+
+    @staticmethod
+    def _mamba_defer_uncover(
+        defer: dict, above_id: Optional[NodeId], below_id: NodeId
+    ) -> Optional[NodeId]:
+        """``below_id`` is resolved: the entry that waited on it, if still
+        pending, waits on nothing. Returns that entry's node id."""
+        entry = defer["pending"].get(above_id) if above_id is not None else None
+        if entry is None or entry["below"] != below_id:
+            return None
+        entry["below"] = None
+        defer["uncovered"][above_id] = None
+        return above_id
+
+    def _mamba_storage_write_acked(self, defer: dict, operation_id: int) -> None:
+        """A deferred snapshot's storage write was acked: it supersedes the
+        pending ones above it, up to the first fork."""
+        info = defer["writing"].pop(operation_id, None)
+        if info is None:
+            return
+        node_id, above = info
+        defer["written"] += 1
+        pending = defer["pending"]
+        resolved = [(above, node_id)]
+        for ancestor in self._single_child_ancestors(node_id):
+            entry = pending.pop(ancestor.id, None)
+            if entry is not None:
+                defer["uncovered"].pop(ancestor.id, None)
+                defer["superseded"] += 1
+                resolved.append((entry["above"], ancestor.id))
+        # An entry beyond a fork that appeared meanwhile is on its own again.
+        for above_id, below_id in resolved:
+            self._mamba_defer_uncover(defer, above_id, below_id)
+
+    def _mamba_defer_forget_all(self) -> None:
+        """The cache is being reset: pending snapshots cannot be written any
+        more, and the acks of writes in flight are dropped with the
+        controller's queues."""
+        defer = getattr(self, "_mamba_defer_state", None)
+        if defer:
+            defer["lost"] += len(defer["pending"]) + len(defer["writing"])
+            defer["pending"].clear()
+            defer["uncovered"].clear()
+            defer["writing"].clear()
+
+    def _write_mamba_storage(self, node_id: NodeId) -> Optional[int]:
+        """Write only the node's Mamba snapshot (and pools derived from it)
+        to storage; the node's host values stay locked until the ack, as for
+        any storage backup. Returns the storage operation id, or None when
+        the node or its host snapshot is gone."""
+        if self.tree_core._node_arena.get(node_id) is None:
+            return None
+        transfers = self.tree_core.build_hicache_transfers(
+            ComponentType.MAMBA, node_id, CacheTransferPhase.BACKUP_STORAGE
+        )
+        if not transfers:
+            return None
+        comp_xfers = {ComponentType.MAMBA: transfers}
+        no_kv = torch.empty(0, dtype=torch.int64)
+        sidecar_xfers = self._build_sidecar_transfers(
+            CacheTransferPhase.BACKUP_STORAGE,
+            PoolTransfer(name=PoolName.KV, host_indices=no_kv, keys=[]),
+            comp_xfers,
+        )
+        operation_id = self.cache_controller.write_storage(
+            no_kv, [], [], None, extra_pools=[*transfers, *sidecar_xfers]
+        )
+        self.ongoing_backup[operation_id] = (
+            node_id,
+            self.inc_host_lock_ref(node_id).to_dec_params(),
+        )
+        return operation_id
 
     def _is_tp_leader(self) -> bool:
         """True on TP rank 0 (or without a TP group); for once-per-cell logs."""
@@ -1732,7 +2060,7 @@ class UnifiedRadixCache(BasePrefixCache):
 
     def _maybe_log_file_io(self) -> None:
         """SGLANG_HICACHE_FILE_IO_LOG_INTERVAL: cumulative per-kind storage
-        writes and reads of this rank."""
+        writes and reads of this rank, and the Mamba deferral counters."""
         try:
             interval = getattr(self, "_file_io_log_interval", None)
             if interval is None:
@@ -1751,6 +2079,22 @@ class UnifiedRadixCache(BasePrefixCache):
                     f"{kind}_w_files={row['w_files']} {kind}_w_bytes={row['w_bytes']} "
                     f"{kind}_w_skipped={row['w_skipped']} "
                     f"{kind}_r_files={row['r_files']} {kind}_r_bytes={row['r_bytes']}"
+                )
+            defer = getattr(self, "_mamba_defer_state", None) or None
+            if defer is not None:
+                # pending: all waiting; covered: of those, waiting on a pending
+                # descendant; writing: storage write issued, not yet acked;
+                # w_*: writes issued by reason.
+                parts.append(
+                    f"mamba_deferred={defer['deferred']} "
+                    f"mamba_superseded={defer['superseded']} "
+                    f"mamba_written={defer['written']} mamba_lost={defer['lost']} "
+                    f"mamba_pending={len(defer['pending'])} "
+                    f"mamba_covered={len(defer['pending']) - len(defer['uncovered'])} "
+                    f"mamba_writing={len(defer['writing'])} "
+                    f"mamba_w_aged={defer['w_aged']} "
+                    f"mamba_w_exposed={defer['w_exposed']} "
+                    f"mamba_w_rescued={defer['w_rescued']}"
                 )
             logger.info("HiCache file io %s", " ".join(parts) or "none")
         except Exception as e:
@@ -2679,6 +3023,9 @@ class UnifiedRadixCache(BasePrefixCache):
                     if entry is not None:
                         node_id, lock_params = entry
                         self.dec_host_lock_ref(node_id, lock_params)
+                    defer = getattr(self, "_mamba_defer_state", None)
+                    if defer:
+                        self._mamba_storage_write_acked(defer, operation.id)
                 if (
                     log_metrics
                     and self.enable_storage_metrics
@@ -3107,6 +3454,9 @@ class UnifiedRadixCache(BasePrefixCache):
         if self.buffer_pipeline is not None:
             self.buffer_pipeline.flush_pending_writes()
         if self.enable_storage:
+            defer = getattr(self, "_mamba_defer_state", None)
+            if defer:
+                self._mamba_defer_tick(defer)
             self._maybe_log_file_io()
         if self.enable_storage_metrics and self.storage_metrics_collector is not None:
             storage_metrics = self.cache_controller.storage_backend.get_stats()
