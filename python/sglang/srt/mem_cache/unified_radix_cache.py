@@ -1719,6 +1719,43 @@ class UnifiedRadixCache(BasePrefixCache):
             self.inc_host_lock_ref(node_id).to_dec_params(),
         )
 
+    def _is_tp_leader(self) -> bool:
+        """True on TP rank 0 (or without a TP group); for once-per-cell logs."""
+        leader = getattr(self, "_tp_leader", None)
+        if leader is None:
+            leader = (
+                self.tp_group is None
+                or torch.distributed.get_rank(group=self.tp_group) == 0
+            )
+            self._tp_leader = leader
+        return leader
+
+    def _maybe_log_file_io(self) -> None:
+        """SGLANG_HICACHE_FILE_IO_LOG_INTERVAL: cumulative per-kind storage
+        writes and reads of this rank."""
+        try:
+            interval = getattr(self, "_file_io_log_interval", None)
+            if interval is None:
+                interval = envs.SGLANG_HICACHE_FILE_IO_LOG_INTERVAL.get()
+                self._file_io_log_interval = interval
+                self._file_io_log_next = time.monotonic() + interval
+            if interval <= 0 or time.monotonic() < self._file_io_log_next:
+                return
+            self._file_io_log_next = time.monotonic() + interval
+            if not self._is_tp_leader():
+                return
+            stats = getattr(self.cache_controller.storage_backend, "io_stats", None)
+            parts = []
+            for kind, row in sorted((stats.snapshot() if stats else {}).items()):
+                parts.append(
+                    f"{kind}_w_files={row['w_files']} {kind}_w_bytes={row['w_bytes']} "
+                    f"{kind}_w_skipped={row['w_skipped']} "
+                    f"{kind}_r_files={row['r_files']} {kind}_r_bytes={row['r_bytes']}"
+                )
+            logger.info("HiCache file io %s", " ".join(parts) or "none")
+        except Exception as e:
+            logger.warning("HiCache file io log failed: %r", e)
+
     def is_backuped(self, node_id: NodeId) -> bool:
         return self.tree_core.is_backuped(node_id)
 
@@ -3069,6 +3106,8 @@ class UnifiedRadixCache(BasePrefixCache):
             )
         if self.buffer_pipeline is not None:
             self.buffer_pipeline.flush_pending_writes()
+        if self.enable_storage:
+            self._maybe_log_file_io()
         if self.enable_storage_metrics and self.storage_metrics_collector is not None:
             storage_metrics = self.cache_controller.storage_backend.get_stats()
             if storage_metrics is None:

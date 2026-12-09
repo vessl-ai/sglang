@@ -152,6 +152,9 @@ class PoolTransferResult:
         self.extra_pool_hit_pages.update(results)
 
 
+_POOL_NAME_VALUES = frozenset(pool.value for pool in PoolName)
+
+
 def count_pool_hits(results: dict[str, List[bool]]) -> dict[str, int]:
     return {
         name: (rs.index(False) if False in rs else len(rs))
@@ -370,6 +373,37 @@ class MetadataCache:
             self.cache.clear()
 
 
+class FileIoStats:
+    """Cumulative files and bytes the file backend wrote and read, per kind
+    of file (SGLANG_HICACHE_FILE_IO_LOG_INTERVAL). Thread-safe."""
+
+    FIELDS = ("w_files", "w_bytes", "w_skipped", "r_files", "r_bytes")
+
+    def __init__(self):
+        self._lock = threading.Lock()
+        self._kinds: dict[str, dict[str, int]] = {}
+
+    @staticmethod
+    def kind_of(storage_key: str) -> str:
+        """kv for a plain page key; else the pool name the key carries."""
+        _, dot, suffix = storage_key.rpartition(".")
+        return suffix if dot and suffix in _POOL_NAME_VALUES else PoolName.KV.value
+
+    def add(self, storage_key: str, field: str, files: int, num_bytes: int = 0):
+        kind = self.kind_of(storage_key)
+        with self._lock:
+            row = self._kinds.setdefault(kind, dict.fromkeys(self.FIELDS, 0))
+            if field == "w_skipped":
+                row["w_skipped"] += files
+            else:
+                row[f"{field}_files"] += files
+                row[f"{field}_bytes"] += num_bytes
+
+    def snapshot(self) -> dict[str, dict[str, int]]:
+        with self._lock:
+            return {kind: dict(row) for kind, row in self._kinds.items()}
+
+
 class HiCacheFile(HiCacheStorage):
     def __init__(
         self, storage_config: HiCacheStorageConfig, file_path: str = "/tmp/hicache"
@@ -448,6 +482,12 @@ class HiCacheFile(HiCacheStorage):
                 self.metadata_cache.remove if self.metadata_cache is not None else None
             ),
         )
+        # SGLANG_HICACHE_FILE_IO_LOG_INTERVAL: per-kind write and read totals.
+        self.io_stats = (
+            FileIoStats()
+            if envs.SGLANG_HICACHE_FILE_IO_LOG_INTERVAL.get() > 0
+            else None
+        )
 
     def _get_suffixed_key(self, key: str) -> str:
         # Mamba state is TP-sharded even when the model's MLA KV is replicated.
@@ -494,6 +534,8 @@ class HiCacheFile(HiCacheStorage):
                 buf = memoryview(target_location.view(torch.uint8).contiguous().numpy())
                 if f.readinto(buf) != expected:
                     raise IOError(f"Short read for {suffixed}")
+            if self.io_stats is not None:
+                self.io_stats.add(key, "r", 1, expected)
             self._evictor.touch(suffixed, tensor_path)
             if self.metadata_cache is not None:
                 self.metadata_cache.add(suffixed)
@@ -531,6 +573,8 @@ class HiCacheFile(HiCacheStorage):
         if self.exists(key):
             logger.debug(f"Key {key} already exists. Skipped.")
             self._evictor.touch(suffixed, tensor_path)
+            if self.io_stats is not None:
+                self.io_stats.add(key, "w_skipped", 1)
             return True
 
         tmp_path = None
@@ -549,6 +593,8 @@ class HiCacheFile(HiCacheStorage):
             value.contiguous().view(dtype=torch.uint8).numpy().tofile(tmp_path)
             os.replace(tmp_path, tensor_path)
             self._evictor.commit(suffixed)
+            if self.io_stats is not None:
+                self.io_stats.add(key, "w", 1, value_bytes)
             if self.metadata_cache is not None:
                 self.metadata_cache.add(suffixed)
             return True

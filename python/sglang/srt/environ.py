@@ -760,6 +760,10 @@ class Envs:
     # under a key that covers the whole group, and storage restores whole
     # groups only. Off keeps the page grid and the page keys.
     SGLANG_KPOOL_BRANCH_SAFE = EnvBool(False)
+    # File backend: log one line every this many seconds (TP rank 0) with
+    # cumulative files and bytes written to and read from storage per kind
+    # (kv, indexer, mamba, ...). 0: off.
+    SGLANG_HICACHE_FILE_IO_LOG_INTERVAL = EnvFloat(0.0)
     SGLANG_HUGEPAGE_SIZE = EnvStr("")
 
     # ===================================================================
