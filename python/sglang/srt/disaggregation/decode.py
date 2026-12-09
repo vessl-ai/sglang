@@ -121,6 +121,7 @@ from sglang.srt.mem_cache.allocator import BaseTokenToKVPoolAllocator
 from sglang.srt.mem_cache.allocator.hisparse import (
     DeepSeekV4HiSparseTokenToKVPoolAllocator,
 )
+from sglang.srt.mem_cache.allocator.mamba import MambaSlotAllocator
 from sglang.srt.mem_cache.allocator.swa import is_swa_req_ring
 from sglang.srt.mem_cache.base_prefix_cache import (
     BasePrefixCache,
@@ -1995,6 +1996,24 @@ class DecodePreallocQueue(DecodeHiCachePreallocMixin):
                             window_allocatable_tokens=window_allocatable_tokens,
                         ),
                     )
+                    if diag.lookahead_k:
+                        diag.lookahead(
+                            decode_req.req.rid,
+                            lambda: self._hc_lookahead_candidates(
+                                queue, i, indices_to_remove, rids_to_check, diag.lookahead_k
+                            ),
+                            lambda candidate: self._hc_lookahead_verdict(
+                                candidate,
+                                retractable_tokens=retractable_tokens,
+                                retractable_window_tokens=retractable_window_tokens,
+                                full_allocatable_tokens=full_allocatable_tokens,
+                                window_allocatable_tokens=window_allocatable_tokens,
+                                hisparse_req_budget=hisparse_req_budget,
+                                running_loras=(
+                                    running_loras if self.scheduler.enable_lora else None
+                                ),
+                            ),
+                        )
                 if prefix_match is not None and prefix_match.l1_prefix_len > 0:
                     self.tree_cache.unlock(decode_req.req.lock)
                     decode_req.req.lock = None
@@ -2142,6 +2161,163 @@ class DecodePreallocQueue(DecodeHiCachePreallocMixin):
         self.note_destinations_queued(len(preallocated_reqs))
 
         return preallocated_reqs, failed_reqs
+
+    def _hc_lookahead_candidates(
+        self,
+        queue: List[DecodeRequest],
+        stop_index: int,
+        indices_to_remove: set,
+        rids_to_check: Optional[set],
+        k: int,
+    ):
+        """INF-1093 lookahead: why the round is not looked at (``pp``, ``radix``),
+        or the first ``k`` (position, request) pairs behind ``stop_index`` that
+        the round did not remove."""
+        if (
+            rids_to_check is not None
+            or getattr(self.token_to_kv_pool_allocator, "stage_capacity", None)
+            is not None
+        ):
+            return "pp"
+        if get_disagg().disaggregation_decode_enable_radix_cache:
+            # A candidate's prefix would have to be matched and locked.
+            return "radix"
+        found = []
+        for pos in range(stop_index + 1, len(queue)):
+            if len(found) >= k:
+                break
+            if pos not in indices_to_remove:
+                found.append((pos, queue[pos]))
+        return found
+
+    def _hc_lookahead_verdict(
+        self,
+        decode_req: DecodeRequest,
+        *,
+        retractable_tokens: int,
+        retractable_window_tokens: Optional[Dict[str, int]],
+        full_allocatable_tokens: int,
+        window_allocatable_tokens: Optional[Dict[str, int]],
+        hisparse_req_budget,
+        running_loras: Optional[set],
+    ) -> str:
+        """The first condition ``move_preallocated`` would find unmet for
+        ``decode_req`` alone in the refused request's place, on that round's
+        budgets, in the loop's order; ``fit`` when none. Reads only: nothing is
+        allocated, evicted, locked, reclaimed or loaded (radix cache off, so no
+        prefix is matched)."""
+        req = decode_req.req
+        if not decode_req.waiting_for_input:
+            return "handshake"
+        if self.req_to_metadata_buffer_idx_allocator.available_size() <= 0:
+            return "metadata"
+        if self.scheduler.enable_lora:
+            drainer = self.scheduler.lora_drainer
+            if drainer and not drainer.can_schedule(req):
+                return "lora"
+            if req.lora_id not in running_loras:
+                # can_schedule_lora_req may start loading the adapter.
+                return "lora_unknown"
+        if (
+            get_disagg().disaggregation_decode_host_receive_threshold < 1
+            and not decode_req.is_rebootstrap
+            and not _is_fake_transfer(req)
+            and decode_req.kv_receiver.supports_host_destination
+            and self.scheduler.pool_stats_observer.get_pool_stats().full_token_usage
+            >= get_disagg().disaggregation_decode_host_receive_threshold
+        ):
+            return "host_path"
+        if self.req_to_token_pool.available_size() <= 0:
+            return "req_slot"
+        mamba = self._hc_lookahead_mamba(req)
+        if mamba is not None:
+            return mamba
+        if hisparse_req_budget <= 0:
+            return "hisparse"
+
+        allocator = self.token_to_kv_pool_allocator
+        if hc_prealloc_diag.state_free_group_open(allocator):
+            # The capacity read would free the group's state slots first.
+            return "kv_unknown"
+        fill_len = pre_alloc_fill_len(req)
+        required_alloc_tokens = self._required_alloc_tokens(
+            fill_len=fill_len, prefix_len=0
+        )
+        full_required_for_admission = self._required_admission_tokens(
+            req, required_alloc_tokens, 0, retractable_tokens
+        )
+        window_admission_tokens = None
+        if self._uses_swa_tail_prealloc():
+            _, window_required = self._prealloc_required(req)
+            window_lens = self._window_tails(pre_alloc_fill_len(req))
+            max_new_tokens = min(req.sampling_params.max_new_tokens, CLIP_MAX_NEW_TOKEN)
+            window_admission_tokens = {
+                name: max(
+                    required,
+                    window_lens[name]
+                    + max_new_tokens
+                    - (retractable_window_tokens or {}).get(name, 0),
+                )
+                for name, required in window_required.items()
+            }
+        reservation = self._prealloc_demand(
+            req,
+            full_required_for_admission,
+            reserved=True,
+            state_slots=self._pending_state_slots(req),
+            window_tokens=window_admission_tokens,
+        )
+        if self._prealloc_reservation_fits(
+            reservation,
+            full_allocatable_tokens=full_allocatable_tokens,
+            window_allocatable_tokens=window_allocatable_tokens,
+        ):
+            return "fit"
+        return "kv"
+
+    def _hc_lookahead_mamba(self, req: Req) -> Optional[str]:
+        """``ensure_mamba_capacity``'s answer for ``req`` without its eviction:
+        None when the slots fit now, ``mamba`` when they do not and nothing
+        evictable holds state, ``mamba_unknown`` when eviction might fill them
+        or no read answers without changing the allocator."""
+        pool = self.req_to_token_pool
+        if not pool.holds_state_slots:
+            return None
+        state = self.token_to_kv_pool_allocator.state
+        needed = state.pending_request_slots(pool, req)
+        tree_cache = self.tree_cache
+        supports_mamba = tree_cache is not None and tree_cache.supports_mamba()
+        if pool.binds_row_units and supports_mamba:
+            rows = int(req.kv.req_pool_idx is None)
+            if needed <= 0 and rows <= 0:
+                return None
+            chain = tree_cache.token_to_kv_pool_allocator
+            units_fit_on = getattr(chain, "_units_fit_on", None)
+            if (
+                units_fit_on is None
+                or getattr(chain, "stage_capacity", None) is not None
+                or hc_prealloc_diag.state_free_group_open(chain)
+            ):
+                return "mamba_unknown"
+            demand = KVDemand(state_slots=needed, request_rows=rows).completed(
+                chain.window_pool_names()
+            )
+            # units_fit's own question, without its free-group settle and
+            # pipeline-stage note.
+            if units_fit_on(chain.pricing_snapshot(), chain.page_demands(demand)):
+                return None
+            return "mamba_unknown"
+        if needed <= 0:
+            return None
+        allocator = state.slots
+        if type(allocator) is not MambaSlotAllocator:
+            # A byte-coordinated slot allocator answers through the chain.
+            return "mamba_unknown"
+        if allocator.schedulable_available_size() >= needed:
+            return None
+        if supports_mamba and not tree_cache.request_mamba_only:
+            return "mamba_unknown"
+        return "mamba"
 
     def publish_pending_destinations(self) -> None:
         """Send the destinations allocated by an earlier `move_preallocated`,

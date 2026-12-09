@@ -17,10 +17,66 @@ a request's state changes, closing the span of its previous state. States:
 - ``admitted``, ``failed`` (``why`` is ``abort`` or ``reclaim``), ``gone``: the
   request left the queue; one line with ``t0 == t1``, and its memory is dropped.
 
+A ``reject:kv`` span carries ``first`` and ``worst`` (the snapshot of its first
+round and of its round with the largest ``full_required_for_admission -
+full_allocatable_tokens``). What that difference means depends on the
+allocator (``mem_cache.capacity.shares_memory``):
+
+- pools of their own (``shares_memory`` False; ``usage`` and ``page_demands``
+  are null): ``full_allocatable_tokens`` is the owner's available tokens (plus
+  the evictable ones with the decode radix cache) less what the round holds
+  back (decode reservations, retracted requests, HiCache restores), and the
+  check is ``demand.full_tokens <= full_allocatable_tokens``, so the
+  difference is the tokens the request lacked;
+- a shared memory (``ChainAllocator``, ``shares_memory`` True): every budget
+  counts from zero, so ``full_allocatable_tokens`` is minus what the round
+  holds back, ``prealloc_fits`` adds that to the demand, and the difference is
+  the owner demand charged (the request's tokens plus the held-back ones), not
+  a deficit. Per band, ``page_demands`` (pages charged) against ``usage``
+  (``[capacity, available estimate]``) shows which band ran short; that
+  estimate counts neither what eviction would reclaim nor whether the layout
+  (``feasible``) places the pages.
+
 The first line is a ``clock`` line; ``t``, ``t0`` and ``t1`` are
 ``time.monotonic_ns()``. A ``round`` line is written when a round's counts differ
 from the previous round's; ``same`` counts the rounds skipped since the last one.
 Recording never raises into the scheduler: a failure drops the record.
+
+Lookahead (INF-1093), on when ``SGLANG_HC_PREALLOC_LOOKAHEAD=<K>`` is 1 or more
+as well (``clock`` carries ``lookahead``: K, 0 when off; a value that is not a
+non-negative integer is warned about and taken as 0). In a round whose loop
+breaks on a KV reservation refusal, the first K queue entries behind the refused
+request (``by_rid``) that the round did not remove are each judged alone, in the
+refused request's place, on that round's budgets: the checks the loop would have
+made had it continued, in its order, with no budget taken between candidates and
+nothing allocated, evicted, locked or reclaimed. A ``lookahead`` line holds
+``t0``, ``t1``, ``rounds``, ``by_rid``, ``k``, ``skipped``, ``cands`` (``rid``,
+``pos``, ``verdict``, ``queued_t``: the round it was first seen in the queue,
+``ready_t``: the first round it was ``waiting_for_input``, or null),
+``verdicts`` (count per verdict in one round), ``cost_ns`` and ``cost_max_ns``
+(the judging time summed over and the largest in its rounds). Consecutive rounds
+with the same ``by_rid``, ``skipped`` and (rid, verdict) list fold into one line;
+the line is written when a different one comes, when a round does not break on
+KV, and at ``close``. ``skipped`` is null when judged, ``pp`` under PP consensus
+or pipeline-stage capacity, ``radix`` with the decode radix cache (a candidate's
+prefix would have to be locked), ``error`` when the round's lookahead failed;
+skipped rounds have no ``cands``. So the KV-stopped ``round`` count less the
+``lookahead`` ``rounds`` is what was not looked at. Verdicts, the first unmet
+condition:
+
+- ``handshake``: not ``waiting_for_input`` yet (counted as a candidate);
+- ``metadata``, ``req_slot``, ``hisparse``: no free metadata buffer, request
+  slot, or HiSparse budget;
+- ``lora``: the LoRA drainer holds the adapter; ``lora_unknown``: the adapter is
+  not running and asking whether it loads would start loading it;
+- ``host_path``: the request would take the host receive path, whose
+  preallocation is not tried;
+- ``mamba``: its state slots do not fit and nothing evictable holds state;
+  ``mamba_unknown``: they do not fit without eviction, or no read answers it
+  without changing the allocator;
+- ``kv``: the KV reservation does not fit; ``kv_unknown``: the state free group
+  holds slots a capacity read would free first, so it was not asked;
+- ``fit``: every condition holds; ``error``: judging it raised.
 """
 
 from __future__ import annotations
@@ -35,6 +91,7 @@ from typing import Any, Callable, Dict, Iterable, List, Optional
 logger = logging.getLogger(__name__)
 
 PREALLOC_DIAG_DIR_ENV = "SGLANG_HC_PREALLOC_DIAG_DIR"
+PREALLOC_LOOKAHEAD_ENV = "SGLANG_HC_PREALLOC_LOOKAHEAD"
 
 FLUSH_LINES = 256
 FLUSH_INTERVAL_NS = 1_000_000_000
@@ -64,10 +121,38 @@ def create(queue) -> Optional["PreallocDiag"]:
             max_running_requests=queue.scheduler.max_running_requests,
             metadata_slots=queue.req_to_metadata_buffer_idx_allocator.size,
             req_slots=queue.req_to_token_pool.size,
+            lookahead=lookahead_k(),
         )
     except Exception as exc:
         logger.warning("Prealloc diag off, cannot start: %r", exc)
         return None
+
+
+def lookahead_k() -> int:
+    """K from ``SGLANG_HC_PREALLOC_LOOKAHEAD``: 0 when unset, and when it is not a
+    non-negative integer (with a warning)."""
+    raw = os.environ.get(PREALLOC_LOOKAHEAD_ENV, "").strip()
+    if not raw:
+        return 0
+    try:
+        k = int(raw)
+    except ValueError:
+        k = -1
+    if k < 0:
+        logger.warning(
+            "%s=%r is not a non-negative integer; lookahead off",
+            PREALLOC_LOOKAHEAD_ENV,
+            raw,
+        )
+        return 0
+    return k
+
+
+def state_free_group_open(allocator) -> bool:
+    """Whether the allocator's state band holds frees in an open group, which a
+    capacity read of a chain allocator settles first (a state change)."""
+    state = getattr(allocator, "mamba_allocator", None)
+    return bool(state is not None and getattr(state, "free_group", None))
 
 
 def kv_snapshot(
@@ -181,9 +266,11 @@ class PreallocDiag:
         max_running_requests: Optional[int],
         metadata_slots: int,
         req_slots: int,
+        lookahead: int = 0,
         clock: Callable[[], int] = time.monotonic_ns,
     ):
         self._clock = clock
+        self.lookahead_k = 0
         self.path = os.path.join(
             directory, f"prealloc-diag-dp{dp_rank}-pid{os.getpid()}.jsonl"
         )
@@ -198,6 +285,12 @@ class PreallocDiag:
         self._same = 0
         self._file = None
         self._broken = False
+        # Lookahead: first-seen and first-ready times by rid, the folded line
+        # pending (its key, its record), and whether this round looked.
+        self._queued_t: Dict[str, int] = {}
+        self._ready_t: Dict[str, int] = {}
+        self._la: Optional[tuple] = None
+        self._looked = False
         try:
             self._file = open(self.path, "a", encoding="utf-8")
         except OSError as exc:
@@ -216,6 +309,7 @@ class PreallocDiag:
                 "max_running_requests": max_running_requests,
                 "metadata_slots": metadata_slots,
                 "req_slots": req_slots,
+                "lookahead": lookahead,
             }
         )
         logger.info(
@@ -224,6 +318,14 @@ class PreallocDiag:
             dp_rank,
             self.path,
         )
+        if lookahead > 0:
+            self.lookahead_k = lookahead
+            logger.info(
+                "%s applied: KV-stopped rounds judge the next %d requests of DP rank %d",
+                PREALLOC_LOOKAHEAD_ENV,
+                lookahead,
+                dp_rank,
+            )
         atexit.register(self.close)
 
     # -- writing --------------------------------------------------------------
@@ -253,6 +355,8 @@ class PreallocDiag:
         if self._same and not self._broken:
             # The last skipped round, so the rounds the lines count stay whole.
             self._write_round(self._last_round_t, self._last_round, self._same - 1)
+        if not self._broken:
+            self._flush_lookahead()
         self.flush()
         if self._file is not None:
             try:
@@ -266,6 +370,7 @@ class PreallocDiag:
     def begin_round(self) -> None:
         self._notes = {}
         self._stop = None
+        self._looked = False
 
     def failed(self, rid: str, why: str) -> None:
         self._notes[rid] = ("failed", {"why": why}, why != "abort")
@@ -314,6 +419,113 @@ class PreallocDiag:
             self._end_round(list(queue), rids_to_check)
         except Exception:
             logger.debug("Prealloc diag dropped a round", exc_info=True)
+        if self.lookahead_k:
+            try:
+                self._lookahead_end_round(list(queue))
+            except Exception:
+                logger.debug("Prealloc diag dropped a lookahead round", exc_info=True)
+
+    # -- lookahead ----------------------------------------------------------------
+
+    def lookahead(
+        self,
+        by_rid: str,
+        candidates: Callable[[], Any],
+        verdict: Callable[[Any], str],
+    ) -> None:
+        """One KV-stopped round's lookahead. ``candidates`` returns a skip reason
+        or the (position, decode request) pairs to judge; ``verdict`` judges one.
+        Never raises."""
+        try:
+            t0 = self._clock()
+            self._looked = True
+            try:
+                found = candidates()
+                if isinstance(found, str):
+                    skipped, cands = found, []
+                else:
+                    skipped, cands = None, []
+                    for pos, decode_req in found:
+                        cands.append(self._judge(pos, decode_req, verdict, t0))
+            except Exception:
+                logger.debug("Prealloc diag lookahead failed", exc_info=True)
+                skipped, cands = "error", []
+            self._fold_lookahead(by_rid, skipped, cands, t0, self._clock() - t0)
+        except Exception:
+            logger.debug("Prealloc diag dropped a lookahead", exc_info=True)
+
+    def _judge(self, pos, decode_req, verdict, t) -> Dict[str, Any]:
+        rid = decode_req.req.rid
+        try:
+            judged = verdict(decode_req)
+        except Exception:
+            logger.debug("Prealloc diag lookahead verdict failed", exc_info=True)
+            judged = "error"
+        queued_t = self._queued_t.setdefault(rid, t)
+        if decode_req.waiting_for_input:
+            self._ready_t.setdefault(rid, t)
+        return {
+            "rid": rid,
+            "pos": pos,
+            "verdict": judged,
+            "queued_t": queued_t,
+            "ready_t": self._ready_t.get(rid),
+        }
+
+    def _fold_lookahead(self, by_rid, skipped, cands, t, cost) -> None:
+        key = (by_rid, skipped, tuple((c["rid"], c["verdict"]) for c in cands))
+        if self._la is not None and self._la[0] == key:
+            record = self._la[1]
+            record["rounds"] += 1
+            record["t1"] = t
+            record["cost_ns"] += cost
+            record["cost_max_ns"] = max(record["cost_max_ns"], cost)
+            return
+        self._flush_lookahead()
+        verdicts: Dict[str, int] = {}
+        for c in cands:
+            verdicts[c["verdict"]] = verdicts.get(c["verdict"], 0) + 1
+        self._la = (
+            key,
+            {
+                "type": "lookahead",
+                "t0": t,
+                "t1": t,
+                "rounds": 1,
+                "by_rid": by_rid,
+                "k": self.lookahead_k,
+                "skipped": skipped,
+                "cands": cands,
+                "verdicts": verdicts,
+                "cost_ns": cost,
+                "cost_max_ns": cost,
+            },
+        )
+
+    def _flush_lookahead(self) -> None:
+        if self._la is not None:
+            record, self._la = self._la[1], None
+            self._append(record)
+
+    def _lookahead_end_round(self, queue: List) -> None:
+        if not self._looked:
+            # Not broken on KV, or ran to its end: the folded line is complete.
+            self._flush_lookahead()
+        t = self._clock()
+        notes = self._notes
+        present = set()
+        for decode_req in queue:
+            rid = decode_req.req.rid
+            note = notes.get(rid)
+            if note is not None and note[0] in TERMINAL:
+                continue
+            present.add(rid)
+            self._queued_t.setdefault(rid, t)
+            if decode_req.waiting_for_input:
+                self._ready_t.setdefault(rid, t)
+        for times in (self._queued_t, self._ready_t):
+            for rid in [r for r in times if r not in present]:
+                del times[rid]
 
     # -- the state machine ------------------------------------------------------
 
