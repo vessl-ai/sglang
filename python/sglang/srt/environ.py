@@ -745,6 +745,15 @@ class Envs:
     # the KV + MAMBA stack, whose host and storage hits restore KV without its
     # index-K, so the indexer then reads whatever the device slots last held.
     SGLANG_HICACHE_MAMBA_DSA_INDEXER = EnvBool(False)
+    # DSA models whose index keys are kpool-compressed (GLM-5.3-Flash: kpool 4)
+    # keep the pooled keys of a whole page x kpool token group in the group's
+    # first page. A radix prefix shared page by page lets two branches that
+    # diverge inside a group share that page, so one branch reads (or, extending
+    # from a mid-group prefix, overwrites) the other's pooled keys. On: the
+    # radix tree matches, splits and keeps prefixes only in whole groups, and
+    # the Mamba checkpoint grid widens to whole groups so states land on them.
+    # Off keeps the page grid.
+    SGLANG_KPOOL_BRANCH_SAFE = EnvBool(False)
     SGLANG_HUGEPAGE_SIZE = EnvStr("")
 
     # ===================================================================

@@ -38,6 +38,7 @@ from sglang.srt.mem_cache.unified_cache.components.tree_component import (
 )
 from sglang.srt.runtime_context import (
     get_exec,
+    kpool_branch_unit,
     mamba_cache_chunk_size,
     mamba_checkpoint_grid,
 )
@@ -74,6 +75,9 @@ class MambaComponent(TreeComponent):
         # params.page_size is the tree page the allocator actually uses, already
         # widened by dcp_size, so it is the one grid a checkpoint depth can land on.
         self.mamba_checkpoint_grid = mamba_checkpoint_grid(params.page_size)
+        # SGLANG_KPOOL_BRANCH_SAFE: the tree keeps whole groups of this many
+        # tokens, so a donated state must sit on a group boundary (0 = off).
+        self.kpool_branch_unit = kpool_branch_unit(params.page_size)
         self.mamba_max_states_per_path = get_exec().mamba.mamba_max_states_per_path
         # HiCache state
         self._mamba_pool_host = None  # set to host mamba pool when HiCache enabled
@@ -535,6 +539,16 @@ class MambaComponent(TreeComponent):
     ) -> Optional[int]:
         if self.cache.enable_mamba_extra_buffer:
             cache_len = req.kv.mamba_last_track_seqlen
+            # The cache truncates the insert to whole groups; a state past that
+            # end would be attached to a node that ends before it.
+            assert (
+                not self.kpool_branch_unit
+                or cache_len is None
+                or cache_len % self.kpool_branch_unit == 0
+            ), (
+                f"SGLANG_KPOOL_BRANCH_SAFE: Mamba state at {cache_len} is not on "
+                f"a {self.kpool_branch_unit}-token group boundary"
+            )
         else:
             cache_len = token_ids_len
             # ReplaySSM (no_buffer): `temporal[slot]` lags the live state by the

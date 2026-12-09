@@ -43,6 +43,8 @@ from sglang.srt.runtime_context import (
     get_schedule,
     get_serving,
     get_spec,
+    kpool_branch_safe_status,
+    mamba_checkpoint_grid,
     publish,
 )
 
@@ -611,6 +613,7 @@ class Scheduler(
         self.token_to_kv_pool_allocator = result.token_to_kv_pool_allocator
         self.disable_radix_cache = result.disable_radix_cache
         self.tree_cache = result.tree_cache
+        self._check_kpool_branch_safe()
         if self.enable_hierarchical_cache:
             cache_controller = self.tree_cache.cache_controller
             if cache_controller is not None:
@@ -1215,6 +1218,36 @@ class Scheduler(
                 f"context_len={self.model_config.context_len}, "
                 f"{'available_cpu_mem' if self.device == 'cpu' else 'available_gpu_mem'}="
                 f"{self.startup_available_gpu_memory_gb:.2f} GB"
+            )
+
+    def _check_kpool_branch_safe(self) -> None:
+        """When SGLANG_KPOOL_BRANCH_SAFE is set: refuse a tree cache that
+        cannot share prefixes in whole groups, and log one startup line
+        saying whether this process's radix tree does."""
+        if not envs.SGLANG_KPOOL_BRANCH_SAFE.get():
+            return
+        tree_page = getattr(self.tree_cache, "page_size", None) or self.page_size
+        unit, reason = kpool_branch_safe_status(tree_page)
+        if unit and getattr(self.tree_cache, "branch_unit", None) != unit:
+            # Only the unified radix tree shares prefixes in whole groups.
+            raise ValueError(
+                "SGLANG_KPOOL_BRANCH_SAFE needs the unified radix cache; this "
+                f"server built {type(self.tree_cache).__name__}."
+            )
+        if unit:
+            logger.info(
+                "SGLANG_KPOOL_BRANCH_SAFE on: active, the radix tree "
+                "matches, splits and keeps prefixes in whole kpool groups of %d "
+                "tokens (page %d); Mamba checkpoint grid %s",
+                unit,
+                tree_page,
+                mamba_checkpoint_grid(tree_page) if self.is_hybrid_ssm else "-",
+            )
+        else:
+            logger.info(
+                "SGLANG_KPOOL_BRANCH_SAFE on: inactive, %s; prefixes "
+                "are shared page by page as without the flag",
+                reason,
             )
 
     def emit_metrics_constants(self) -> None:

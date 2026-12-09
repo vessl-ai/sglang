@@ -1992,12 +1992,72 @@ def mamba_cache_chunk_size() -> int:
     return _of(get_server_args())
 
 
+def kpool_branch_safe_status(tree_page: int) -> tuple[int, str]:
+    """``(unit, reason)`` for SGLANG_KPOOL_BRANCH_SAFE.
+
+    ``unit`` is the token span the radix tree must share and split in so that
+    no two branches share a kpool packed index page: lcm(tree page, page x
+    index_kpool) for a DSA model whose index keys are kpool-compressed (the
+    kpool kernels keep the pooled keys of tokens [64p, 64p + 64 x kpool) in
+    page p, p % kpool == 0). It is 0, with the reason, when the flag is off or
+    the fix has nothing to protect in this process. A resolved answer is
+    memoised per tree page."""
+    from sglang.srt.environ import envs
+
+    if not envs.SGLANG_KPOOL_BRANCH_SAFE.get():
+        return 0, "flag off"
+    server_args = get_server_args()
+    memo = getattr(server_args, "_kpool_branch_memo", None)
+    if memo is not None and tree_page in memo:
+        return memo[tree_page]
+
+    reason = ""
+    unit = 0
+    disagg = get_disagg()
+    if (
+        disagg.disaggregation_mode == "decode"
+        and not disagg.disaggregation_decode_enable_radix_cache
+    ):
+        reason = "decode without a radix cache shares no prefix"
+    elif get_memory().disable_radix_cache:
+        reason = "radix cache disabled"
+    else:
+        from sglang.srt.arg_groups.model_override_base import model_config_of
+        from sglang.srt.configs.model_config import (
+            get_dsa_index_kpool,
+            get_dsa_index_kpool_compress,
+        )
+
+        model_config = model_config_of(server_args)
+        hf = model_config.hf_config
+        if getattr(hf, "index_kpool", None) is None:
+            hf = getattr(model_config, "hf_text_config", hf)
+        kpool = get_dsa_index_kpool(hf)
+        if kpool > 1 and get_dsa_index_kpool_compress(hf):
+            unit = math.lcm(tree_page, kpool * get_schedule().page_size)
+        else:
+            reason = "model has no kpool-compressed DSA index"
+    if getattr(server_args, "_resolution_finished", False):
+        server_args._kpool_branch_memo = {**(memo or {}), tree_page: (unit, reason)}
+    return unit, reason
+
+
+def kpool_branch_unit(tree_page: int) -> int:
+    """The radix share/split unit of SGLANG_KPOOL_BRANCH_SAFE, 0 when off or
+    inactive (see ``kpool_branch_safe_status``)."""
+    return kpool_branch_safe_status(tree_page)[0]
+
+
 def mamba_checkpoint_grid(tree_page: int) -> int:
     """The granularity a donated mamba checkpoint's depth must land on so the
     radix tree can name it. Pass the page the tree actually allocates on: DCP
     widens it past ``mamba_cache_chunk_size``, and deriving that here would be a
-    second copy of a predicate that already lives in the cache builder."""
-    return math.lcm(mamba_cache_chunk_size(), tree_page)
+    second copy of a predicate that already lives in the cache builder. Under
+    SGLANG_KPOOL_BRANCH_SAFE it is widened to the tree's share unit, since a
+    state the tree keeps can only sit on a node boundary."""
+    grid = math.lcm(mamba_cache_chunk_size(), tree_page)
+    unit = kpool_branch_unit(tree_page)
+    return math.lcm(grid, unit) if unit else grid
 
 
 def mamba_track_grid(tree_page: int) -> int:

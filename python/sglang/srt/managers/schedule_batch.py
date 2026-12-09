@@ -9,6 +9,7 @@ from sglang.srt.runtime_context import (
     get_schedule,
     get_serving,
     get_spec,
+    kpool_branch_unit,
     mamba_cache_chunk_size,
     mamba_checkpoint_grid,
     mamba_track_grid,
@@ -2851,7 +2852,24 @@ class ScheduleBatch(ScheduleBatchDisaggregationDecodeMixin):
             # to force the math calculation to retrieve the correct mamba state from h.
             return i + 1
 
-        mask = req.extend_range.length >= checkpoint_grid
+        prefix_len = len(req.prefix_indices)
+        if kpool_branch_unit(self.tree_cache.page_size):
+            # SGLANG_KPOOL_BRANCH_SAFE: the tree keeps whole kpool groups, and a
+            # chunked request's next chunk may start inside one (chunks end on
+            # pages), so the state goes on the absolute grid, not prefix + grid.
+            track_seqlen_aligned = (
+                (prefix_len + req.extend_range.length) // checkpoint_grid
+            ) * checkpoint_grid
+            mask = (
+                track_seqlen_aligned > prefix_len
+                and (track_seqlen_aligned - prefix_len) % cache_chunk_size == 0
+            )
+        else:
+            track_seqlen_aligned = (
+                prefix_len
+                + (req.extend_range.length // checkpoint_grid) * checkpoint_grid
+            )
+            mask = req.extend_range.length >= checkpoint_grid
         track_index = req.kv.mamba_ping_pong_track_buffer[
             req.kv.mamba_next_track_idx
         ].item()
@@ -2868,10 +2886,7 @@ class ScheduleBatch(ScheduleBatchDisaggregationDecodeMixin):
 
             # mamba_track_seqlen_aligned/mamba_last_track_seqlen is actual tracked seqlen. Used to pass to
             # mamba radix cache to track which seqlen this mamba state should store at.
-            mamba_track_seqlen_aligned = (
-                len(req.prefix_indices)
-                + (req.extend_range.length // checkpoint_grid) * checkpoint_grid
-            )
+            mamba_track_seqlen_aligned = track_seqlen_aligned
 
             # A coarser checkpoint grid may not be a model-state boundary, so
             # force retrieval from the intermediate h state in that case.

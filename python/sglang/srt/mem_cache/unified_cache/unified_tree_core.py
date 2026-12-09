@@ -82,6 +82,7 @@ from sglang.srt.mem_cache.utils import (
     get_eviction_strategy,
     split_node_hash_value,
 )
+from sglang.srt.runtime_context import kpool_branch_unit
 
 if TYPE_CHECKING:
     from sglang.srt.managers.schedule_batch import Req
@@ -397,6 +398,8 @@ class UnifiedTreeCore(UnifiedTreeCoreInterface):
         components: dict[ComponentType, TreeComponent],
     ):
         self.page_size = params.page_size
+        # SGLANG_KPOOL_BRANCH_SAFE: the kpool group span, 0 when off or inactive.
+        self.kpool_branch_unit = kpool_branch_unit(self.page_size)
         self.is_eagle = params.is_eagle and ComponentType.MAMBA not in components
         self.enable_hicache = False
         self.enable_storage = False
@@ -432,6 +435,14 @@ class UnifiedTreeCore(UnifiedTreeCoreInterface):
         )
 
         self.reset()
+
+    @property
+    def branch_unit(self) -> int:
+        """The span the tree matches, splits and keeps prefixes in: the page,
+        or under SGLANG_KPOOL_BRANCH_SAFE the kpool group, so that two branches
+        never share a group's packed index page. Page hashes (host and storage
+        keys) stay per page."""
+        return self.kpool_branch_unit or self.page_size
 
     # ==== Tree API ====
 
@@ -705,7 +716,7 @@ class UnifiedTreeCore(UnifiedTreeCoreInterface):
         key, _ = key.maybe_to_bigram_view(self.is_eagle)
         if len(key) == 0:
             return self._empty_match_result
-        key = key.page_aligned(self.page_size)
+        key = key.page_aligned(self.branch_unit)
         if len(key) == 0:
             return self._empty_match_result
 
@@ -743,7 +754,7 @@ class UnifiedTreeCore(UnifiedTreeCoreInterface):
         # match for scheduler prefix indices and locking.
         node = self.root_node
         key_offset = 0
-        child_key = key.child_key_at(key_offset, self.page_size)
+        child_key = key.child_key_at(key_offset, self.branch_unit)
         value: list[torch.Tensor] = []
         best_match_node = node
         best_match_device_node = node
@@ -791,7 +802,7 @@ class UnifiedTreeCore(UnifiedTreeCoreInterface):
             if child.evicted and not child.backuped:
                 break
 
-            prefix_len = child.key.match_at(key, key_offset, page_size=self.page_size)
+            prefix_len = child.key.match_at(key, key_offset, page_size=self.branch_unit)
             full_kv_hit_length += prefix_len
             if prefix_len < len(child.key):
                 node, action = self._split_node(child.key, child, prefix_len)
@@ -806,7 +817,7 @@ class UnifiedTreeCore(UnifiedTreeCoreInterface):
             _update_best_if_valid(node)
             key_offset += prefix_len
             if key_offset < len(key):
-                child_key = key.child_key_at(key_offset, self.page_size)
+                child_key = key.child_key_at(key_offset, self.branch_unit)
 
         return (
             value,
@@ -940,7 +951,7 @@ class UnifiedTreeCore(UnifiedTreeCoreInterface):
         key = params.key
         value = params.value
         key, value = key.maybe_to_bigram_view(self.is_eagle, value)
-        key = key.page_aligned(self.page_size)
+        key = key.page_aligned(self.branch_unit)
         if value is not None:
             value = value[: len(key)]
         else:
@@ -1026,14 +1037,14 @@ class UnifiedTreeCore(UnifiedTreeCoreInterface):
     def _insert_walk_step(self, state: _InsertWalkState) -> None:
         """Process one walked node, appending its barrier actions to the state."""
         key = state.key
-        child_key = key.child_key(self.page_size) if len(key) else None
+        child_key = key.child_key(self.branch_unit) if len(key) else None
         if child_key not in state.node.children:
             state.phase = _InsertPhase.COMMIT
             return
         step_actions = state.pending_actions
         node = state.node.children[child_key]
         self._touch_node(node)
-        prefix_len = node.key.match(key, page_size=self.page_size)
+        prefix_len = node.key.match(key, page_size=self.branch_unit)
         if prefix_len < len(node.key):
             node, action = self._split_node(node.key, node, prefix_len)
             if action is not None:
@@ -1178,7 +1189,7 @@ class UnifiedTreeCore(UnifiedTreeCoreInterface):
         self, key: RadixKey, child: UnifiedTreeNode, split_len: int
     ) -> tuple[UnifiedTreeNode, Optional[CacheAction | ComponentAction]]:
         new_node = self._new_node(priority=child.priority)
-        new_node.children = {key[split_len:].child_key(self.page_size): child}
+        new_node.children = {key[split_len:].child_key(self.branch_unit): child}
         new_node.parent = child.parent
         new_node.key = child.key[:split_len]
         new_node.hit_count = child.hit_count
@@ -1200,7 +1211,7 @@ class UnifiedTreeCore(UnifiedTreeCoreInterface):
 
         for component in self.components:
             component.redistribute_on_node_split(new_parent=new_node, child=child)
-        new_node.parent.children[key.child_key(self.page_size)] = new_node
+        new_node.parent.children[key.child_key(self.branch_unit)] = new_node
 
         # A split of a backuped node tells the cache to fix its publish list.
         action: Optional[CacheAction | ComponentAction] = None
@@ -1239,7 +1250,7 @@ class UnifiedTreeCore(UnifiedTreeCoreInterface):
         new_node.parent = parent
         new_node.key = key
         new_node.component_data[BASE_COMPONENT_TYPE].value = value.clone()
-        parent.children[key.child_key(self.page_size)] = new_node
+        parent.children[key.child_key(self.branch_unit)] = new_node
         self.component_evictable_size_[BASE_COMPONENT_TYPE] += len(value)
         if self.enable_storage or self.enable_external_cache_linker:
             new_node.hash_value = compute_node_hash_values(new_node, self.page_size)
@@ -1743,7 +1754,7 @@ class UnifiedTreeCore(UnifiedTreeCoreInterface):
         for component in self.components:
             component.discard_deleted_session_leaf(node)
 
-        key = node.key.child_key(self.page_size)
+        key = node.key.child_key(self.branch_unit)
         v = node.parent.children.pop(key, None)
         assert v == node
         # Deleted nodes must not linger in duplicate tracking as ghosts.
@@ -1915,13 +1926,13 @@ class UnifiedTreeCore(UnifiedTreeCoreInterface):
         if total_len == 0:
             return InsertResult(prefix_len=0, mamba_exist=True)
 
-        child_key = key.child_key(self.page_size)
+        child_key = key.child_key(self.branch_unit)
         matched_length = 0
         cache_actions: list[CacheAction | ComponentAction] = []
         while len(key) > 0 and child_key in node.children:
             node = node.children[child_key]
             self._touch_node(node)
-            prefix_len = node.key.match(key, page_size=self.page_size)
+            prefix_len = node.key.match(key, page_size=self.branch_unit)
 
             key = key[prefix_len:]
             host_value = host_value[prefix_len:]
@@ -1934,7 +1945,7 @@ class UnifiedTreeCore(UnifiedTreeCoreInterface):
                     cache_actions.append(action)
 
             if len(key):
-                child_key = key.child_key(self.page_size)
+                child_key = key.child_key(self.branch_unit)
 
         result = InsertResult(
             prefix_len=matched_length,
