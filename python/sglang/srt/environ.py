@@ -848,6 +848,11 @@ class Envs:
     # /checkpoint/restore attaches the L3 client on a second thread while the
     # PD transport is built (the request's overlap_l3 overrides this).
     SGLANG_CHECKPOINT_RESTORE_OVERLAP_L3 = EnvBool(False)
+    # Seconds the --checkpoint-prepare-on-startup request may wait for
+    # /checkpoint/prepare to answer. A prefill engine answers only after it has
+    # returned its HiCache host pool (SGLANG_CHECKPOINT_RELEASE_HOST_POOL),
+    # which can take minutes on a large pool: raise it there.
+    SGLANG_CHECKPOINT_PREPARE_ON_STARTUP_TIMEOUT_S = EnvFloat(60)
 
     # ===================================================================
     # Mooncake store
