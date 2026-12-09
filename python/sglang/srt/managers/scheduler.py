@@ -2257,6 +2257,7 @@ class Scheduler(
             ),
             before_release=lambda: checkpoint_transport.before_kv_release(self),
             prepare_refusal=lambda: checkpoint_transport.prepare_refusal(self),
+            poll=lambda: checkpoint_transport.poll_host_pool_background(self),
         )
 
     def init_lora_drainer(self) -> None:
@@ -4937,6 +4938,9 @@ class Scheduler(
             )
 
         try:
+            # The L3 client registers the host pool: a pool the last
+            # /checkpoint/restore is still bringing back has to be there first.
+            checkpoint_transport.wait_for_host_pool_background(self, "l3_attach")
             ok, msg = self.tree_cache.attach_storage_backend(
                 storage_backend=recv_req.hicache_storage_backend,
                 storage_backend_extra_config_json=recv_req.hicache_storage_backend_extra_config_json,

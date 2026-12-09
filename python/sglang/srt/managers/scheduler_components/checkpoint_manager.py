@@ -48,6 +48,9 @@ class SchedulerCheckpointManager:
         # Why `before_release` would refuse before anything is released, or
         # None: checked with the other refusals, before generation is paused.
         prepare_refusal: Optional[Callable[[], Optional[str]]] = None,
+        # Called every scheduler iteration: finishes what a restore left
+        # running on another thread. What it raises ends the scheduler.
+        poll: Optional[Callable[[], None]] = None,
     ) -> None:
         self._enable_memory_saver = enable_memory_saver
         self._pp_size = pp_size
@@ -62,6 +65,7 @@ class SchedulerCheckpointManager:
         self._after_restore = after_restore
         self._before_release = before_release
         self._prepare_refusal = prepare_refusal
+        self._poll = poll
         self.state = CheckpointState.RUNNING
         self._error = ""
         # Tokenizer workers whose startup warmup is done (STARTUP_READY).
@@ -132,6 +136,8 @@ class SchedulerCheckpointManager:
 
     def check_pending(self) -> None:
         """Finish preparing once the drain is complete."""
+        if self._poll is not None:
+            self._poll()
         if self.state != CheckpointState.PREPARING or not self._is_drained():
             return
         try:

@@ -700,17 +700,26 @@ def build_transport_on_restore(
     host pool released at prepare (SGLANG_CHECKPOINT_RELEASE_HOST_POOL) is
     faulted in and registered again before the L3 client is attached.
     `overlap_l3` (request) or SGLANG_CHECKPOINT_RESTORE_OVERLAP_L3 (env) runs
-    that and the L3 attach on a second thread beside the PD transport build."""
-    from sglang.srt.mem_cache.host_pool_checkpoint import restore_host_pool
+    that and the L3 attach on a second thread beside the PD transport build.
+    With SGLANG_CHECKPOINT_HOST_POOL_BACKGROUND, and nothing in this restore
+    that registers the pool elsewhere, the pool is brought back on a thread
+    this restore does not wait for, started after the PD transport is built
+    (host_pool_checkpoint.HostPoolBackgroundRestore; see below)."""
+    from sglang.srt.mem_cache.host_pool_checkpoint import (
+        background_refusal,
+        restore_host_pool,
+    )
 
     fill_kv_region(scheduler, kv_fill or envs.SGLANG_CHECKPOINT_RESTORE_KV_FILL.get())
     apply_kv_region_image(scheduler)
     restore_kv_initial_state(scheduler)
     defer_pd = getattr(scheduler, "pd_transport_deferred", False)
     defer_l3 = getattr(scheduler, "hicache_storage_deferred", False)
+    may_defer = _host_pool_in_background(defer_l3)
     if not (defer_pd or defer_l3):
-        restore_host_pool(scheduler)
+        restore_host_pool(scheduler, may_defer=may_defer)
         check_pd_registration(scheduler)
+        _mark_host_pool_ready(scheduler)
         return
 
     tic = time.perf_counter()
@@ -730,11 +739,74 @@ def build_transport_on_restore(
     else:
         overlap = False
     if overlap:
+        # Never in the background: overlap needs the deferred L3 client.
         _build_overlapped(scheduler, ip)
     else:
-        restore_host_pool(scheduler)
-        if defer_pd:
-            _build_pd_transport(scheduler, ip)
-        if defer_l3:
-            _attach_hicache_storage(scheduler)
+        # A background thread's cudaHostRegister calls hold up the PD
+        # transport's registration of the GPU KV memory (mr_registration) and
+        # the CUDA calls around it, so that thread starts once they are done.
+        # A pool that restore_host_pool would still bring back synchronously
+        # (background_refusal) is registered first, as without the env.
+        late = may_defer and background_refusal(scheduler) is None
+        if not late:
+            restore_host_pool(scheduler, may_defer=may_defer)
+        try:
+            if defer_pd:
+                _build_pd_transport(scheduler, ip)
+            if defer_l3:
+                _attach_hicache_storage(scheduler)
+        finally:
+            # Also when the build fails: the restore then fails, but the
+            # scheduler goes on, and a released pool must not be left with
+            # nothing holding the transfers back.
+            if late:
+                restore_host_pool(scheduler, may_defer=True)
     _log_phase("total", time.perf_counter() - tic, overlap_l3=int(overlap))
+    _mark_host_pool_ready(scheduler)
+
+
+def _host_pool_in_background(defer_l3: bool) -> bool:
+    """Whether this restore may leave the host pool to a background thread
+    (SGLANG_CHECKPOINT_HOST_POOL_BACKGROUND): only when nothing else registers
+    the pool during the restore. The L3 client registers it with its own
+    transfer engine at the attach, and the decode host receive registers it
+    with the PD transport."""
+    if not envs.SGLANG_CHECKPOINT_HOST_POOL_BACKGROUND.get():
+        return False
+    refusal = None
+    if defer_l3:
+        refusal = "the restore attaches the L3 client, which registers the pool"
+    # Server args without a decode host receive threshold never refuse here.
+    elif getattr(get_disagg(), "disaggregation_decode_host_receive_threshold", 1) < 1:
+        refusal = "the decode host receive registers the pool with the PD transport"
+    if refusal is not None:
+        logger.warning(
+            "Checkpoint restore: SGLANG_CHECKPOINT_HOST_POOL_BACKGROUND not "
+            f"used: {refusal}"
+        )
+    return refusal is None
+
+
+def _mark_host_pool_ready(scheduler: Scheduler) -> None:
+    """The restore's own work on this rank is done: the reference time of the
+    background host pool restore's log line."""
+    background = getattr(scheduler, "host_pool_background", None)
+    if background is not None:
+        background.mark_ready()
+
+
+def poll_host_pool_background(scheduler: Scheduler) -> None:
+    """Every scheduler iteration (the checkpoint manager's poll): finish a
+    background host pool restore whose thread has ended, on the scheduler
+    thread. Raises when that thread failed, which ends the scheduler."""
+    background = getattr(scheduler, "host_pool_background", None)
+    if background is not None:
+        background.poll()
+
+
+def wait_for_host_pool_background(scheduler: Scheduler, operation: str) -> None:
+    """Before `operation` registers or uses the host pool outside the L2
+    transfer engine: wait for a background host pool restore."""
+    from sglang.srt.mem_cache import host_pool_checkpoint
+
+    host_pool_checkpoint.wait_for_host_pool_background(scheduler, operation)

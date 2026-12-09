@@ -161,6 +161,40 @@ class TestCheckpointManager(unittest.TestCase):
         self.assertEqual(out.state, CheckpointState.FAILED)
         self.assertIn("oom", out.message)
 
+    def test_poll_runs_every_check_and_what_it_raises_is_not_caught(self):
+        """check_pending runs once per scheduler iteration. Its poll finishes
+        what a restore left on another thread (the host pool brought back in
+        the background); a failure there must end the scheduler, not be
+        recorded as a failed prepare."""
+        polled = []
+
+        def manager(poll=None):
+            return SchedulerCheckpointManager(
+                enable_memory_saver=True,
+                pp_size=1,
+                offload_tags=set(),
+                is_engine_paused=lambda: False,
+                is_fully_idle=MagicMock(return_value=True),
+                release_memory_occupation=lambda req: None,
+                resume_memory_occupation=lambda req: None,
+                all_gather_object=lambda out: [out],
+                poll=poll,
+            )
+
+        rank = manager(lambda: polled.append(rank.state))
+        rank.check_pending()
+        rank.check_pending()
+        self.assertEqual(polled, [CheckpointState.RUNNING] * 2)
+
+        def failed():
+            raise RuntimeError("the host pool did not come back")
+
+        rank = manager(failed)
+        with self.assertRaisesRegex(RuntimeError, "did not come back"):
+            rank.check_pending()
+        self.assertEqual(rank.state, CheckpointState.RUNNING)
+        manager().check_pending()  # no poll: as before
+
 
 if __name__ == "__main__":
     unittest.main()

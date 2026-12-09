@@ -1,6 +1,8 @@
 """HiCache host pool released at checkpoint prepare and brought back at restore
-(mem_cache/host_pool_checkpoint.py), and the L3 attach beside the PD transport
-build (disaggregation/checkpoint_transport.py, overlap_l3).
+(mem_cache/host_pool_checkpoint.py), in the restore or piece by piece on a
+thread behind it (SGLANG_CHECKPOINT_HOST_POOL_BACKGROUND), and the L3 attach
+beside the PD transport build (disaggregation/checkpoint_transport.py,
+overlap_l3).
 
 GPU-free: a fake allocator stands in for the pages and the CUDA registration.
 It keeps one residency bit per page and the set of registered (pointer, size)
@@ -12,10 +14,13 @@ runs the release and the restore on the real pages of a private THP buffer.
 
 import contextlib
 import ctypes
+import errno
+import math
 import mmap
 import os
 import sys
 import threading
+import time
 import unittest
 from types import SimpleNamespace
 from unittest.mock import patch
@@ -30,6 +35,7 @@ from sglang.srt.managers.io_struct import (
     CheckpointReqInput,
 )
 from sglang.srt.mem_cache import host_pool_checkpoint as hp
+from sglang.srt.mem_cache.l2_transfer import L2TransferEngine
 from sglang.srt.mem_cache.pool_host.common import (
     _CUDA_HOST_REGISTERED_RANGES_ATTR as ATTR,
 )
@@ -67,6 +73,7 @@ _ENVS = (
     "SGLANG_CHECKPOINT_LOG_KV_REGIONS",
     "SGLANG_CHECKPOINT_KV_REGION_IMAGE",
     "SGLANG_HICACHE_HOST_PARALLEL_ALLOC_THREADS",
+    "SGLANG_CHECKPOINT_HOST_POOL_BACKGROUND",
 )
 
 
@@ -450,6 +457,1014 @@ class TestRestoreTiming(_Case):
             self.assertTrue(any(f"addr={b.start:#x}" in l for l in populate))
 
 
+class _HeldOps(FakeOps):
+    """cudaHostRegister waits for the test: `allow(n)` lets n calls through,
+    `go()` every one from then on. `entered` lists the pointers in call order."""
+
+    def __init__(self):
+        super().__init__()
+        self.permits = threading.Semaphore(0)
+        self.free = threading.Event()
+        self.entered = []
+
+    def allow(self, n=1):
+        for _ in range(n):
+            self.permits.release()
+
+    def go(self):
+        self.free.set()
+        self.allow(256)
+
+    def wait_entered(self, n, timeout=5.0):
+        deadline = time.monotonic() + timeout
+        while time.monotonic() < deadline:
+            with self.lock:
+                if len(self.entered) >= n:
+                    return True
+            time.sleep(0.005)
+        return False
+
+    def cuda_register(self, ptr, size):
+        with self.lock:
+            self.entered.append(ptr)
+        if not self.free.is_set() and not self.permits.acquire(timeout=10):
+            raise AssertionError("the test never let the registration run")
+        return super().cuda_register(ptr, size)
+
+
+class _OverlapOps(FakeOps):
+    """Counts the cudaHostRegister calls in flight at once. Each call lasts a
+    few milliseconds, so a second call made meanwhile would overlap it."""
+
+    def __init__(self):
+        super().__init__()
+        self.in_flight = 0
+        self.most = 0
+        self.spans = []  # (enter, leave) of each call
+
+    def cuda_register(self, ptr, size):
+        with self.lock:
+            self.in_flight += 1
+            self.most = max(self.most, self.in_flight)
+        tic = time.perf_counter()
+        try:
+            time.sleep(0.005)
+            return super().cuda_register(ptr, size)
+        finally:
+            with self.lock:
+                self.in_flight -= 1
+                self.spans.append((tic, time.perf_counter()))
+
+
+def _rows(nbytes: int, rows: int) -> torch.Tensor:
+    """A page-aligned buffer of `rows` first-dimension rows."""
+    flat = _page_aligned(nbytes)
+    t = flat.view(rows, 1, 1, nbytes // rows)
+    t._keep = flat
+    return t
+
+
+def _kv_pool(ops, rows, row_bytes, page_size, kind="shared"):
+    """An MLA host pool as the transfer geometry sees it: page_first, one
+    token row per host index, KV pages of `page_size` rows."""
+    from sglang.srt.mem_cache.pool_host.mla import MLATokenToKVPoolHost
+
+    pool = MLATokenToKVPoolHost.__new__(MLATokenToKVPoolHost)
+    pool.pool_name, pool.pin_memory = "kv", True
+    pool.layout, pool.page_size = "page_first", page_size
+    pool.kv_buffer = _rows(rows * row_bytes, rows)
+    ops.map(pool.kv_buffer, kind)
+    ops.register_like_boot(pool.kv_buffer)
+    pool.data_refs = [pool.kv_buffer]
+    pool.data_ptrs = torch.tensor([pool.kv_buffer.data_ptr()], dtype=torch.uint64)
+    return pool
+
+
+def _mamba_pool(ops, slots, temporal_bytes, conv_bytes):
+    """A Mamba host pool: one slot of the temporal and of the conv buffer per
+    host index."""
+    from sglang.srt.mem_cache.pool_host.mamba import MambaPoolHost
+
+    pool = MambaPoolHost.__new__(MambaPoolHost)
+    pool.pool_name, pool.pin_memory, pool.layout = "mamba", True, "page_first"
+    pool.temporal_buffer = _rows(slots * temporal_bytes, slots)
+    pool.conv_buffer = [_rows(slots * conv_bytes, slots)]
+    pool.kv_buffer = [pool.temporal_buffer, *pool.conv_buffer]
+    for t in pool.kv_buffer:
+        ops.map(t)
+        ops.register_like_boot(t)
+    return pool
+
+
+def _transfer(pool, *indices):
+    return SimpleNamespace(host_pool=pool, host_indices=torch.tensor(indices))
+
+
+class _BackgroundCase(_Case):
+    """SGLANG_CHECKPOINT_HOST_POOL_BACKGROUND with a fake allocator whose
+    registration the test steps. The piece size counts pages here, not GiB."""
+
+    def setUp(self):
+        super().setUp()
+        os.environ["SGLANG_CHECKPOINT_HOST_POOL_BACKGROUND"] = "1"
+        p = patch.object(hp, "_GIB", PAGE)
+        p.start()
+        self.addCleanup(p.stop)
+        self.hold()
+
+    def piece_pages(self, pages):
+        """Pieces of `pages` pages instead of _PIECE_GIB (8) for this test."""
+        p = patch.object(hp, "_PIECE_GIB", pages)
+        p.start()
+        self.addCleanup(p.stop)
+
+    def hold(self):
+        self.ops = _HeldOps()
+        hp.set_ops(self.ops)
+        # A test that fails early must not leave the thread waiting.
+        self.addCleanup(self.ops.go)
+
+    def released(self, pools=None, engine=True):
+        pools = self.pools() if pools is None else pools
+        s = FakeScheduler(pools)
+        self.engine = SimpleNamespace(host_pool_gate=None)
+        if engine:
+            s.tree_cache.cache_controller.l2_transfer_engine = self.engine
+        boot = dict(self.ops.registered)
+        hp.release_host_pool(s)
+        self.ops.calls.clear()
+        return pools, s, boot
+
+    def phases(self, logs):
+        return [l.split("phase=")[1].split()[0] for l in logs.output if "phase=" in l]
+
+    def finish(self, s):
+        """Let every registration run and finish on the scheduler's poll."""
+        attach = s.host_pool_background
+        self.ops.go()
+        if attach is not None:  # else a wait for the whole pool finished it
+            attach.thread.join(timeout=5)
+            self.assertFalse(attach.thread.is_alive())
+            ct.poll_host_pool_background(s)
+        return attach
+
+    def in_background(self, fn):
+        """Run fn on a thread; returns (thread, the list its exception lands in)."""
+        errors = []
+
+        def run():
+            try:
+                fn()
+            except BaseException as e:
+                errors.append(e)
+
+        t = threading.Thread(target=run, daemon=True)
+        t.start()
+        return t, errors
+
+    def assert_populated_before_registered(self, s_buffers):
+        """Every whole page a registration covers was populated by an earlier
+        call (the fake registration would fault it in, as pinning does)."""
+        spans = [(b.start, b.end) for b in s_buffers]
+        populated = set()
+        for call in self.ops.calls:
+            if call[0] == "madvise" and call[3] == hp.MADV_POPULATE_WRITE:
+                populated.update(range(call[1], call[1] + call[2], PAGE))
+            elif call[0] == "register":
+                lo, hi = call[1], call[1] + call[2]
+                for start, end in spans:
+                    for a in range(max(lo, start), min(hi, end), PAGE):
+                        self.assertIn(a, populated)
+
+
+class TestBackgroundRestore(_BackgroundCase):
+    """The restore returns first, the pool comes back on a thread, and what
+    uses the pool waits for it. The pools here are of no class the transfer
+    geometry knows, so their buffers keep the boot ranges."""
+
+    def test_restore_returns_before_the_pool_is_registered(self):
+        pools, s, boot = self.released()
+        with (
+            self.assertLogs(hp.logger, level="INFO") as logs,
+            self.assertLogs(mmap_allocator.logger, level="INFO") as timing,
+        ):
+            hp.restore_host_pool(s, may_defer=True)
+            attach = s.host_pool_background
+            self.assertTrue(self.ops.wait_entered(1))
+            self.assertEqual(self.ops.registered, {})
+            self.assertIsNotNone(s.released_host_pool)
+            self.assertEqual(self.engine.host_pool_gate, attach.wait)
+            # The thread still runs: the scheduler's poll finishes nothing.
+            ct.poll_host_pool_background(s)
+            self.assertIs(s.host_pool_background, attach)
+            # A redelivered restore starts no second thread.
+            hp.restore_host_pool(s, may_defer=True)
+            self.assertIs(s.host_pool_background, attach)
+            attach.mark_ready()
+            self.finish(s)
+        self.assertEqual(self.ops.registered, boot)
+        for b in attach.released.buffers:
+            self.assertEqual(getattr(b.tensor, ATTR), b.ranges)
+        self.assert_populated_before_registered(attach.released.buffers)
+        self.assertEqual(set(self.ops.devices), {5})
+        self.assertIsNone(s.released_host_pool)
+        self.assertIsNone(s.host_pool_background)
+        self.assertIsNone(self.engine.host_pool_gate)
+        # The two phase lines of the synchronous restore, between the lines of
+        # the background run.
+        self.assertEqual(
+            self.phases(logs),
+            [
+                "host_pool_background_start",
+                "host_pool_background_first",
+                "host_pool_populate",
+                "host_pool_register",
+                "host_pool_background",
+            ],
+        )
+        start = [l for l in logs.output if "host_pool_background_start" in l][0]
+        self.assertIn("chunks=7 ", start)
+        register = [l for l in logs.output if "phase=host_pool_register" in l][0]
+        self.assertIn("ranges=7 ptr_tables_checked=2", register)
+        timing = [l for l in timing.output if "HOST_POOL_TIMING path=restore" in l]
+        self.assertEqual(len(timing), 12)  # populate and register of 6 buffers
+        self.assertTrue(all("stage=populate" in l for l in timing[:6]))
+        self.assertFalse(any("threads=0 " in l for l in timing))
+        self.assertIn("stage=register", timing[-1])
+        self.assertIn("chunks=2", timing[-1])  # the page_first buffer's two ranges
+        last = logs.output[-1]
+        self.assertIn("chunks=7 ", last)
+        self.assertRegex(last, r"first_chunk_after_ready_s=-?\d+\.\d{3} ")
+        self.assertRegex(last, r"done_after_ready_s=\d+\.\d{3} ")
+        self.assertRegex(last, r"usable_after_ready_s=\d+\.\d{3} ")
+        self.assertIn("demand_chunks=0 waited_ops=0 ", last)
+        self.assertIn("waited_max_s=0.000 waits=-", last)
+        # A second poll finds nothing left.
+        ct.poll_host_pool_background(s)
+
+    def test_what_uses_the_pool_waits_for_the_registration(self):
+        def transfer(s, operation):
+            # A pool of an unknown class: the transfer needs its whole pool.
+            pool = hp.host_pools(s.tree_cache)[0]
+            self.engine.host_pool_gate(operation, [_transfer(pool, 0)])
+
+        uses = {
+            "device_to_host": lambda s: transfer(s, "device_to_host"),
+            "host_to_device": lambda s: transfer(s, "host_to_device"),
+            "l3_attach": lambda s: ct.wait_for_host_pool_background(s, "l3_attach"),
+        }
+        for operation, use in uses.items():
+            with self.subTest(operation=operation):
+                self.hold()
+                pools, s, boot = self.released()
+                hp.restore_host_pool(s, may_defer=True)
+                self.assertTrue(self.ops.wait_entered(1))
+                timer = threading.Timer(0.2, self.ops.go)
+                timer.start()
+                self.addCleanup(timer.cancel)
+                with self.assertLogs(hp.logger, level="INFO") as logs:
+                    use(s)
+                    self.finish(s)
+                self.assertEqual(self.ops.registered, boot)
+                self.assertIsNone(s.released_host_pool)
+                self.assertIsNone(self.engine.host_pool_gate)
+                wait = [l for l in logs.output if "host_pool_background_wait" in l]
+                self.assertEqual(len(wait), 1)
+                self.assertIn(f"op={operation}", wait[0])
+                self.assertIn("waited_ops=1 ", logs.output[-1])
+                self.assertIn(f"waits={operation}:1", logs.output[-1])
+
+    def test_a_transfer_of_an_unknown_pool_waits_for_every_piece(self):
+        pools, s, boot = self.released()
+        hp.restore_host_pool(s, may_defer=True)
+        attach = s.host_pool_background
+        stranger = SimpleNamespace(host_pool=object(), host_indices=torch.tensor([0]))
+        self.assertEqual(attach._needed([stranger]), set(range(7)))
+        # A pool the restore knows, with nothing released, needs nothing.
+        attach.by_pool[id(stranger.host_pool)] = []
+        self.assertEqual(attach._needed([stranger]), set())
+        self.finish(s)
+
+    def test_a_prepare_waits_for_the_pool_and_then_releases_it(self):
+        pools, s, boot = self.released()
+        hp.restore_host_pool(s, may_defer=True)
+        self.assertTrue(self.ops.wait_entered(1))
+        timer = threading.Timer(0.2, self.ops.go)
+        timer.start()
+        self.addCleanup(timer.cancel)
+        with self.assertLogs(hp.logger, level="INFO") as logs:
+            hp.release_host_pool(s)
+        self.assertIn("waits=prepare:1", "".join(logs.output))
+        self.assertIsNone(s.host_pool_background)
+        # Every boot range was registered again and then unregistered.
+        self.assertEqual(self.ops.registered, {})
+        self.assertEqual(
+            sorted(c[1] for c in self.ops.calls if c[0] == "unregister"), sorted(boot)
+        )
+        self.assertEqual(
+            sum(len(b.ranges) for b in s.released_host_pool.buffers), len(boot)
+        )
+
+    def test_a_prepare_after_the_last_piece_waits_for_the_thread_to_end(self):
+        """Every piece is registered but the thread has not ended (it still
+        logs its stages). A prepare must wait for the thread and finish it
+        there: otherwise the next poll's finish clears the new release
+        record, and the next restore brings nothing back."""
+        pools, s, boot = self.released()
+        logging_stages = threading.Event()
+        let_it_end = threading.Event()
+        log_stages = hp.HostPoolBackgroundRestore._log_stages
+
+        def held_log_stages(attach):
+            logging_stages.set()
+            if not let_it_end.wait(timeout=10):
+                raise AssertionError("the test never let the thread end")
+            log_stages(attach)
+
+        self.addCleanup(let_it_end.set)
+        with patch.object(hp.HostPoolBackgroundRestore, "_log_stages", held_log_stages):
+            hp.restore_host_pool(s, may_defer=True)
+            attach = s.host_pool_background
+            self.ops.go()
+            self.assertTrue(logging_stages.wait(timeout=5))
+            self.assertEqual(attach.done_pieces, len(attach.pieces))
+            self.assertEqual(self.ops.registered, boot)
+            prepare, errors = self.in_background(lambda: hp.release_host_pool(s))
+            prepare.join(timeout=0.3)
+            self.assertTrue(prepare.is_alive(), "the prepare did not wait")
+            self.assertIs(s.released_host_pool, attach.released)
+            let_it_end.set()
+            prepare.join(timeout=5)
+        self.assertFalse(prepare.is_alive())
+        self.assertEqual(errors, [])
+        released = s.released_host_pool
+        self.assertIsNotNone(released)
+        self.assertIsNot(released, attach.released)
+        self.assertIsNone(s.host_pool_background)
+        self.assertIsNone(self.engine.host_pool_gate)
+        self.assertEqual(self.ops.registered, {})
+        # The next scheduler iteration finds nothing to finish, and the next
+        # restore brings the pool back.
+        ct.poll_host_pool_background(s)
+        self.assertIs(s.released_host_pool, released)
+        hp.restore_host_pool(s)
+        self.assertEqual(self.ops.registered, boot)
+        self.assertIsNone(s.released_host_pool)
+
+    def test_finish_clears_only_what_its_restore_owns(self):
+        pools, s, boot = self.released()
+        hp.restore_host_pool(s, may_defer=True)
+        attach = s.host_pool_background
+        self.ops.go()
+        attach.thread.join(timeout=5)
+        later = object()
+        s.released_host_pool = later
+        s.host_pool_background = None
+        self.engine.host_pool_gate = gate = lambda operation, transfers: None
+        attach.finish()
+        self.assertIs(s.released_host_pool, later)
+        self.assertIs(self.engine.host_pool_gate, gate)
+        self.assertEqual(self.ops.registered, boot)
+
+    def test_a_failure_is_raised_on_the_scheduler_thread_every_time(self):
+        pools, s, boot = self.released()
+        self.ops.fail_register.add(s.released_host_pool.buffers[0].ranges[0][0])
+        self.ops.go()
+        with self.assertLogs(hp.logger, level="ERROR") as logs:
+            hp.restore_host_pool(s, may_defer=True)  # answers all the same
+            s.host_pool_background.thread.join(timeout=5)
+        self.assertIn("background populate and registration", logs.output[0])
+        pool = hp.host_pools(s.tree_cache)[1]
+        for use in (
+            lambda: ct.poll_host_pool_background(s),
+            lambda: self.engine.host_pool_gate("host_to_device", [_transfer(pool, 0)]),
+            lambda: self.engine.host_pool_gate("device_to_host", []),
+            lambda: ct.wait_for_host_pool_background(s, "l3_attach"),
+            lambda: hp.release_host_pool(s),
+            lambda: ct.poll_host_pool_background(s),
+        ):
+            with self.assertRaisesRegex(
+                RuntimeError, "in the background failed.*re-registering"
+            ):
+                use()
+        # Still held: nothing may use the pool, and it is not released twice.
+        self.assertIsNotNone(self.engine.host_pool_gate)
+        self.assertIsNotNone(s.released_host_pool)
+        self.assertIsNotNone(s.host_pool_background)
+
+    def test_a_populate_failure_ends_it_unless_the_kernel_lacks_the_call(self):
+        pools, s, boot = self.released()
+        self.ops.fail_madvise[hp.MADV_POPULATE_WRITE] = errno.ENOMEM
+        self.ops.go()
+        with self.assertLogs(hp.logger, level="ERROR"):
+            hp.restore_host_pool(s, may_defer=True)
+            s.host_pool_background.thread.join(timeout=5)
+        with self.assertRaisesRegex(RuntimeError, "populating the host pool failed"):
+            ct.poll_host_pool_background(s)
+        self.assertEqual(self.ops.registered, {})
+
+        # EINVAL: no MADV_POPULATE_WRITE here; the registration faults pages in.
+        self.hold()
+        pools, s, boot = self.released()
+        self.ops.fail_madvise[hp.MADV_POPULATE_WRITE] = errno.EINVAL
+        with self.assertLogs(hp.logger, level="INFO") as logs:
+            hp.restore_host_pool(s, may_defer=True)
+            self.finish(s)
+        self.assertEqual(self.ops.registered, boot)
+        populate = [l for l in logs.output if "phase=host_pool_populate" in l][0]
+        self.assertIn(f"errno={os.strerror(errno.EINVAL)}", populate)
+
+    def test_a_changed_pointer_table_fails_the_restore_itself(self):
+        pools, s, boot = self.released()
+        pools[0].data_ptrs.view(torch.int64)[1] += 4096
+        with self.assertRaisesRegex(RuntimeError, "pointer table differs"):
+            hp.restore_host_pool(s, may_defer=True)
+        # Nothing was started: no thread, no gate, nothing registered.
+        self.assertIsNone(getattr(s, "host_pool_background", None))
+        self.assertIsNone(self.engine.host_pool_gate)
+        self.assertEqual(self.ops.calls, [])
+        self.assertIsNotNone(s.released_host_pool)
+
+    def test_a_pointer_table_changed_meanwhile_ends_the_scheduler(self):
+        pools, s, boot = self.released()
+        hp.restore_host_pool(s, may_defer=True)
+        attach = s.host_pool_background
+        pools[0].data_ptrs.view(torch.int64)[1] += 4096
+        self.ops.go()
+        attach.thread.join(timeout=5)
+        for _ in range(2):
+            with self.assertRaisesRegex(RuntimeError, "pointer table differs"):
+                ct.poll_host_pool_background(s)
+        with self.assertRaisesRegex(RuntimeError, "pointer table differs"):
+            self.engine.host_pool_gate("device_to_host", [])
+        self.assertIsNotNone(self.engine.host_pool_gate)
+
+    def test_without_the_env_the_restore_registers_before_it_returns(self):
+        del os.environ["SGLANG_CHECKPOINT_HOST_POOL_BACKGROUND"]
+        pools, s, boot = self.released()
+        self.ops.go()
+        threads_before = threading.active_count()
+        with self.assertLogs(hp.logger, level="INFO") as logs:
+            hp.restore_host_pool(s, may_defer=True)
+        self.assertEqual(self.ops.registered, boot)
+        self.assertIsNone(getattr(s, "host_pool_background", None))
+        self.assertIsNone(self.engine.host_pool_gate)
+        self.assertEqual(
+            self.phases(logs), ["host_pool_populate", "host_pool_register"]
+        )
+        self.assertEqual(threading.active_count(), threads_before)
+
+    def test_a_caller_that_needs_the_pool_gets_it_registered(self):
+        pools, s, boot = self.released()
+        self.ops.go()
+        hp.restore_host_pool(s)  # background=False: e.g. beside the L3 attach
+        self.assertEqual(self.ops.registered, boot)
+        self.assertIsNone(getattr(s, "host_pool_background", None))
+
+    def test_falls_back_when_transfers_cannot_be_held_or_l3_registers(self):
+        def attached(s):
+            s.tree_cache.cache_controller.enable_storage = True
+
+        def deferred(s):
+            s.hicache_storage_deferred = True
+
+        def hisparse(s):
+            s.enable_hisparse = True
+
+        cases = [
+            ("has no L2 transfer engine", False, lambda s: None),
+            ("an L3 storage client registers", True, attached),
+            ("an L3 storage client registers", True, deferred),
+            ("HiSparse copies", True, hisparse),
+        ]
+        for message, engine, change in cases:
+            with self.subTest(message=message, change=change.__name__):
+                self.hold()
+                self.ops.go()
+                pools, s, boot = self.released(engine=engine)
+                change(s)
+                with self.assertLogs(hp.logger, level="WARNING") as logs:
+                    hp.restore_host_pool(s, may_defer=True)
+                self.assertIn("BACKGROUND not used", logs.output[0])
+                self.assertIn(message, logs.output[0])
+                self.assertEqual(self.ops.registered, boot)
+                self.assertIsNone(getattr(s, "host_pool_background", None))
+
+
+class TestBackgroundPieces(_BackgroundCase):
+    """The buffers of the pools whose transfers are understood come back in
+    pieces (_PIECE_GIB, pages here), and a transfer waits for the pieces its
+    host indices fall into."""
+
+    # A KV row of 3/4 page and KV pages of 2 rows: a copy unit is 1.5 pages,
+    # so a piece may end every 3 pages (4 rows) only.
+    ROW = 3 * PAGE // 4
+    PIECE = 3 * PAGE
+
+    def kv(self, rows=24, kind="shared"):
+        return _kv_pool(self.ops, rows, self.ROW, 2, kind)
+
+    def restore(self, pools, chunk_pages=4):
+        self.piece_pages(chunk_pages)
+        pools, s, boot = self.released(pools)
+        hp.restore_host_pool(s, may_defer=True)
+        return s, s.host_pool_background
+
+    def piece_ranges(self, attach, buffer=0):
+        return [
+            (attach.pieces[i].ptr, attach.pieces[i].size)
+            for i in attach.plans[buffer].pieces
+        ]
+
+    def test_a_buffer_comes_back_in_pieces_on_copy_units_and_pages(self):
+        kv = self.kv()
+        base, total = kv.kv_buffer.data_ptr(), kv.kv_buffer.nbytes
+        with (
+            self.assertLogs(hp.logger, level="INFO") as logs,
+            self.assertLogs(mmap_allocator.logger, level="INFO") as timing,
+        ):
+            s, attach = self.restore([kv])
+            buffers = attach.released.buffers
+            self.finish(s)
+        # 4 pages asked, 3 pages given: the largest multiple of the copy unit
+        # and of the page.
+        expected = [(base + off, self.PIECE) for off in range(0, total, self.PIECE)]
+        self.assertEqual(len(expected), 6)
+        self.assertEqual(self.piece_ranges(attach), expected)
+        self.assertEqual(self.ops.registered, dict(expected))
+        self.assertEqual(getattr(kv.kv_buffer, ATTR), expected)
+        # In address order, each piece populated before it is registered.
+        self.assertEqual(self.ops.entered, [p for p, _ in expected])
+        self.assert_populated_before_registered(buffers)
+        self.assertEqual(self.ops.resident_fraction(base, total), 1.0)
+        start = [l for l in logs.output if "host_pool_background_start" in l][0]
+        self.assertIn(f"chunks=6 chunk_bytes={4 * PAGE}", start)
+        self.assertIn("stage=register", timing.output[-1])
+        self.assertIn("chunks=6", timing.output[-1])
+        self.assertIn("ranges=6 ptr_tables_checked=1", "".join(logs.output))
+
+        # The next prepare unregisters the pieces, and a restore without the
+        # thread registers the same ranges again.
+        self.ops.calls.clear()
+        released = hp.release_host_pool(s)
+        self.assertEqual(self.ops.registered, {})
+        self.assertEqual(released.buffers[0].ranges, expected)
+        self.assertEqual(self.ops.resident_fraction(base, total), 0.0)
+        del os.environ["SGLANG_CHECKPOINT_HOST_POOL_BACKGROUND"]
+        hp.restore_host_pool(s, may_defer=True)
+        self.assertEqual(self.ops.registered, dict(expected))
+
+    def test_the_last_piece_is_what_is_left_and_one_piece_may_be_all(self):
+        s, attach = self.restore([self.kv(rows=20)])  # 15 pages: 4 pieces and 3 pages
+        self.assertEqual(
+            [size for _, size in self.piece_ranges(attach)],
+            [self.PIECE] * 5,
+        )
+        self.finish(s)
+        self.hold()
+        s, attach = self.restore([self.kv(rows=18)], chunk_pages=7)  # 13.5 pages
+        self.assertEqual(
+            [size for _, size in self.piece_ranges(attach)],
+            [2 * self.PIECE, 2 * self.PIECE, 3 * PAGE // 2],
+        )
+        self.finish(s)
+        self.hold()
+        s, attach = self.restore([self.kv(rows=8)], chunk_pages=64)
+        self.assertEqual(len(self.piece_ranges(attach)), 1)
+        self.finish(s)
+        # A chunk smaller than a copy unit on a page still ends on one.
+        self.hold()
+        s, attach = self.restore([self.kv(rows=8)], chunk_pages=1)
+        self.assertEqual(
+            [size for _, size in self.piece_ranges(attach)], [self.PIECE] * 2
+        )
+        self.finish(s)
+
+    def test_a_private_buffer_on_a_huge_page_ends_its_pieces_on_huge_pages(self):
+        kv = self.kv()
+        s = FakeScheduler([kv])
+        s.tree_cache.cache_controller.l2_transfer_engine = SimpleNamespace(
+            host_pool_gate=None
+        )
+        hp.release_host_pool(s)
+        buf = s.released_host_pool.buffers[0]
+        buf.kind = "private_anon"
+        geometry = (1, 2)
+        unit = math.lcm(2 * self.ROW, PAGE, hp._HUGE)
+        with patch.object(torch.Tensor, "data_ptr", return_value=8 * hp._HUGE):
+            fake = [(8 * hp._HUGE, kv.kv_buffer.nbytes)]
+            buf.ranges = fake
+            ranges, piece, row = hp._split_buffer(buf, geometry, 4 * unit + PAGE)
+            self.assertEqual(piece, 4 * unit)
+            # Smaller than a unit on huge pages: the page rule alone.
+            ranges, piece, row = hp._split_buffer(buf, geometry, unit - PAGE)
+            self.assertEqual(piece % self.PIECE, 0)
+            self.assertLess(piece, unit)
+        with patch.object(torch.Tensor, "data_ptr", return_value=8 * hp._HUGE + PAGE):
+            buf.ranges = [(8 * hp._HUGE + PAGE, kv.kv_buffer.nbytes)]
+            chunk = 4 * unit + 2 * self.PIECE
+            ranges, piece, row = hp._split_buffer(buf, geometry, chunk)
+            self.assertEqual(piece, chunk)  # off the boundary: the page rule alone
+
+    def test_buffers_that_are_not_split_keep_their_boot_ranges(self):
+        kv = self.kv()
+        buf = hp.ReleasedBuffer(
+            kv.kv_buffer, list(getattr(kv.kv_buffer, ATTR)), 0, 0, "shared"
+        )
+        boot = (list(buf.ranges), 0, 0)
+        self.assertEqual(hp._split_buffer(buf, None, 4 * PAGE), boot)  # no geometry
+        self.assertEqual(hp._split_buffer(buf, (1, 2), 0), boot)  # no chunk size
+        base, total = buf.ranges[0]
+        buf.ranges = [(base, total - PAGE)]  # not the whole tensor
+        self.assertEqual(hp._split_buffer(buf, (1, 2), 4 * PAGE)[1], 0)
+        buf.ranges = [(base, PAGE), (base + 2 * PAGE, total - 2 * PAGE)]  # a gap
+        self.assertEqual(hp._split_buffer(buf, (1, 2), 4 * PAGE)[1], 0)
+        # Layouts and pools whose transfers were not read for it.
+        kv.layout = "layer_first"
+        self.assertIsNone(hp._index_geometry(kv, kv.kv_buffer))
+        kv.layout, kv.dcp_size = "page_first", 2
+        self.assertIsNone(hp._index_geometry(kv, kv.kv_buffer))
+        kv.dcp_size = 1
+        self.assertEqual(hp._index_geometry(kv, kv.kv_buffer), (1, 2))
+        self.assertIsNone(hp._index_geometry(kv, kv.kv_buffer[0]))
+        self.assertIsNone(
+            hp._index_geometry(FakePool(self.ops, "x", 1, PAGE), kv.kv_buffer)
+        )
+
+    def test_host_indices_name_the_pieces_a_copy_may_touch(self):
+        # Pieces of 4 rows, copies of 2 rows from any row.
+        plan = hp._BufferPlan([10, 11, 12], 4 * self.ROW, self.ROW, 1, 2)
+        named = lambda *rows: plan.pieces_of(torch.tensor(rows))
+        self.assertEqual(named(0, 1), {10})
+        self.assertEqual(named(2, 3), {10})  # the last KV page of the piece
+        self.assertEqual(named(0, 1, 2, 3, 4, 5), {10, 11})
+        self.assertEqual(named(2, 3, 8, 9), {10, 12})
+        self.assertEqual(named(10, 11), {12})  # the end of the buffer
+        # A copy is addressed by the first index of its group and runs
+        # `unit_rows` rows: one that starts off a KV page reaches the next piece.
+        self.assertEqual(named(3), {10, 11})
+        self.assertEqual(named(3, 4), {10, 11})
+        self.assertEqual(named(11), {12})
+        self.assertEqual(plan.pieces_of(torch.tensor([], dtype=torch.int64)), set())
+        self.assertEqual(plan.pieces_of(None), set())
+        self.assertEqual(plan.pieces_of(torch.tensor([6], dtype=torch.int32)), {11})
+        # An indexer page per `page_size` host indices (the DSA sidecar).
+        pages = hp._BufferPlan([0, 1], 2 * PAGE, PAGE, 64, 1)
+        self.assertEqual(pages.pieces_of(torch.tensor([0, 127])), {0})
+        self.assertEqual(pages.pieces_of(torch.tensor([128])), {1})
+        # A buffer that kept its boot ranges: all of it, whatever the indices.
+        whole = hp._BufferPlan([3, 4])
+        self.assertEqual(whole.pieces_of(None), {3, 4})
+
+    def test_the_slot_allocators_hand_rows_out_lowest_first_after_a_flush(self):
+        """What the order of the pieces relies on: after the flush of a
+        prepare (clear), a host pool hands its slots out from 0 upwards, and a
+        freed slot is not handed out again before the pool has been through."""
+        from sglang.srt.mem_cache.pool_host.mamba import MambaPoolHost
+        from sglang.srt.mem_cache.pool_host.mla import MLATokenToKVPoolHost
+
+        kv = MLATokenToKVPoolHost.__new__(MLATokenToKVPoolHost)
+        kv.size, kv.page_size, kv.device = 16, 2, "cpu"
+        mamba = MambaPoolHost.__new__(MambaPoolHost)
+        mamba.size, mamba.page_size, mamba.device = 8, 1, "cpu"
+        for pool, step in ((kv, 4), (mamba, 2)):
+            with self.subTest(pool=type(pool).__name__):
+                pool.lock = threading.RLock()
+                pool.clear()
+                first = pool.alloc(step)
+                self.assertEqual(first.tolist(), list(range(step)))
+                self.assertEqual(pool.alloc(step).tolist(), list(range(step, 2 * step)))
+                pool.free(first)
+                self.assertEqual(
+                    pool.alloc(step).tolist(), list(range(2 * step, 3 * step))
+                )
+                pool.clear()
+                self.assertEqual(pool.alloc(step).tolist(), list(range(step)))
+
+    def test_a_transfer_waits_for_its_pieces_only_and_they_go_first(self):
+        kv = self.kv()
+        with self.assertLogs(hp.logger, level="INFO") as logs:
+            s, attach = self.restore([kv])
+            ranges = self.piece_ranges(attach)
+            gate = self.engine.host_pool_gate
+            self.ops.allow(1)  # piece 0
+            self.assertTrue(self.ops.wait_entered(2))  # piece 1 is being registered
+            # Rows of the registered piece, to its last KV page: no wait.
+            gate("device_to_host", [_transfer(kv, 0, 1, 2, 3)])
+            gate("host_to_device", [_transfer(kv, 2, 3)])
+            self.assertEqual(attach.waits, {})
+            # Rows 16..19 are piece 4: asked for, done after the piece in
+            # flight, before pieces 2 and 3.
+            waiter, errors = self.in_background(
+                lambda: gate("device_to_host", [_transfer(kv, 16, 17, 18, 19)])
+            )
+            waiter.join(timeout=0.2)
+            self.assertTrue(waiter.is_alive())
+            self.ops.allow(1)  # piece 1
+            self.assertTrue(self.ops.wait_entered(3))
+            self.assertEqual(self.ops.entered[2], ranges[4][0])
+            waiter.join(timeout=0.2)
+            self.assertTrue(waiter.is_alive())
+            self.ops.allow(1)  # piece 4
+            waiter.join(timeout=5)
+            self.assertFalse(waiter.is_alive())
+            self.assertEqual(errors, [])
+            # The transfer went on with pieces 2, 3 and 5 still to come.
+            self.assertTrue(self.ops.wait_entered(4))
+            self.assertEqual(
+                set(self.ops.registered), {ranges[i][0] for i in (0, 1, 4)}
+            )
+            self.assertIsNotNone(self.engine.host_pool_gate)
+            self.assertEqual(getattr(kv.kv_buffer, ATTR), [])
+            self.finish(s)
+        self.assertEqual(self.ops.entered, [ranges[i][0] for i in (0, 1, 4, 2, 3, 5)])
+        # The registration attribute is in address order all the same.
+        self.assertEqual(getattr(kv.kv_buffer, ATTR), ranges)
+        wait = [l for l in logs.output if "host_pool_background_wait" in l]
+        self.assertEqual(len(wait), 1)
+        self.assertIn("op=device_to_host chunks=1 demanded=1", wait[0])
+        last = logs.output[-1]
+        self.assertIn("chunks=6 ", last)
+        self.assertIn("demand_chunks=1 waited_ops=1 ", last)
+        self.assertIn("waits=device_to_host:1", last)
+        self.assertNotIn("waited_max_s=0.000", last)
+
+    def test_a_transfer_across_a_piece_boundary_waits_for_both_pieces(self):
+        kv = self.kv()
+        s, attach = self.restore([kv])
+        ranges = self.piece_ranges(attach)
+        gate = self.engine.host_pool_gate
+        # Rows 14..17: the last KV page of piece 3 and the first of piece 4.
+        waiter, errors = self.in_background(
+            lambda: gate("host_to_device", [_transfer(kv, 14, 15, 16, 17)])
+        )
+        self.assertTrue(self.ops.wait_entered(1))
+        while not attach.demand and waiter.is_alive():
+            time.sleep(0.005)
+        self.ops.allow(1)  # piece 0, in flight when the transfer came
+        self.ops.allow(1)  # piece 3
+        self.assertTrue(self.ops.wait_entered(3))
+        waiter.join(timeout=0.2)
+        self.assertTrue(waiter.is_alive())  # piece 4 is still missing
+        self.ops.allow(1)
+        waiter.join(timeout=5)
+        self.assertFalse(waiter.is_alive())
+        self.assertEqual(errors, [])
+        self.assertEqual(self.ops.entered[:3], [ranges[i][0] for i in (0, 3, 4)])
+        self.assertEqual(attach.demand_pieces, 2)
+        self.finish(s)
+        self.assertEqual(self.ops.registered, dict(ranges))
+
+    def test_a_batch_is_one_piece_of_each_buffer(self):
+        """The first write after a restore takes the lowest rows of every
+        buffer (the slot allocators hand out torch.arange order after the flush): it needs
+        the first piece of each, which is the first batch."""
+        kv = self.kv()
+        mamba = _mamba_pool(self.ops, 6, PAGE, PAGE // 4)
+        s, attach = self.restore([kv, mamba])
+        self.assertEqual([len(p.pieces) for p in attach.plans], [6, 2, 1])
+        first = {self.piece_ranges(attach, b)[0][0] for b in range(3)}
+        # One registration at a time: the first piece of the batch is in
+        # flight, the other two are taken and wait for it.
+        self.assertTrue(self.ops.wait_entered(1))
+        self.assertFalse(self.ops.wait_entered(2, timeout=0.1))
+        self.assertIn(self.ops.entered[0], first)
+        write = [_transfer(kv, 0, 1), _transfer(mamba, 0)]
+        self.assertEqual(
+            attach._needed(write), {plan.pieces[0] for plan in attach.plans}
+        )
+        waiter, errors = self.in_background(
+            lambda: self.engine.host_pool_gate("device_to_host", write)
+        )
+        self.ops.allow(3)
+        waiter.join(timeout=5)
+        self.assertFalse(waiter.is_alive())
+        self.assertEqual(errors, [])
+        self.assertEqual(attach.demand_pieces, 0)  # in flight already: nothing moved
+        self.assertEqual(set(self.ops.entered[:3]), first)
+        # The conv buffer was one piece: registered whole, its attribute is back.
+        self.assertTrue(self.ops.wait_entered(4))
+        self.assertEqual(len(getattr(mamba.conv_buffer[0], ATTR)), 1)
+        self.assertEqual(getattr(mamba.temporal_buffer, ATTR), [])
+        # A Mamba slot names its piece of the temporal and of the conv buffer.
+        self.assertEqual(
+            attach._needed([_transfer(mamba, 5)]),
+            {attach.plans[1].pieces[1], attach.plans[2].pieces[0]},
+        )
+        self.finish(s)
+        self.assertEqual(len(self.ops.registered), 9)
+        self.assertEqual(len(getattr(mamba.temporal_buffer, ATTR)), 2)
+
+    def test_one_thread_takes_the_buffers_in_turn(self):
+        os.environ["SGLANG_CHECKPOINT_HOST_POOL_THREADS"] = "1"
+        kv = self.kv(rows=8)
+        mamba = _mamba_pool(self.ops, 6, PAGE, PAGE // 4)
+        s, attach = self.restore([kv, mamba])
+        order = [(p.buffer, p.ptr) for p in attach.pieces]
+        self.finish(s)
+        by_ptr = {ptr: b for b, ptr in order}
+        self.assertEqual([by_ptr[p] for p in self.ops.entered], [0, 1, 2, 0, 1])
+
+    def test_registrations_never_overlap_and_pause_between_pieces(self):
+        """Populate runs on the restore's threads, but no two cudaHostRegister
+        calls run at once, and the thread pauses _PIECE_YIELD_S after each so
+        that another thread's CUDA call gets in between."""
+        self.ops = _OverlapOps()
+        hp.set_ops(self.ops)
+        kv = self.kv()
+        mamba = _mamba_pool(self.ops, 6, PAGE, PAGE // 4)
+        s, attach = self.restore([kv, mamba])
+        self.assertEqual(attach.width, 3)  # a batch takes a piece of each buffer
+        attach.thread.join(timeout=10)
+        self.assertFalse(attach.thread.is_alive())
+        ct.poll_host_pool_background(s)
+        self.assertIsNone(s.host_pool_background)
+        self.assertEqual(len(self.ops.registered), 9)
+        self.assertEqual(self.ops.most, 1)
+        spans = sorted(self.ops.spans)
+        gaps = [b[0] - a[1] for a, b in zip(spans, spans[1:])]
+        self.assertTrue(all(g >= 0.9 * hp._PIECE_YIELD_S for g in gaps), gaps)
+
+    def test_a_failed_piece_ends_it_with_the_earlier_pieces_registered(self):
+        kv = self.kv()
+        s, attach = self.restore([kv])
+        ranges = self.piece_ranges(attach)
+        # The piece the transfer asks for fails, right after piece 0 (in flight
+        # when it asked). The transfer must be queued first: else its piece
+        # races with the failure.
+        self.ops.fail_register.add(ranges[5][0])
+        gate = self.engine.host_pool_gate
+        waiter, errors = self.in_background(
+            lambda: gate("device_to_host", [_transfer(kv, 20)])  # piece 5
+        )
+        self.assertTrue(self.ops.wait_entered(1))
+        while not attach.demand and waiter.is_alive():
+            time.sleep(0.005)
+        with self.assertLogs(hp.logger, level="ERROR"):
+            self.ops.go()
+            attach.thread.join(timeout=5)
+        waiter.join(timeout=5)
+        self.assertFalse(waiter.is_alive())
+        # The waiting transfer was not let through: it raised.
+        self.assertEqual(len(errors), 1)
+        self.assertRegex(str(errors[0]), "in the background failed.*re-registering")
+        with self.assertRaisesRegex(RuntimeError, "in the background failed"):
+            gate("device_to_host", [_transfer(kv, 0)])  # a registered piece, too
+        with self.assertRaisesRegex(RuntimeError, "in the background failed"):
+            ct.poll_host_pool_background(s)
+        self.assertEqual(getattr(kv.kv_buffer, ATTR), [])
+        self.assertIsNotNone(self.engine.host_pool_gate)
+
+    def test_a_prepare_while_pieces_are_left_waits_for_all_of_them(self):
+        kv = self.kv()
+        s, attach = self.restore([kv])
+        ranges = self.piece_ranges(attach)
+        self.ops.allow(2)
+        self.assertTrue(self.ops.wait_entered(3))
+        timer = threading.Timer(0.2, self.ops.go)
+        timer.start()
+        self.addCleanup(timer.cancel)
+        self.ops.calls.clear()
+        with self.assertLogs(hp.logger, level="INFO") as logs:
+            released = hp.release_host_pool(s)
+        text = "".join(logs.output)
+        self.assertIn("op=prepare chunks=4 demanded=0", text)
+        self.assertIn("demand_chunks=0 waited_ops=1 ", text)
+        self.assertIsNone(s.host_pool_background)
+        self.assertEqual(self.ops.registered, {})
+        self.assertEqual(
+            sorted(c[1] for c in self.ops.calls if c[0] == "unregister"),
+            [p for p, _ in ranges],
+        )
+        self.assertEqual(released.buffers[0].ranges, ranges)
+
+    def test_unsplit_buffers_make_a_transfer_wait_for_its_whole_pool(self):
+        # No piece size (as for a pool of no known geometry): boot ranges.
+        kv = self.kv()
+        mamba = _mamba_pool(self.ops, 6, PAGE, PAGE // 4)
+        s, attach = self.restore([kv, mamba], chunk_pages=0)
+        self.assertEqual([len(p.pieces) for p in attach.plans], [1, 1, 1])
+        self.assertEqual(
+            self.piece_ranges(attach), [(kv.kv_buffer.data_ptr(), kv.kv_buffer.nbytes)]
+        )
+        self.assertEqual(attach._needed([_transfer(kv, 0)]), {0})
+        self.assertEqual(attach._needed([_transfer(mamba, 0)]), {1, 2})
+        self.finish(s)
+        self.assertEqual(len(self.ops.registered), 3)
+
+    def test_a_buffer_two_pools_share_is_not_split(self):
+        kv = self.kv()
+        other = SimpleNamespace(pool_name="alias", kv_buffer=kv.kv_buffer)
+        s, attach = self.restore([kv, other])
+        self.assertEqual(len(attach.pieces), 1)
+        self.assertEqual(attach._needed([_transfer(other, 0)]), {0})
+        self.finish(s)
+
+
+class TestBackgroundPrivateThpBuffers(_BackgroundCase):
+    """SGLANG_HICACHE_HOST_PARALLEL_ALLOC_THREADS > 0 with the background
+    restore: the restore sets the boot flags again on the private buffers
+    before it starts the thread."""
+
+    FLAGS = (hp.MADV_DONTFORK, hp.MADV_HUGEPAGE)
+
+    def setUp(self):
+        super().setUp()
+        os.environ["SGLANG_HICACHE_HOST_PARALLEL_ALLOC_THREADS"] = "8"
+
+    def mixed_pools(self):
+        return [
+            FakePool(self.ops, "kv", 2, 4 * PAGE, kind="private_anon"),
+            FakePool(self.ops, "mamba", 2, 4 * PAGE),
+        ]
+
+    def test_the_restore_advises_private_buffers_before_the_thread_starts(self):
+        pools, s, boot = self.released(self.mixed_pools())
+        buffers = list(s.released_host_pool.buffers)
+        started = threading.Thread.start
+
+        def noted_start(thread):
+            self.ops.calls.append(("thread_start",))
+            return started(thread)
+
+        with patch.object(threading.Thread, "start", noted_start):
+            hp.restore_host_pool(s, may_defer=True)
+        self.finish(s)
+        self.assertEqual(self.ops.registered, boot)
+        advised = [
+            c for c in self.ops.calls if c[0] == "madvise" and c[3] in self.FLAGS
+        ]
+        expected = []
+        for b in buffers:
+            if b.kind == "private_anon":
+                expected.append(("madvise", b.start, b.nbytes, hp.MADV_DONTFORK))
+                expected.append(("madvise", b.start, b.nbytes, hp.MADV_HUGEPAGE))
+        self.assertEqual(len(expected), 4)
+        self.assertEqual(advised, expected)
+        kinds = [c[3] if c[0] == "madvise" else c[0] for c in self.ops.calls]
+        self.assertLess(
+            max(i for i, k in enumerate(kinds) if k in self.FLAGS),
+            kinds.index("thread_start"),
+        )
+        self.assertLess(
+            kinds.index("thread_start"),
+            min(i for i, k in enumerate(kinds) if k == hp.MADV_POPULATE_WRITE),
+        )
+
+    def test_a_dontfork_failure_fails_the_restore_itself(self):
+        pools, s, boot = self.released(self.mixed_pools())
+        self.ops.fail_madvise = {hp.MADV_DONTFORK: errno.EINVAL}
+        self.ops.go()
+        with self.assertRaisesRegex(RuntimeError, "MADV_DONTFORK"):
+            hp.restore_host_pool(s, may_defer=True)
+        # Nothing was started: no thread, no gate, nothing populated or
+        # registered, and the release is still on record.
+        self.assertIsNone(getattr(s, "host_pool_background", None))
+        self.assertIsNone(self.engine.host_pool_gate)
+        self.assertEqual(self.ops.registered, {})
+        self.assertFalse(any(c[0] == "register" for c in self.ops.calls))
+        self.assertFalse(
+            any(
+                c[0] == "madvise" and c[3] == hp.MADV_POPULATE_WRITE
+                for c in self.ops.calls
+            )
+        )
+        self.assertIsNotNone(s.released_host_pool)
+
+
+class TestTransferEngineGate(unittest.TestCase):
+    """Both submissions of the L2 transfer engine pass the gate, with their
+    transfers, before they prepare or submit anything."""
+
+    def engine(self):
+        # Without __init__: it creates device streams.
+        engine = object.__new__(L2TransferEngine)
+        engine.host_pool_gate = None
+        return engine
+
+    def test_no_gate_is_a_no_op(self):
+        self.engine().wait_host_pool("device_to_host", [])
+
+    def test_submissions_call_the_gate_first(self):
+        engine = self.engine()
+        seen = []
+
+        def gate(operation, transfers):
+            seen.append((operation, transfers))
+            raise RuntimeError("held")
+
+        engine.host_pool_gate = gate
+        writes, loads = [object()], [object()]
+        with patch.object(
+            L2TransferEngine, "_start_event", side_effect=AssertionError("submitted")
+        ):
+            with self.assertRaisesRegex(RuntimeError, "held"):
+                engine.submit_device_to_host(writes)
+            with self.assertRaisesRegex(RuntimeError, "held"):
+                engine.submit_host_to_device(loads, layer_num=1)
+        self.assertEqual(seen, [("device_to_host", writes), ("host_to_device", loads)])
+
+
 class TestPrivateThpBuffers(_Case):
     """Buffers of SGLANG_HICACHE_HOST_PARALLEL_ALLOC_THREADS > 0: private
     anonymous mappings that carry MADV_DONTFORK and MADV_HUGEPAGE from boot."""
@@ -737,6 +1752,17 @@ class TestValidation(_Case):
         os.environ.pop("SGLANG_CHECKPOINT_DEFER_HICACHE_STORAGE")
         hp.validate_host_pool_release(self.cfg())
 
+    def test_background_without_the_release_warns(self):
+        os.environ.pop("SGLANG_CHECKPOINT_RELEASE_HOST_POOL")
+        os.environ["SGLANG_CHECKPOINT_HOST_POOL_BACKGROUND"] = "1"
+        with self.assertLogs(hp.logger, level="WARNING") as logs:
+            hp.validate_host_pool_release(self.cfg())
+        self.assertIn("does nothing without", logs.output[0])
+        os.environ["SGLANG_CHECKPOINT_RELEASE_HOST_POOL"] = "1"
+        os.environ["SGLANG_CHECKPOINT_DEFER_HICACHE_STORAGE"] = "1"
+        with self.assertNoLogs(hp.logger, level="WARNING"):
+            hp.validate_host_pool_release(self.cfg())
+
     def test_deferral_validation_runs_it(self):
         cfg = self.cfg(
             disaggregation_mode="null",
@@ -993,6 +2019,7 @@ class TestRestoreOrder(_Case):
             gpu_id=1,
             moe=SimpleNamespace(mooncake_ib_device=None),
         )
+        self.bag = bag
         for name in (
             "get_serving",
             "get_disagg",
@@ -1000,6 +2027,8 @@ class TestRestoreOrder(_Case):
             "get_device",
             "get_exec",
         ):
+            if not hasattr(ct, name):
+                continue  # this tree's checkpoint_transport has no get_device
             p = patch.object(ct, name, return_value=bag)
             p.start()
             self.addCleanup(p.stop)
@@ -1056,6 +2085,7 @@ class TestRestoreOrder(_Case):
             return AttachHiCacheStorageReqOutput(success=True)
 
         s.disaggregation_mode = DisaggregationMode.PREFILL
+        s.ps = SimpleNamespace(gpu_id=1)  # where this tree keeps the GPU id
         s.disagg_prefill_bootstrap_queue = queue
         s.disagg_decode_prealloc_queue = None
         s.pd_transport_deferred = True
@@ -1131,6 +2161,131 @@ class TestRestoreOrder(_Case):
         )
         ct.build_transport_on_restore(s, None)
         self.assertEqual(len(self.ops.registered), 7)
+
+    def background_scheduler(self, ops):
+        os.environ["SGLANG_CHECKPOINT_HOST_POOL_BACKGROUND"] = "1"
+        self.ops = ops
+        hp.set_ops(ops)
+        s = self.scheduler()
+        s.tree_cache.cache_controller.l2_transfer_engine = SimpleNamespace(
+            host_pool_gate=None
+        )
+        return s
+
+    def test_background_answers_with_the_transport_built_and_no_pool(self):
+        ops = _HeldOps()
+        self.addCleanup(ops.go)
+        s = self.background_scheduler(ops)
+        s.hicache_storage_deferred = False  # a prefill engine without L3
+        with self.assertLogs(level="INFO") as logs:
+            ct.build_transport_on_restore(s, "10.2.0.7")
+            attach = s.host_pool_background
+            self.assertEqual(self.calls, ["engine", "kv_manager"])
+            self.assertFalse(s.pd_transport_deferred)
+            self.assertEqual(ops.registered, {})
+            self.assertIsNotNone(attach.ready_at)
+            ops.go()
+            attach.thread.join(timeout=5)
+            ct.poll_host_pool_background(s)
+        self.assertEqual(len(ops.registered), 7)
+        phases = self.phases(logs)
+        self.assertLess(phases.index("total"), phases.index("host_pool_register"))
+        self.assertEqual(phases[-1], "host_pool_background")
+
+    def test_background_starts_after_the_pd_transport_build(self):
+        """The thread's cudaHostRegister calls would hold up the PD
+        transport's registration of the GPU memory (mr_registration), so the
+        thread starts once the transport is built."""
+        ops = _HeldOps()
+        self.addCleanup(ops.go)
+        s = self.background_scheduler(ops)
+        s.hicache_storage_deferred = False  # a prefill engine without L3
+        start = hp.HostPoolBackgroundRestore.start
+
+        def noted_start(attach):
+            self.note("host_pool_background_start")
+            return start(attach)
+
+        with (
+            patch.object(hp.HostPoolBackgroundRestore, "start", noted_start),
+            self.assertLogs(level="INFO") as logs,
+        ):
+            ct.build_transport_on_restore(s, "10.2.0.7")
+            attach = s.host_pool_background
+            self.assertEqual(
+                self.calls, ["engine", "kv_manager", "host_pool_background_start"]
+            )
+            ops.go()
+            attach.thread.join(timeout=5)
+            ct.poll_host_pool_background(s)
+        self.assertEqual(len(ops.registered), 7)
+        phases = self.phases(logs)
+        for before, after in (
+            ("transport_init", "host_pool_background_start"),
+            ("mr_registration", "host_pool_background_start"),
+            ("kv_manager", "host_pool_background_start"),
+            ("host_pool_background_start", "total"),
+        ):
+            self.assertLess(phases.index(before), phases.index(after))
+
+    def test_a_failed_pd_build_still_starts_the_background_restore(self):
+        """The restore fails, but the scheduler goes on serving: the released
+        pool must come back behind the gate, not stay released without one."""
+        ops = _HeldOps()
+        self.addCleanup(ops.go)
+        s = self.background_scheduler(ops)
+        s.hicache_storage_deferred = False  # a prefill engine without L3
+        s.disagg_prefill_bootstrap_queue._init_kv_manager = lambda: SimpleNamespace(
+            buffers_registered=False, kv_args=None
+        )
+        with self.assertRaisesRegex(RuntimeError, "did not register"):
+            ct.build_transport_on_restore(s, "10.2.0.7")
+        attach = s.host_pool_background
+        self.assertIsNotNone(attach)
+        gate = s.tree_cache.cache_controller.l2_transfer_engine.host_pool_gate
+        self.assertEqual(gate, attach.wait)
+        ops.go()
+        attach.thread.join(timeout=5)
+        ct.poll_host_pool_background(s)
+        self.assertEqual(len(ops.registered), 7)
+        self.assertIsNone(s.released_host_pool)
+
+    def test_a_pool_that_refuses_the_background_is_registered_first(self):
+        """The env is on but restore_host_pool brings the pool back
+        synchronously (no L2 transfer engine): before the PD build, as
+        without the env."""
+        s = self.background_scheduler(FakeOps())
+        s.hicache_storage_deferred = False
+        s.tree_cache.cache_controller.l2_transfer_engine = None
+        with self.assertLogs(level="INFO") as logs:
+            ct.build_transport_on_restore(s, "10.2.0.7")
+        self.assertIn("no L2 transfer engine", "".join(logs.output))
+        self.assertEqual(len(self.ops.registered), 7)
+        self.assertIsNone(getattr(s, "host_pool_background", None))
+        phases = self.phases(logs)
+        self.assertLess(
+            phases.index("host_pool_register"), phases.index("transport_init")
+        )
+
+    def test_background_is_not_used_when_the_restore_registers_the_pool(self):
+        s = self.background_scheduler(FakeOps())
+        with self.assertLogs(level="WARNING") as logs:
+            ct.build_transport_on_restore(s, "10.2.0.7")
+        self.assertIn("not used: the restore attaches the L3 client", logs.output[0])
+        # Registered before the attach, as without the env.
+        self.assertEqual(self.calls, ["engine", "kv_manager", ("l3", 7)])
+        self.assertIsNone(getattr(s, "host_pool_background", None))
+
+        # A tree with the decode host receive: it registers the pool as well.
+        self.calls.clear()
+        self.bag.disaggregation_decode_host_receive_threshold = 0.5
+        s = self.background_scheduler(FakeOps())
+        s.hicache_storage_deferred = False
+        with self.assertLogs(level="WARNING") as logs:
+            ct.build_transport_on_restore(s, "10.2.0.7")
+        self.assertIn("not used: the decode host receive", logs.output[0])
+        self.assertEqual(len(self.ops.registered), 7)
+        self.assertIsNone(getattr(s, "host_pool_background", None))
 
 
 if __name__ == "__main__":

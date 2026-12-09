@@ -789,6 +789,15 @@ class Envs:
     SGLANG_CHECKPOINT_RELEASE_HOST_POOL = EnvBool(False)
     # Threads per scheduler for the restore's host pool populate and register.
     SGLANG_CHECKPOINT_HOST_POOL_THREADS = EnvInt(8)
+    # /checkpoint/restore returns without waiting for the host pool: a thread
+    # per scheduler faults it in and registers it while the engine serves. A
+    # host<->device transfer waits until the part of the pool it addresses is
+    # registered (a later prepare or L3 attach waits for all of it), so nothing
+    # touches pool memory before it is registered; a failure there ends the
+    # scheduler. Not used when the restore attaches an L3 client or the decode
+    # host receive is on (both register the pool), or with HiSparse (it copies
+    # outside the L2 transfer engine). Needs SGLANG_CHECKPOINT_RELEASE_HOST_POOL.
+    SGLANG_CHECKPOINT_HOST_POOL_BACKGROUND = EnvBool(False)
     # /checkpoint/restore attaches the L3 client on a second thread while the
     # PD transport is built (the request's overlap_l3 overrides this).
     SGLANG_CHECKPOINT_RESTORE_OVERLAP_L3 = EnvBool(False)
