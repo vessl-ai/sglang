@@ -169,6 +169,8 @@ def prepare_hicache_staging(
             prepare(pool, sidecar=True)
 
     if memory.enable_hierarchical_cache:
+        import torch
+
         from sglang.srt.mem_cache.hybrid_cache.hybrid_cache_controller import (
             HybridCacheController,
         )
@@ -179,7 +181,12 @@ def prepare_hicache_staging(
         extra_config = HybridCacheController.parse_storage_backend_extra_config(
             memory.hicache_storage_backend_extra_config
         )[0]
-        maybe_reserve_staging_region(memory, extra_config)
+        maybe_reserve_staging_region(
+            memory,
+            extra_config,
+            runner.token_to_kv_pool,
+            torch.device("cuda", torch.cuda.current_device()),
+        )
 
 
 def maybe_register_hicache_draft(

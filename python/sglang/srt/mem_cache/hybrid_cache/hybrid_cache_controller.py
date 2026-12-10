@@ -594,8 +594,8 @@ class HybridCacheController(BaseHiCacheController):
         from sglang.srt.mem_cache.pool_host.dsa import DSAIndexerPoolHost
         from sglang.srt.mem_cache.storage.file.gds_read import (
             GdsReadStaging,
+            end_staging_reserve,
             gds_read_options,
-            release_staging_reserve,
         )
 
         required = envs.SGLANG_HICACHE_GDS_READ.get()
@@ -621,14 +621,14 @@ class HybridCacheController(BaseHiCacheController):
                     num_workers=workers,
                     device=torch.device(self.device),
                 )
-                reason = staging.probe(
-                    self.storage_backend.file_path, tag=str(os.getpid())
-                )
+                # Each rank probes its own files; the verdicts meet in the MIN.
+                reason = staging.probe(self.storage_backend.file_path)
             except Exception as error:
                 reason = f"setup failed: {error!r}"
             if not self._gds_read_agreed(reason is None) and reason is None:
                 reason = "another rank could not enable it"
 
+        lost_bytes = end_staging_reserve()
         if reason is None:
             self.storage_backend.attach_gds_reader(
                 staging.reader, {PoolName.KV: staging.kv_pool, **staging.sidecar_pools}
@@ -645,12 +645,19 @@ class HybridCacheController(BaseHiCacheController):
             return
         if staging is not None:
             staging.close()
-        release_staging_reserve()
         if required:
             raise RuntimeError(
                 f"SGLANG_HICACHE_GDS_READ=1 but GDS read is off: {reason}"
             )
-        logger.info("HiCache GDS read: off (%s)", reason)
+        if lost_bytes:
+            logger.warning(
+                "HiCache GDS read: off (%s); the KV pool is %.0f MiB smaller "
+                "because staging was reserved before KV sizing",
+                reason,
+                lost_bytes / (1 << 20),
+            )
+        else:
+            logger.info("HiCache GDS read: off (%s)", reason)
 
     def _disable_gds_read(self, reason: str) -> None:
         if self.gds_read is None:

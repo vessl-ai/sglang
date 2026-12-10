@@ -19,8 +19,9 @@ Invariants the callers keep (see the HybridCacheController wiring):
   in GPU memory, and stream work the scheduler issues afterwards on the same
   GPU (the load copy runs at admission, after the IO thread's ack) sees them.
   This is cuFile's documented contract, not something this code enforces;
-  ``probe`` checks it at startup by reading a known file and copying the
-  slot back on a stream, and the GPU unit test checks it byte for byte.
+  ``probe`` checks it at startup by reading page-sized files into the last
+  KV and indexer slots and copying them back on a stream, and the GPU unit
+  test checks it byte for byte.
 """
 
 from __future__ import annotations
@@ -28,8 +29,10 @@ from __future__ import annotations
 import copy
 import logging
 import os
+import socket
 import threading
-from concurrent.futures import ThreadPoolExecutor
+import uuid
+from concurrent.futures import ALL_COMPLETED, ThreadPoolExecutor, wait
 from typing import Any, NamedTuple, Optional
 
 import torch
@@ -82,32 +85,78 @@ def gds_read_config_matches(memory: Any) -> bool:
 # ---- GPU memory for the staging region ----
 
 _reserved_region: Optional[torch.Tensor] = None
+# Bytes reserved before KV sizing, which the KV pool gave up for good.
+_reserved_bytes = 0
 
 
-def maybe_reserve_staging_region(memory: Any, extra_config: Optional[dict]) -> None:
+def kv_pool_has_gds_pools(kv_pool: Any) -> bool:
+    """Whether the device KV pool is MLA with a DSA indexer beside it, the
+    pools GPU staging exists for. Uses the resolution the host pool group is
+    built from, on the pool or the view its layer router wraps."""
+    from sglang.srt.mem_cache.device_pool_info import (
+        IndexKeyBufferInfo,
+        MLABufferInfo,
+    )
+    from sglang.srt.mem_cache.hicache_storage import PoolName
+    from sglang.srt.mem_cache.hybrid_cache.host_pool_config import _host_pool_infos
+
+    router = getattr(kv_pool, "layer_router", None)
+    inner = router.wrapped_view() if router is not None else None
+    for pool in (kv_pool, inner):
+        if pool is None:
+            continue
+        try:
+            _, infos = _host_pool_infos(pool)
+        except Exception:
+            continue
+        if isinstance(infos[PoolName.KV].buffer_info, MLABufferInfo) and any(
+            isinstance(info.buffer_info, IndexKeyBufferInfo)
+            for name, info in infos.items()
+            if name != PoolName.KV
+        ):
+            return True
+    return False
+
+
+def maybe_reserve_staging_region(
+    memory: Any, extra_config: Optional[dict], kv_pool: Any, device: torch.device
+) -> None:
     """Allocate the staging region before post-capture KV sizing measures free
     GPU memory, so the KV pool shrinks by it instead of the activation
-    headroom. The attach takes it, or releases it if GDS reads stay off."""
-    global _reserved_region
+    headroom. The attach takes it, or releases it if GDS reads stay off; the
+    KV pool stays smaller either way, so only a pool set that can use it
+    reserves."""
+    global _reserved_region, _reserved_bytes
     if envs.SGLANG_HICACHE_GDS_READ.get() is False:
         return
-    if not gds_read_config_matches(memory):
+    if not gds_read_config_matches(memory) or not kv_pool_has_gds_pools(kv_pool):
         return
     staging_bytes, _ = gds_read_options(extra_config)
     _reserved_region = torch.empty(
-        staging_bytes + GDS_ALIGN_BYTES,
-        dtype=torch.uint8,
-        device=torch.device("cuda", torch.cuda.current_device()),
+        staging_bytes + GDS_ALIGN_BYTES, dtype=torch.uint8, device=device
     )
+    _reserved_bytes = _reserved_region.numel()
     logger.info(
         "HiCache GDS read staging reserved before KV sizing: %.0f MiB",
         staging_bytes / (1 << 20),
     )
 
 
-def release_staging_reserve() -> None:
-    global _reserved_region
-    _reserved_region = None
+def end_staging_reserve() -> int:
+    """Drop an unused reservation. Returns the bytes reserved before KV
+    sizing (0 if none): what the KV pool gave up if GDS reads stay off."""
+    global _reserved_region, _reserved_bytes
+    reserved, _reserved_region, _reserved_bytes = _reserved_bytes, None, 0
+    return reserved
+
+
+def cuda_bindings_version() -> str:
+    try:
+        import cuda.bindings
+
+        return str(cuda.bindings.__version__)
+    except Exception:
+        return "unknown"
 
 
 def take_staging_region(nbytes: int, device: torch.device) -> torch.Tensor:
@@ -352,6 +401,8 @@ class CuFileReader:
         self.base_ptr = region.data_ptr()
         self.nbytes = region.numel() * region.element_size()
         self.num_workers = num_workers
+        # Set when cufile.read returned None (no byte count to check).
+        self.read_returned_none = False
         self._cufile.buf_register(self.base_ptr, self.nbytes, 0)
         self._executor = ThreadPoolExecutor(
             max_workers=num_workers,
@@ -362,18 +413,32 @@ class CuFileReader:
 
     def read(self, jobs: list[GdsReadJob]) -> list[bool]:
         """Per job, whether the whole file landed at its address. Returns
-        only after every read finished."""
-        return list(self._executor.map(self._read_one, jobs))
+        only after every read finished, failed ones included, so no read is
+        still writing staging when the caller acks or frees it."""
+        futures = [self._executor.submit(self._read_one, job) for job in jobs]
+        wait(futures, return_when=ALL_COMPLETED)
+        results = []
+        for job, future in zip(jobs, futures):
+            try:
+                results.append(future.result())
+            except Exception:
+                logger.exception("HiCache GDS read of %s failed", job.path)
+                results.append(False)
+        return results
 
     def _read_one(self, job: GdsReadJob) -> bool:
         cufile = self._cufile
         read_len = _round_up(job.size, GDS_ALIGN_BYTES)
         buf_offset = job.buf_ptr - self.base_ptr
         if buf_offset < 0 or buf_offset + read_len > self.nbytes:
-            raise ValueError(
-                f"GDS read of {job.path} targets [{buf_offset}, "
-                f"{buf_offset + read_len}) outside the {self.nbytes} B region"
+            logger.error(
+                "HiCache GDS read of %s targets [%d, %d) outside the %d B region",
+                job.path,
+                buf_offset,
+                buf_offset + read_len,
+                self.nbytes,
             )
+            return False
         try:
             fd = os.open(job.path, _OPEN_FLAGS)
         except OSError:
@@ -394,6 +459,16 @@ class CuFileReader:
             return False
         finally:
             os.close(fd)
+        if done is None:
+            # cuda-bindings 12.9.0-12.9.4 and 13.0.0-13.0.3 return None here.
+            if not self.read_returned_none:
+                logger.error(
+                    "cuda-bindings %s does not return the byte count of cuFile "
+                    "read; GDS reads count as failed",
+                    cuda_bindings_version(),
+                )
+            self.read_returned_none = True
+            return False
         return done == job.size
 
     def close(self) -> None:
@@ -448,30 +523,58 @@ class GdsReadStaging:
         reader = CuFileReader(region, num_workers, device_index, cufile=cufile)
         return cls(kv_pool, sidecar_pools, reader)
 
-    def probe(self, storage_dir: str, tag: str) -> Optional[str]:
-        """Read a small file of known bytes through cuFile into the region and
-        check them on a stream. None on success, else why it failed."""
-        pattern = bytes((i * 7 + 3) % 251 for i in range(GDS_ALIGN_BYTES))
-        path = os.path.join(storage_dir, f".gds-probe-{tag}.bin")
+    def probe(self, storage_dir: str, tag: Optional[str] = None) -> Optional[str]:
+        """Read one file of real page size per pool (KV page, indexer file)
+        through cuFile into that pool's last slot, the far end of the
+        registered region, and compare the bytes after a stream copy. None on
+        success, else why it failed. The files are removed afterwards."""
+        tag = tag or f"{socket.gethostname()}-{os.getpid()}-{uuid.uuid4().hex}"
+        version = cuda_bindings_version()
+        pools = [("kv", self.kv_pool)]
+        pools += [(str(name), pool) for name, pool in self.sidecar_pools.items()]
+        paths, jobs, expected = [], [], []
         try:
-            with open(path, "wb") as f:
-                f.write(pattern)
-                f.flush()
-                os.fsync(f.fileno())
-            job = GdsReadJob(path, self.reader.base_ptr, len(pattern))
-            if not self.reader.read([job])[0]:
-                return f"cuFile read of the probe file {path} failed"
-            got = self.reader.region[: len(pattern)].cpu().numpy().tobytes()
-            if got != pattern:
-                return "the probe file's bytes differ after the cuFile read"
+            for name, pool in pools:
+                last = (pool.page_num - 1) * pool.page_size
+                slots = torch.arange(last, last + pool.page_size)
+                (ptr,), (size,) = pool.get_page_buffer_meta(slots)
+                data = os.urandom(size)
+                path = os.path.join(storage_dir, f".gds-probe-{tag}-{name}.bin")
+                paths.append(path)
+                with open(path, "wb") as f:
+                    f.write(data)
+                    f.flush()
+                    os.fsync(f.fileno())
+                jobs.append(GdsReadJob(path, ptr, size))
+                expected.append((name, ptr - self.reader.base_ptr, data))
+            ok = self.reader.read(jobs)
+            if self.reader.read_returned_none:
+                return (
+                    f"cuda-bindings {version} does not return the byte count "
+                    "of cuFile read"
+                )
+            for (name, _, _), done in zip(expected, ok):
+                if not done:
+                    return (
+                        f"cuFile read of the {name} probe file failed "
+                        f"(cuda-bindings {version})"
+                    )
+            for name, offset, data in expected:
+                got = self.reader.region[offset : offset + len(data)].cpu()
+                if got.numpy().tobytes() != data:
+                    return (
+                        f"the {name} probe bytes differ after the cuFile read "
+                        f"into its last slot (cuda-bindings {version})"
+                    )
             return None
         except Exception as error:
-            return f"probe failed: {error!r}"
+            return f"probe failed: {error!r} (cuda-bindings {version})"
         finally:
-            try:
-                os.remove(path)
-            except OSError:
-                pass
+            for path in paths:
+                try:
+                    os.remove(path)
+                except OSError:
+                    pass
 
     def clear(self) -> None:
         self.kv_pool.clear()

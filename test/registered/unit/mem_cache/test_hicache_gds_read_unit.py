@@ -18,6 +18,7 @@ import ctypes
 import itertools
 import os
 import shutil
+import socket
 import tempfile
 import threading
 import time
@@ -73,10 +74,13 @@ class FakeCuFile:
     class FileHandleType:
         OPAQUE_FD = 1
 
-    def __init__(self, *, fail_paths=(), short_by=0, delay_s=0.0):
+    def __init__(self, *, fail_paths=(), short_by=0, delay_s=0.0, return_none=False):
         self.fail_paths = list(fail_paths)
         self.short_by = short_by
         self.delay_s = delay_s
+        # cuda-bindings 12.9.0-12.9.4 / 13.0.0-13.0.3 return None from read.
+        self.return_none = return_none
+        self.reads = []
         self.registered = []
         self.deregistered = []
         self.open_handles = 0
@@ -135,7 +139,9 @@ class FakeCuFile:
             data = os.pread(fd, size, file_offset)
             data = data[: max(0, len(data) - self.short_by)]
             ctypes.memmove(base + buf_offset, data, len(data))
-            return len(data)
+            with self._lock:
+                self.reads.append((size, buf_offset, os.fstat(fd).st_size))
+            return None if self.return_none else len(data)
         finally:
             with self._lock:
                 self._in_flight -= 1
@@ -309,6 +315,39 @@ class TestStagingPools(unittest.TestCase):
         self.assertEqual(region.data_ptr() % GDS_ALIGN_BYTES, 0)
         self.assertLess(region.data_ptr() - reserved_ptr, GDS_ALIGN_BYTES)
 
+    def test_reservation_needs_mla_with_indexer(self):
+        memory = SimpleNamespace(
+            hicache_host_memory_mode="buffer_only",
+            hicache_storage_backend="file",
+            hicache_mem_layout="page_first",
+            hicache_io_backend="kernel",
+        )
+        extra = {"gds_staging_mib": 1}
+        cpu = torch.device("cpu")
+        self.addCleanup(gds_read.end_staging_reserve)
+        self.assertFalse(gds_read.kv_pool_has_gds_pools(object()))
+        with envs.SGLANG_HICACHE_GDS_READ.override(None):
+            with mock.patch.object(
+                gds_read, "kv_pool_has_gds_pools", return_value=False
+            ):
+                gds_read.maybe_reserve_staging_region(memory, extra, "pool", cpu)
+            self.assertIsNone(gds_read._reserved_region)
+            self.assertEqual(gds_read.end_staging_reserve(), 0)
+            with mock.patch.object(
+                gds_read, "kv_pool_has_gds_pools", return_value=True
+            ):
+                gds_read.maybe_reserve_staging_region(memory, extra, "pool", cpu)
+            self.assertIsNotNone(gds_read._reserved_region)
+        # Taking the region keeps the count: the KV pool still gave it up.
+        gds_read.take_staging_region(4096, cpu)
+        self.assertEqual(gds_read.end_staging_reserve(), (1 << 20) + GDS_ALIGN_BYTES)
+        self.assertEqual(gds_read.end_staging_reserve(), 0)
+        with envs.SGLANG_HICACHE_GDS_READ.override(False), mock.patch.object(
+            gds_read, "kv_pool_has_gds_pools", return_value=True
+        ):
+            gds_read.maybe_reserve_staging_region(memory, extra, "pool", cpu)
+        self.assertIsNone(gds_read._reserved_region)
+
     def test_options(self):
         self.assertEqual(gds_read.gds_read_options(None), (1024 << 20, 32))
         self.assertEqual(
@@ -386,11 +425,36 @@ class TestCuFileReader(unittest.TestCase):
         self.assertEqual(reader.read([job]), [False])
         self.assertEqual(fake.open_handles, 0)
 
-    def test_out_of_region_job_raises(self):
-        reader = self._reader(FakeCuFile())
+    def test_out_of_region_job_fails(self):
+        fake = FakeCuFile()
+        reader = self._reader(fake)
         path, _ = self._file("x.bin", 4096, 8)
-        with self.assertRaises(ValueError):
-            reader.read([GdsReadJob(path, reader.base_ptr + 8 * 4096, 4096)])
+        job = GdsReadJob(path, reader.base_ptr + 8 * 4096, 4096)
+        self.assertEqual(reader.read([job]), [False])
+        self.assertEqual(fake.reads, [])
+
+    def test_read_without_byte_count_fails(self):
+        reader = self._reader(FakeCuFile(return_none=True))
+        path, _ = self._file("x.bin", 4096, 9)
+        job = GdsReadJob(path, reader.base_ptr, 4096)
+        self.assertEqual(reader.read([job]), [False])
+        self.assertTrue(reader.read_returned_none)
+
+    def test_read_returns_after_every_job(self):
+        reader = self._reader(FakeCuFile(), workers=2)
+        finished = threading.Event()
+
+        def read_one(job):
+            if job.size == 1:
+                raise RuntimeError("worker failure")
+            time.sleep(0.1)
+            finished.set()
+            return True
+
+        reader._read_one = read_one
+        jobs = [GdsReadJob("a", 0, 1), GdsReadJob("b", 0, 2)]
+        self.assertEqual(reader.read(jobs), [False, True])
+        self.assertTrue(finished.is_set())
 
     def test_reads_run_in_parallel(self):
         fake = FakeCuFile(delay_s=0.05)
@@ -409,14 +473,62 @@ class TestCuFileReader(unittest.TestCase):
         reader.close()
         self.assertEqual(fake.deregistered, [reader.base_ptr])
 
-    def test_probe(self):
+    def test_probe_reads_page_sized_files_into_last_slots(self):
+        fake = FakeCuFile()
+        staging = _staging(cufile=fake)
+        self.addCleanup(staging.close)
+        self.assertIsNone(staging.probe(self.dir))
+        self.assertEqual(os.listdir(self.dir), [])
+        # 8 pages: last KV slot at 7 x 4 KiB, last indexer slot after the
+        # 8-page KV region; files of a KV page and of an indexer page.
+        # (read length, region offset, file size)
+        self.assertEqual(
+            sorted(fake.reads), [(4096, 7 * 4096, 4096), (4096, 15 * 4096, 3000)]
+        )
+
+    def test_probe_failures_name_the_bindings_version(self):
+        version = mock.patch.object(
+            gds_read, "cuda_bindings_version", return_value="13.0.3"
+        )
+        with version:
+            bad = _staging(cufile=FakeCuFile(short_by=1))
+            self.addCleanup(bad.close)
+            reason = bad.probe(self.dir)
+            self.assertIn("failed", reason)
+            self.assertIn("13.0.3", reason)
+            none = _staging(cufile=FakeCuFile(return_none=True))
+            self.addCleanup(none.close)
+            reason = none.probe(self.dir)
+            self.assertIn("byte count", reason)
+            self.assertIn("13.0.3", reason)
+        self.assertEqual(os.listdir(self.dir), [])
+
+    def test_probe_detects_wrong_bytes(self):
+        class Corrupting(FakeCuFile):
+            def read(self, handle, base, size, file_offset, buf_offset):
+                done = super().read(handle, base, size, file_offset, buf_offset)
+                ctypes.memset(base + buf_offset, 0, 16)
+                return done
+
+        staging = _staging(cufile=Corrupting())
+        self.addCleanup(staging.close)
+        self.assertIn("differ", staging.probe(self.dir))
+
+    def test_probe_tags_are_unique(self):
         staging = _staging()
         self.addCleanup(staging.close)
-        self.assertIsNone(staging.probe(self.dir, tag="t"))
-        self.assertEqual(os.listdir(self.dir), [])
-        bad = _staging(cufile=FakeCuFile(short_by=1))
-        self.addCleanup(bad.close)
-        self.assertIn("failed", bad.probe(self.dir, tag="t"))
+        seen = []
+        real_open = open
+
+        def spy(path, *args, **kwargs):
+            seen.append(os.path.basename(path))
+            return real_open(path, *args, **kwargs)
+
+        with mock.patch("builtins.open", spy):
+            staging.probe(self.dir)
+            staging.probe(self.dir)
+        self.assertEqual(len(set(seen)), len(seen))
+        self.assertTrue(all(socket.gethostname() in name for name in seen))
 
 
 class TestFileBackendStagingRead(unittest.TestCase):
@@ -692,7 +804,9 @@ class TestStartupDecision(unittest.TestCase):
         self.entries.append(SimpleNamespace(name=PoolName.SWA, host_pool=object()))
         self.assertIn("swa", ctrl._gds_read_config_reason())
 
-    def _run(self, *, required=None, probe=None, agreed=True, create_error=None):
+    def _run(
+        self, *, required=None, probe=None, agreed=True, create_error=None, lost=0
+    ):
         staging = mock.Mock()
         staging.probe.return_value = probe
         staging.kv_pool.page_num = 10
@@ -706,7 +820,9 @@ class TestStartupDecision(unittest.TestCase):
         self.backend.attach_gds_reader = attach
         with envs.SGLANG_HICACHE_GDS_READ.override(required), mock.patch.object(
             GdsReadStaging, "create", create
-        ), mock.patch.object(gds_read, "release_staging_reserve") as release:
+        ), mock.patch.object(
+            gds_read, "end_staging_reserve", return_value=lost
+        ) as release:
             self.ctrl._maybe_enable_gds_read()
         return SimpleNamespace(
             staging=staging, create=create, agree=agree, attach=attach, release=release
@@ -721,7 +837,8 @@ class TestStartupDecision(unittest.TestCase):
         self.assertEqual(list(r.create.call_args.args[1]), [PoolName.INDEXER])
         pools = r.attach.call_args.args[1]
         self.assertEqual(set(pools), {PoolName.KV, PoolName.INDEXER})
-        r.release.assert_not_called()
+        r.staging.probe.assert_called_once_with(self.dir)
+        r.release.assert_called_once()
 
     def test_env_off_skips_everything(self):
         r = self._run(required=False)
@@ -746,6 +863,12 @@ class TestStartupDecision(unittest.TestCase):
         r.release.assert_called_once()
         with self.assertRaises(RuntimeError):
             self._run(required=True, probe="no driver")
+
+    def test_off_after_reservation_warns_lost_capacity(self):
+        logger_name = "sglang.srt.mem_cache.hybrid_cache.hybrid_cache_controller"
+        with self.assertLogs(logger_name, level="WARNING") as logs:
+            self._run(probe="cuFile read failed", lost=1024 << 20)
+        self.assertIn("1024 MiB smaller", "\n".join(logs.output))
 
     def test_peer_failure_turns_off(self):
         r = self._run(agreed=False)
