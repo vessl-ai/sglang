@@ -97,6 +97,21 @@ logger = logging.getLogger(__name__)
 _is_npu = is_npu()
 
 
+def kpool_branch_safe_send_end(tree_cache, req: Req, end_idx: int) -> int:
+    """End of a non-final KV send under SGLANG_KPOOL_BRANCH_SAFE.
+
+    The tree then keeps only whole kpool groups, so a chunk's last pages up to
+    its page floor can still be the request's own: a later insert of the
+    request's next chunk may find them duplicated by another request's node
+    and free them while the transfer queue still reads them. Send only what
+    the tree holds under the request's lock (``cache_protected_len``); the
+    rest rides with the next send. Without the flag the end is unchanged."""
+    branch_unit = getattr(tree_cache, "branch_unit", None)
+    if branch_unit is None or branch_unit == tree_cache.page_size:
+        return end_idx
+    return min(end_idx, req.kv.cache_protected_len)
+
+
 def should_force_retry(req: Req) -> bool:
     """Test hook to force a request into optimistic prefill retry."""
     retry_prob = envs.SGLANG_TEST_FORCE_OPTIMISTIC_PREFILL_RETRY_PROB.get()
@@ -1252,6 +1267,7 @@ class SchedulerDisaggregationPrefillMixin:
         if not last_chunk:
             # if not the last chunk and the last page is partial, delay the last partial page to the next send
             end_idx = end_idx - end_idx % page_size
+            end_idx = kpool_branch_safe_send_end(self.tree_cache, req, end_idx)
             if self.enable_staging:
                 # Staging identifies chunks positionally against a uniform
                 # prefetched grid, so non-last sends must end on a grid

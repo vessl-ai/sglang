@@ -4,6 +4,7 @@ import logging
 from dataclasses import dataclass, field
 from typing import TYPE_CHECKING, Any, Callable, NamedTuple, Optional
 
+from sglang.srt.environ import envs
 from sglang.srt.mem_cache.hicache_storage import (
     PoolHitPolicy,
     PoolName,
@@ -769,6 +770,44 @@ def build_deepseek_v4_hicache_stack(
     return host_pool_group, cache_controller
 
 
+def _build_hybrid_dsa_indexer_host_pool(
+    *,
+    kv_pool: Any,
+    kv_host_pool: Any,
+) -> DSAIndexerPoolHost:
+    """Host pool for the DSA index-K of a hybrid Mamba + DSA KV pool.
+
+    Its slots follow the KV host pool, and it packs the index buffer of every
+    MTP draft layer the KV host pool packs, in the same layer order, so one
+    page holds the same layers as the KV page.
+    """
+    from sglang.srt.mem_cache.memory_pool import DSATokenToKVPool
+
+    # DSAIndexerPoolHost copies every device index buffer page by page. A layer
+    # that reuses the previous layer's top-k keeps a 0-row buffer, which that
+    # copy would read out of bounds.
+    for name, pool in (("target", kv_pool),) + tuple(
+        ("MTP draft", pool) for pool in kv_host_pool.mtp_draft_device_pools
+    ):
+        if not isinstance(pool, DSATokenToKVPool):
+            raise ValueError(
+                f"The {name} KV pool ({type(pool).__name__}) has no DSA index "
+                "buffer for the hybrid Mamba DSA indexer host pool."
+            )
+        if any(pool.skip_topk_layers):
+            raise ValueError(
+                f"The {name} DSA pool has layers that reuse the previous layer's "
+                "top-k (0-row index buffers); the hybrid Mamba DSA indexer host "
+                "pool does not support them."
+            )
+    return DSAIndexerPoolHost(
+        kv_pool,
+        kv_host_pool,
+        get_memory().hicache_mem_layout,
+        allocator_type=_get_allocator_type(),
+    )
+
+
 def build_hybrid_mamba_stack(
     *,
     params: CacheInitParams,
@@ -785,7 +824,10 @@ def build_hybrid_mamba_stack(
     model_name: Optional[str] = None,
     storage_backend_extra_config: Optional[dict] = None,
     enable_storage_metrics: bool = False,
+    dsa_indexer: bool = False,
 ) -> tuple[HostPoolGroup, HybridCacheController]:
+    """KV + MAMBA host stack; with ``dsa_indexer`` also the DSA index-K
+    (an INDEXER entry whose indices follow KV)."""
     transfer_layer_num = len(full_layer_mapping | mamba_layer_mapping)
     mamba_allocator = params.req_to_token_pool.mamba_allocator
     from sglang.srt.mem_cache.memory_pool import HybridLinearKVPool
@@ -830,6 +872,23 @@ def build_hybrid_mamba_stack(
             is_anchor=True,
             packed_draft_device_pools=mtp_draft_device_pools,
         ),
+    ]
+    if dsa_indexer:
+        # Same device pool, layer mapping and packed draft layers as KV: the
+        # index-K of a layer moves with that layer's KV.
+        entries.append(
+            build_pool_entry(
+                name=PoolName.INDEXER,
+                host_pool=_build_hybrid_dsa_indexer_host_pool(
+                    kv_pool=kv_pool, kv_host_pool=kv_host_pool
+                ),
+                device_pool=kv_pool,
+                layer_mapping=full_layer_mapping,
+                transfer_layer_num=transfer_layer_num + len(mtp_draft_device_pools),
+                packed_draft_device_pools=mtp_draft_device_pools,
+            )
+        )
+    entries.append(
         build_pool_entry(
             name=PoolName.MAMBA,
             host_pool=mamba_host_pool,
@@ -840,8 +899,8 @@ def build_hybrid_mamba_stack(
             device_evict_fn=device_mamba_evict_fn,
             device_alloc_fn=mamba_allocator.alloc,
             device_free_fn=mamba_allocator.free,
-        ),
-    ]
+        )
+    )
     host_pool_group = HostPoolGroup(entries)
     cache_controller = HybridCacheController(
         params.token_to_kv_pool_allocator,
@@ -1392,8 +1451,18 @@ class _MambaStrategy(StackStrategy):
         model_name=None,
         enable_storage_metrics=False,
     ):
+        from sglang.srt.mem_cache.memory_pool import DSATokenToKVPool
+
         full_layer_mapping = dict(kvcache.full_attention_layer_id_mapping)
         mamba_layer_mapping = dict(params.req_to_token_pool.mamba_map)
+        has_dsa_indexer = isinstance(kvcache.full_kv_pool, DSATokenToKVPool)
+        dsa_indexer = has_dsa_indexer and envs.SGLANG_HICACHE_MAMBA_DSA_INDEXER.get()
+        if has_dsa_indexer and not dsa_indexer:
+            logger.warning(
+                "Hybrid Mamba + DSA HiCache stack without the DSA index-K: host "
+                "and storage hits restore KV but not its index-K. Set "
+                "SGLANG_HICACHE_MAMBA_DSA_INDEXER=1 to keep index-K with KV."
+            )
         host_pool_group, cache_controller = build_hybrid_mamba_stack(
             params=params,
             kv_pool=kvcache.full_kv_pool,
@@ -1409,6 +1478,7 @@ class _MambaStrategy(StackStrategy):
             model_name=model_name,
             storage_backend_extra_config=storage_backend_extra_config,
             enable_storage_metrics=enable_storage_metrics,
+            dsa_indexer=dsa_indexer,
         )
         return StackBuildResult(
             host_pool_group=host_pool_group,
@@ -1417,9 +1487,19 @@ class _MambaStrategy(StackStrategy):
                 ComponentType.FULL: host_pool_group.get_pool(PoolName.KV),
                 ComponentType.MAMBA: host_pool_group.get_pool(PoolName.MAMBA),
             },
+            sidecars=(
+                [
+                    SidecarPoolSpec(
+                        pool_name=PoolName.INDEXER,
+                        indices_from_pool=PoolName.KV,
+                    )
+                ]
+                if dsa_indexer
+                else []
+            ),
             register_req_to_token_counter=True,
             transfer_layer_num=len(full_layer_mapping | mamba_layer_mapping),
-            pools_desc="KV + MAMBA",
+            pools_desc="KV + INDEXER + MAMBA" if dsa_indexer else "KV + MAMBA",
         )
 
 

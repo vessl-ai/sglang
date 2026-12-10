@@ -90,6 +90,7 @@ from sglang.srt.runtime_context import (
     get_memory,
     get_model,
     get_observability,
+    kpool_branch_unit,
 )
 from sglang.srt.session.streaming_session import StreamingSession
 from sglang.srt.utils.common import ceil_align
@@ -199,6 +200,7 @@ class UnifiedRadixCache(BasePrefixCache):
         # Components execute boundary actions through the tree core.
         for component in self.components.values():
             component.tree_core = self.tree_core
+        self._check_kpool_branch_safe(params)
 
         # Session ref tracking (--enable-session-radix-cache).
         self.session_refs = UnifiedSessionRefTracker(
@@ -336,8 +338,43 @@ class UnifiedRadixCache(BasePrefixCache):
             )
             self.work_list.append(send_work)
 
+    def _check_kpool_branch_safe(self, params: CacheInitParams) -> None:
+        """Refuse SGLANG_KPOOL_BRANCH_SAFE where its whole-group tree cannot
+        hold: a tree core that ignores the group, or Mamba states placed off
+        the checkpoint grid (no extra buffer: a state at the request's end)."""
+        if not kpool_branch_unit(params.page_size):
+            return
+        if not getattr(self.tree_core, "kpool_branch_unit", 0):
+            raise ValueError(
+                "SGLANG_KPOOL_BRANCH_SAFE needs the python radix tree core; "
+                f"SGLANG_UNIFIED_RADIX_TREE_CORE_BACKEND={self._tree_core_backend!r} "
+                "shares prefixes page by page."
+            )
+        if self.is_mamba_enabled and not self.enable_mamba_extra_buffer:
+            raise ValueError(
+                "SGLANG_KPOOL_BRANCH_SAFE needs the Mamba extra buffer, which "
+                "places cached states on the checkpoint grid."
+            )
+        if self.is_swa_enabled:
+            raise ValueError(
+                "SGLANG_KPOOL_BRANCH_SAFE does not support an SWA component, "
+                "which splits nodes on pages."
+            )
+
+    def _refuse_kpool_branch_safe_storage(self, what: str) -> None:
+        # Storage keys are per-page token hashes, so the packed page of two
+        # branches that diverge inside a group gets one key for two contents,
+        # and the prefetch path inserts page-aligned spans.
+        if self.branch_unit != self.page_size:
+            raise ValueError(
+                f"SGLANG_KPOOL_BRANCH_SAFE does not support {what}: storage "
+                "keys a kpool packed page by its own page's tokens, which two "
+                "branches of one group share."
+            )
+
     def init_cache_linker(self, cache_linker: UnifiedCacheLinker) -> None:
         """Attach an external KV store directly to the device pools."""
+        self._refuse_kpool_branch_safe_storage("an external cache linker")
         self.linker = UnifiedCacheLinkerWrapper(self, cache_linker)
 
     def reset(self) -> None:
@@ -901,7 +938,7 @@ class UnifiedRadixCache(BasePrefixCache):
                 req.extra_key,
                 is_bigram=self.tree_core.is_eagle,
                 cache_salt=req.cache_salt,
-            ).page_aligned(self.page_size)
+            ).page_aligned(self.branch_unit)
             page_aligned_len = len(radix_key)
             values = kv_indices[:page_aligned_len].to(dtype=torch.int64, copy=True)
 
@@ -998,7 +1035,7 @@ class UnifiedRadixCache(BasePrefixCache):
 
         kv_indices = kv_indices_orig[:effective_cache_len]
 
-        radix_key = radix_key.page_aligned(self.page_size)
+        radix_key = radix_key.page_aligned(self.branch_unit)
         page_aligned_len = len(radix_key)
         values = kv_indices[:page_aligned_len].to(dtype=torch.int64, copy=True)
 
@@ -3229,11 +3266,19 @@ class UnifiedRadixCache(BasePrefixCache):
         self.tree_core.page_size = value
 
     @property
+    def branch_unit(self) -> int:
+        """The tree's share and split span (``UnifiedTreeCore.branch_unit``);
+        the page for a tree core without one."""
+        return getattr(self.tree_core, "branch_unit", None) or self.page_size
+
+    @property
     def enable_storage(self):
         return self.tree_core.enable_storage
 
     @enable_storage.setter
     def enable_storage(self, value) -> None:
+        if value:
+            self._refuse_kpool_branch_safe_storage("a HiCache storage backend")
         self.tree_core.enable_storage = value
 
     @property
