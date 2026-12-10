@@ -35,6 +35,7 @@ from sglang.srt.mem_cache.hicache_storage import (
 from sglang.srt.mem_cache.l2_transfer import L2Transfer
 from sglang.srt.mem_cache.pool_host import HostPoolGroup, PoolEntry
 from sglang.srt.mem_cache.pool_host.mha import MHATokenToKVPoolHost
+from sglang.srt.mem_cache.utils import kpool_storage_keys
 
 if TYPE_CHECKING:
     from sglang.srt.mem_cache.allocator import BaseTokenToKVPoolAllocator
@@ -90,6 +91,10 @@ class PrefetchOperation(StorageOperation):
 
 
 class HybridCacheController(BaseHiCacheController):
+    # SGLANG_KPOOL_BRANCH_SAFE: pages per kpool group (0 = off). The cache sets
+    # it; the storage query then reads whole groups under kpool_storage_keys.
+    kpool_group_pages = 0
+
     def __init__(
         self,
         token_to_kv_pool_allocator: BaseTokenToKVPoolAllocator,
@@ -576,9 +581,16 @@ class HybridCacheController(BaseHiCacheController):
         return operation.id
 
     def _storage_hit_query(self, operation) -> tuple[list[str], int]:
+        group_pages = self.kpool_group_pages
+        token_ids = operation.token_ids
+        if group_pages > 1:
+            whole = len(token_ids) // (self.page_size * group_pages)
+            token_ids = token_ids[: whole * self.page_size * group_pages]
         hash_value = self.get_hash_str(
-            operation.token_ids, operation.last_hash, page_size=self.page_size
+            token_ids, operation.last_hash, page_size=self.page_size
         )
+        if group_pages > 1:
+            hash_value = kpool_storage_keys(hash_value, group_pages)
         operation.all_hash_values = hash_value
 
         extra_info = HiCacheStorageExtraInfo(
@@ -595,6 +607,9 @@ class HybridCacheController(BaseHiCacheController):
             )
 
         kv_hit_pages = hit_result.kv_hit_pages
+        if group_pages > 1:
+            # Restore whole groups only, so the tree never ends inside one.
+            kv_hit_pages -= kv_hit_pages % group_pages
         operation.pool_storage_result.update_kv_hit_pages(kv_hit_pages)
 
         return (

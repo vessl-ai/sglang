@@ -30,6 +30,9 @@ from sglang.srt.mem_cache.hicache_storage import (
     HiCacheFile,
     HiCacheStorageConfig,
     MetadataCache,
+    PoolHitPolicy,
+    PoolName,
+    PoolTransfer,
 )
 from sglang.srt.mem_cache.storage.file.lru_file_evictor import _parse_size_to_bytes
 from sglang.test.test_utils import CustomTestCase
@@ -300,18 +303,26 @@ class TestCPSuffix(HiCacheFileLRUTestBase):
 class TestMLAOwnerGating(HiCacheFileLRUTestBase):
     def test_mla_rank0_owns_eviction(self):
         b = self.make_backend(max_size="200", is_mla=True, tp_rank=0, tp_size=2)
-        self.assertTrue(b._evictor.is_storage_owner)
         self.assertTrue(b._evictor.enabled)
 
-    def test_mla_rank1_skips_eviction(self):
+    def test_mla_rank1_only_creates_its_mamba_files(self):
         b = self.make_backend(max_size="200", is_mla=True, tp_rank=1, tp_size=2)
-        self.assertFalse(b._evictor.is_storage_owner)
-        self.assertFalse(b._evictor.enabled)
-        # Non-owner MLA ranks must not create new files when eviction is on.
+        # Replicated MLA files are created by rank 0 only.
         self.assertFalse(b.set("a", _t(50)))
         self.assertFalse(b.exists("a"))
-        self.assertEqual(len(b._evictor._lru), 0)
-        self.assertEqual(b._evictor._total_bytes, 0)
+        self.assertTrue(b.set("a.mamba", _t(50)))
+        self.assertEqual(b._evictor._total_bytes, 50)
+
+    def test_mla_mamba_round_trip_keeps_each_tp_rank(self):
+        """MLA shares KV files, but Mamba pages must not overwrite another rank's."""
+        ranks = [
+            self.make_backend(is_mla=True, tp_rank=rank, tp_size=2, subdir="shared")
+            for rank in range(2)
+        ]
+        for rank, b in enumerate(ranks):
+            self.assertTrue(b.set("a.mamba", _t(16, rank + 1)))
+        for rank, b in enumerate(ranks):
+            self.assertTrue(torch.equal(b.get("a.mamba", _t(16)), _t(16, rank + 1)))
 
     def test_mla_rank1_can_touch_existing_file(self):
         # Non-owner ranks may still touch existing files, just not create new ones.
@@ -326,7 +337,6 @@ class TestMLAOwnerGating(HiCacheFileLRUTestBase):
     def test_non_mla_each_rank_owns_its_files(self):
         # Non-MLA: even rank > 0 is its own owner because suffix isolates files.
         b = self.make_backend(max_size="200", is_mla=False, tp_rank=3, tp_size=4)
-        self.assertTrue(b._evictor.is_storage_owner)
         self.assertTrue(b._evictor.enabled)
 
 
@@ -536,6 +546,142 @@ class TestHiCacheFileMetadataIntegration(HiCacheFileLRUTestBase):
             )  # since mock_exists returns True, k3 exists physically
             mock_scandir.assert_not_called()
             mock_exists.assert_called_once()
+
+
+class _PagedHostPool:
+    """Host pool stand-in with the page I/O the file backend's v2 path uses."""
+
+    def __init__(self, page_bytes: int, num_pages: int, page_size: int):
+        self.page_size = page_size
+        self.pages = torch.zeros((num_pages, page_bytes), dtype=torch.uint8)
+
+    def get_dummy_flat_data_page(self) -> torch.Tensor:
+        return torch.zeros(self.pages.shape[1], dtype=torch.uint8)
+
+    def get_data_page(self, index, flat: bool = True) -> torch.Tensor:
+        return self.pages[int(index) // self.page_size]
+
+    def set_from_flat_data_page(self, index, data_page: torch.Tensor) -> None:
+        self.pages[int(index) // self.page_size] = data_page
+
+
+class TestTPShardedMambaRoundTrip(HiCacheFileLRUTestBase):
+    """GLM-5.3-Flash prefill shape: TP4, MLA KV and DSA index-K replicated
+    (TP0 writes one shared file per page), KDA state sharded per rank. Every
+    rank writes its own Mamba state for the same page and reads back its own."""
+
+    MODEL = "zai-org/GLM-5.3-Flash"
+    TP = 4
+    KEYS = ["h0", "h1"]  # two pages of one prefix; the state sits on the last
+
+    def _rank(self, rank: int):
+        backend = self.make_backend(
+            is_mla=True,
+            tp_rank=rank,
+            tp_size=self.TP,
+            model=self.MODEL,
+            subdir="shared",
+        )
+        pools = {
+            PoolName.KV: _PagedHostPool(32, num_pages=4, page_size=64),
+            PoolName.INDEXER: _PagedHostPool(16, num_pages=4, page_size=64),
+            PoolName.MAMBA: _PagedHostPool(48, num_pages=4, page_size=1),
+        }
+        for name, pool in pools.items():
+            backend.register_mem_host_pool_v2(pool, name)
+        return backend, pools
+
+    def _transfers(self, names):
+        page_indices = torch.arange(0, 64 * len(self.KEYS), dtype=torch.int64)
+        by_name = {
+            PoolName.KV: PoolTransfer(
+                name=PoolName.KV, host_indices=page_indices, keys=list(self.KEYS)
+            ),
+            PoolName.INDEXER: PoolTransfer(
+                name=PoolName.INDEXER,
+                host_indices=page_indices,
+                keys=list(self.KEYS),
+                indices_from_pool=PoolName.KV,
+            ),
+            PoolName.MAMBA: PoolTransfer(
+                name=PoolName.MAMBA,
+                host_indices=torch.tensor([2]),
+                keys=self.KEYS[-1:],
+                hit_policy=PoolHitPolicy.TRAILING_PAGES,
+            ),
+        }
+        return [by_name[name] for name in names]
+
+    def test_each_rank_reads_back_its_own_state(self):
+        ranks = [self._rank(rank) for rank in range(self.TP)]
+        for rank, (backend, pools) in enumerate(ranks):
+            pools[PoolName.MAMBA].pages[2] = 100 + rank
+            names = [PoolName.MAMBA]
+            if rank == 0:
+                # Replicated pools: only TP0 backs them up (backup_skip).
+                pools[PoolName.KV].pages[:2] = torch.tensor([[11], [12]])
+                pools[PoolName.INDEXER].pages[:2] = torch.tensor([[21], [22]])
+                names = [PoolName.KV, PoolName.INDEXER, PoolName.MAMBA]
+            results = backend.batch_set_v2(self._transfers(names))
+            self.assertTrue(all(all(ok) for ok in results.values()), results)
+
+        model = "zai-org-GLM-5.3-Flash"
+        self.assertEqual(
+            sorted(os.listdir(ranks[0][0].file_path)),
+            sorted(
+                [f"h0_{model}.bin", f"h1_{model}.bin"]
+                + [f"h0.indexer_{model}.bin", f"h1.indexer_{model}.bin"]
+                + [f"h1.mamba_{model}_{rank}_{self.TP}.bin" for rank in range(self.TP)]
+            ),
+        )
+
+        for rank in range(self.TP):
+            # A fresh rank process (empty host pools) on the same directory.
+            backend, pools = self._rank(rank)
+            hit = backend.batch_exists_v2(
+                list(self.KEYS), self._transfers([PoolName.INDEXER, PoolName.MAMBA])
+            )
+            self.assertEqual(hit.kv_hit_pages, 2)
+            self.assertEqual(
+                hit.extra_pool_hit_pages,
+                {PoolName.KV: 2, PoolName.INDEXER: 2, PoolName.MAMBA: 2},
+            )
+            results = backend.batch_get_v2(
+                self._transfers([PoolName.KV, PoolName.INDEXER, PoolName.MAMBA])
+            )
+            self.assertTrue(all(all(ok) for ok in results.values()), results)
+            self.assertTrue(torch.all(pools[PoolName.MAMBA].pages[2] == 100 + rank))
+            self.assertTrue(torch.all(pools[PoolName.KV].pages[1] == 12))
+            self.assertTrue(torch.all(pools[PoolName.INDEXER].pages[0] == 21))
+
+    def test_replicated_pool_keys_are_unchanged(self):
+        """Only Mamba keys gain the TP suffix; KV and index-K file names, and
+        every key of a non-MLA model, stay as they were before the change."""
+        mla = self.make_backend(is_mla=True, tp_rank=2, tp_size=4, model="a/b")
+        self.assertEqual(mla._get_component_key("h", PoolName.KV), "h_a-b")
+        self.assertEqual(mla._get_component_key("h", PoolName.INDEXER), "h.indexer_a-b")
+        self.assertEqual(mla._get_component_key("h", PoolName.MAMBA), "h.mamba_a-b_2_4")
+        mha = self.make_backend(is_mla=False, tp_rank=2, tp_size=4, model="a/b")
+        self.assertEqual(mha._get_component_key("h", PoolName.KV), "h_a-b_2_4")
+        self.assertEqual(mha._get_component_key("h", PoolName.MAMBA), "h.mamba_a-b_2_4")
+
+
+class TestUncachedBatchExists(HiCacheFileLRUTestBase):
+    def test_lookup_only_checks_requested_component_files(self):
+        b = self.make_backend(enable_metadata_cache=False)
+        for key in ("k1", "k2", "k1.mamba"):
+            self.assertTrue(b.set(key, _t(50)))
+        # A directory named like a cache page must not count as a hit.
+        os.mkdir(os.path.join(b.file_path, f"{b._get_component_key('k3')}.bin"))
+        keys = ["k1", "k2", "k3"]
+        with mock.patch("os.scandir", side_effect=AssertionError("full-store scan")):
+            self.assertEqual(b.batch_exists_v2(keys).kv_hit_pages, 2)
+            result = b.batch_exists_v2(keys, [PoolTransfer(name=PoolName.MAMBA)])
+            self.assertEqual(result.kv_hit_pages, 1)
+            self.assertEqual(result.extra_pool_hit_pages[PoolName.MAMBA], 1)
+            os.remove(os.path.join(b.file_path, f"{b._get_component_key('k1')}.bin"))
+            self.assertEqual(b.batch_exists_v2(keys).kv_hit_pages, 0)
+            self.assertEqual(b.batch_exists_v2([]).kv_hit_pages, 0)
 
 
 if __name__ == "__main__":

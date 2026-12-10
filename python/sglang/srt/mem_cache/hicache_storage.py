@@ -152,6 +152,9 @@ class PoolTransferResult:
         self.extra_pool_hit_pages.update(results)
 
 
+_POOL_NAME_VALUES = frozenset(pool.value for pool in PoolName)
+
+
 def count_pool_hits(results: dict[str, List[bool]]) -> dict[str, int]:
     return {
         name: (rs.index(False) if False in rs else len(rs))
@@ -370,6 +373,37 @@ class MetadataCache:
             self.cache.clear()
 
 
+class FileIoStats:
+    """Cumulative files and bytes the file backend wrote and read, per kind
+    of file (SGLANG_HICACHE_FILE_IO_LOG_INTERVAL). Thread-safe."""
+
+    FIELDS = ("w_files", "w_bytes", "w_skipped", "r_files", "r_bytes")
+
+    def __init__(self):
+        self._lock = threading.Lock()
+        self._kinds: dict[str, dict[str, int]] = {}
+
+    @staticmethod
+    def kind_of(storage_key: str) -> str:
+        """kv for a plain page key; else the pool name the key carries."""
+        _, dot, suffix = storage_key.rpartition(".")
+        return suffix if dot and suffix in _POOL_NAME_VALUES else PoolName.KV.value
+
+    def add(self, storage_key: str, field: str, files: int, num_bytes: int = 0):
+        kind = self.kind_of(storage_key)
+        with self._lock:
+            row = self._kinds.setdefault(kind, dict.fromkeys(self.FIELDS, 0))
+            if field == "w_skipped":
+                row["w_skipped"] += files
+            else:
+                row[f"{field}_files"] += files
+                row[f"{field}_bytes"] += num_bytes
+
+    def snapshot(self) -> dict[str, dict[str, int]]:
+        with self._lock:
+            return {kind: dict(row) for kind, row in self._kinds.items()}
+
+
 class HiCacheFile(HiCacheStorage):
     def __init__(
         self, storage_config: HiCacheStorageConfig, file_path: str = "/tmp/hicache"
@@ -388,15 +422,17 @@ class HiCacheFile(HiCacheStorage):
         attn_cp_size = storage_config.attn_cp_size
         model_name = "-".join(model_name.split("/")) if model_name else ""
         enable_pp = pp_size > 1
-        self.config_suffix = f"_{model_name}"
-        if not is_mla_model:
-            self.config_suffix += f"_{tp_rank}_{tp_size}"
-        if enable_pp:
-            self.config_suffix += f"_{pp_size}_{pp_rank}"
+        shard_suffix = f"_{pp_size}_{pp_rank}" if enable_pp else ""
         # Under NSA context parallel each CP rank holds a disjoint slice of every
         # page, so give each rank its own file key to avoid a cross-rank write race.
         if attn_cp_size > 1:
-            self.config_suffix += f"_cp{attn_cp_rank}_{attn_cp_size}"
+            shard_suffix += f"_cp{attn_cp_rank}_{attn_cp_size}"
+        # MLA KV is replicated across TP ranks and shares one file per page;
+        # TP-sharded state is keyed by tp_config_suffix instead.
+        self.tp_config_suffix = f"_{model_name}_{tp_rank}_{tp_size}{shard_suffix}"
+        self.config_suffix = (
+            f"_{model_name}{shard_suffix}" if is_mla_model else self.tp_config_suffix
+        )
 
         if not os.path.exists(self.file_path) and tp_rank == 0 and attn_cp_rank == 0:
             os.makedirs(self.file_path)
@@ -432,18 +468,31 @@ class HiCacheFile(HiCacheStorage):
         # module, so a top-level import here would be circular.
         from sglang.srt.mem_cache.storage.file.lru_file_evictor import LRUFileEvictor
 
+        # Each rank creates and evicts its TP-sharded files; rank 0 also owns
+        # the shared MLA files.
+        owned_suffixes = (self.tp_config_suffix,)
+        if is_mla_model and tp_rank == 0:
+            owned_suffixes += (self.config_suffix,)
         self._evictor = LRUFileEvictor(
             self.file_path,
-            self.config_suffix,
+            owned_suffixes=owned_suffixes,
             tp_rank=tp_rank,
-            is_mla_model=is_mla_model,
             extra_config=storage_config.extra_config,
             on_evict=(
                 self.metadata_cache.remove if self.metadata_cache is not None else None
             ),
         )
+        # SGLANG_HICACHE_FILE_IO_LOG_INTERVAL: per-kind write and read totals.
+        self.io_stats = (
+            FileIoStats()
+            if envs.SGLANG_HICACHE_FILE_IO_LOG_INTERVAL.get() > 0
+            else None
+        )
 
     def _get_suffixed_key(self, key: str) -> str:
+        # Mamba state is TP-sharded even when the model's MLA KV is replicated.
+        if key.endswith(f".{PoolName.MAMBA.value}"):
+            return key + self.tp_config_suffix
         return key + self.config_suffix
 
     def _get_component_key(self, key: str, component_name: Optional[str] = None) -> str:
@@ -468,7 +517,7 @@ class HiCacheFile(HiCacheStorage):
                 continue
             stem = fn[:-4]
             # Only files belonging to this rank/model.
-            if stem.endswith(self.config_suffix):
+            if stem.endswith((self.config_suffix, self.tp_config_suffix)):
                 self.metadata_cache.add(stem)
 
     def get(
@@ -485,6 +534,8 @@ class HiCacheFile(HiCacheStorage):
                 buf = memoryview(target_location.view(torch.uint8).contiguous().numpy())
                 if f.readinto(buf) != expected:
                     raise IOError(f"Short read for {suffixed}")
+            if self.io_stats is not None:
+                self.io_stats.add(key, "r", 1, expected)
             self._evictor.touch(suffixed, tensor_path)
             if self.metadata_cache is not None:
                 self.metadata_cache.add(suffixed)
@@ -522,6 +573,8 @@ class HiCacheFile(HiCacheStorage):
         if self.exists(key):
             logger.debug(f"Key {key} already exists. Skipped.")
             self._evictor.touch(suffixed, tensor_path)
+            if self.io_stats is not None:
+                self.io_stats.add(key, "w_skipped", 1)
             return True
 
         tmp_path = None
@@ -540,6 +593,8 @@ class HiCacheFile(HiCacheStorage):
             value.contiguous().view(dtype=torch.uint8).numpy().tofile(tmp_path)
             os.replace(tmp_path, tensor_path)
             self._evictor.commit(suffixed)
+            if self.io_stats is not None:
+                self.io_stats.add(key, "w", 1, value_bytes)
             if self.metadata_cache is not None:
                 self.metadata_cache.add(suffixed)
             return True
@@ -591,12 +646,11 @@ class HiCacheFile(HiCacheStorage):
                 target_files.add(f"{self._get_component_key(key, transfer.name)}.bin")
 
         if self.metadata_cache is None:
-            existing_files = set()
-            with os.scandir(self.file_path) as entries:
-                for entry in entries:
-                    if entry.is_file() and entry.name in target_files:
-                        existing_files.add(entry.name)
-            return existing_files
+            return {
+                filename
+                for filename in target_files
+                if os.path.isfile(os.path.join(self.file_path, filename))
+            }
 
         existing_files = set()
         for filename in target_files:

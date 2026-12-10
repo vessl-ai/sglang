@@ -143,6 +143,28 @@ def compute_node_hash_values(node: Any, page_size: int) -> List[str]:
     return hash_values
 
 
+def kpool_storage_keys(chain: List[str], group_pages: int) -> List[str]:
+    """Storage page keys for SGLANG_KPOOL_BRANCH_SAFE (``group_pages`` > 1).
+
+    ``chain`` is the per-page hash chain of whole kpool groups starting on a
+    group boundary. A group's first page (its packed page) holds the pooled
+    index keys of the whole group, so its content depends on tokens past the
+    page: two branches that diverge inside the group share the page's chain
+    hash but not its content. Its key is derived from the chain hash of the
+    group's last page, which covers every token of the group; the other pages
+    keep their chain hash, and so does every chaining prior (a node or a
+    prefetch span ends on a group's last page). ``group_pages`` <= 1 returns
+    ``chain`` itself."""
+    if group_pages <= 1:
+        return chain
+    assert len(chain) % group_pages == 0, (len(chain), group_pages)
+    keys = list(chain)
+    for first in range(0, len(chain), group_pages):
+        last = bytes.fromhex(chain[first + group_pages - 1])
+        keys[first] = hashlib.sha256(last + b"kpool-packed-page").hexdigest()
+    return keys
+
+
 def compute_node_event_hash_values(node: Any, page_size: int) -> List[str]:
     """Compute and memoize namespace-aware external KV-event hashes."""
     cache_salt = node.key.cache_salt

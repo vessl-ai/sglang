@@ -756,8 +756,27 @@ class Envs:
     # from a mid-group prefix, overwrites) the other's pooled keys. On: the
     # radix tree matches, splits and keeps prefixes only in whole groups, and
     # the Mamba checkpoint grid widens to whole groups so states land on them.
-    # Off keeps the page grid.
+    # With the file storage backend, each group's packed page is also stored
+    # under a key that covers the whole group, and storage restores whole
+    # groups only. Off keeps the page grid and the page keys.
     SGLANG_KPOOL_BRANCH_SAFE = EnvBool(False)
+    # Storage (L3) writes of Mamba state: write a node's Mamba snapshot later
+    # instead of with its KV pages. A restore from storage uses only the
+    # deepest snapshot at or below its KV hit, so on a growing conversation
+    # each new turn's snapshot makes the previous turn's useless. With a
+    # ratio r in (0, 0.5] (larger values are clamped), a node's snapshot
+    # stays pending until r x (Mamba host pool slots) newer snapshots have
+    # been backed up to host, or its device copy is gone and no later
+    # snapshot of the same branch is on the device, whichever is first, and
+    # is dropped without a write once the snapshot of a descendant has been
+    # written (unless the node is a fork). KV and sidecars such as
+    # the DSA indexer are written at once, as before. Snapshots still pending
+    # when the server stops are not written. 0: unchanged.
+    SGLANG_HICACHE_STORAGE_MAMBA_DEFER_RATIO = EnvFloat(0.0)
+    # File backend: log one line every this many seconds (TP rank 0) with
+    # cumulative files and bytes written to and read from storage per kind
+    # (kv, indexer, mamba, ...) and the Mamba deferral counters. 0: off.
+    SGLANG_HICACHE_FILE_IO_LOG_INTERVAL = EnvFloat(0.0)
     SGLANG_HUGEPAGE_SIZE = EnvStr("")
 
     # ===================================================================
