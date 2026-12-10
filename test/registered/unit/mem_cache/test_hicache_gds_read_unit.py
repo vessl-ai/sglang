@@ -74,12 +74,30 @@ class FakeCuFile:
     class FileHandleType:
         OPAQUE_FD = 1
 
-    def __init__(self, *, fail_paths=(), short_by=0, delay_s=0.0, return_none=False):
+    def __init__(
+        self,
+        *,
+        fail_paths=(),
+        short_by=0,
+        delay_s=0.0,
+        return_none=False,
+        posix=False,
+        stats=True,
+    ):
         self.fail_paths = list(fail_paths)
         self.short_by = short_by
         self.delay_s = delay_s
         # cuda-bindings 12.9.0-12.9.4 / 13.0.0-13.0.3 return None from read.
         self.return_none = return_none
+        # Count reads as cuFile's POSIX fallback; stats=False: level-3
+        # statistics cannot be read.
+        self.posix = posix
+        self.stats = stats
+        self.stats_level = 0
+        self.stats_started = False
+        self.level_history = []
+        self.n_total_reads = 0
+        self.n_posix_reads = 0
         self.reads = []
         self.registered = []
         self.deregistered = []
@@ -100,9 +118,41 @@ class FakeCuFile:
                 fake._descrs[self.ptr] = self
 
         self.Descr = Descr
+        self._stats_objs = {}
+
+        class StatsLevel3:
+            def __init__(self):
+                self.ptr = next(fake._ids)
+                self.per_gpu_stats = SimpleNamespace(
+                    n_total_reads=[0] * 16, n_posix_reads=[0] * 16
+                )
+                fake._stats_objs[self.ptr] = self
+
+        self.StatsLevel3 = StatsLevel3
 
     def driver_open(self):
         pass
+
+    def get_stats_level(self):
+        return self.stats_level
+
+    def set_stats_level(self, level):
+        self.stats_level = level
+        self.level_history.append(level)
+
+    def stats_start(self):
+        self.stats_started = True
+
+    def stats_stop(self):
+        self.stats_started = False
+
+    def get_stats_l3(self, ptr):
+        if not self.stats or self.stats_level < 3 or not self.stats_started:
+            raise RuntimeError("cuFile stats unavailable")
+        obj = self._stats_objs.pop(ptr)
+        with self._lock:
+            obj.per_gpu_stats.n_total_reads[0] = self.n_total_reads
+            obj.per_gpu_stats.n_posix_reads[0] = self.n_posix_reads
 
     def buf_register(self, ptr, length, flags):
         self.registered.append((ptr, length, flags))
@@ -141,6 +191,9 @@ class FakeCuFile:
             ctypes.memmove(base + buf_offset, data, len(data))
             with self._lock:
                 self.reads.append((size, buf_offset, os.fstat(fd).st_size))
+                if self.stats_started and self.stats_level >= 3:
+                    self.n_total_reads += 1
+                    self.n_posix_reads += int(self.posix)
             return None if self.return_none else len(data)
         finally:
             with self._lock:
@@ -514,6 +567,51 @@ class TestCuFileReader(unittest.TestCase):
         self.addCleanup(staging.close)
         self.assertIn("differ", staging.probe(self.dir))
 
+    def test_probe_needs_direct_reads_unless_forced(self):
+        fallback = FakeCuFile(posix=True)
+        staging = _staging(cufile=fallback)
+        self.addCleanup(staging.close)
+        reason = staging.probe(self.dir)
+        self.assertIn("POSIX", reason)
+        self.assertIn("2 of 2", reason)
+        self.assertEqual(staging.read_path, "posix")
+        # Forced on (SGLANG_HICACHE_GDS_READ=1): the fallback is accepted.
+        self.assertIsNone(staging.probe(self.dir, require_direct=False))
+        self.assertEqual(os.listdir(self.dir), [])
+
+    def test_probe_reports_direct_reads(self):
+        staging = _staging(cufile=FakeCuFile())
+        self.addCleanup(staging.close)
+        self.assertIsNone(staging.probe(self.dir))
+        self.assertEqual(staging.read_path, "direct")
+
+    def test_probe_without_stats_cannot_prove_direct(self):
+        staging = _staging(cufile=FakeCuFile(stats=False))
+        self.addCleanup(staging.close)
+        self.assertIn("statistics", staging.probe(self.dir))
+        self.assertEqual(staging.read_path, "unknown")
+        self.assertIsNone(staging.probe(self.dir, require_direct=False))
+
+    def test_probe_restores_stats_level(self):
+        fake = FakeCuFile()
+        staging = _staging(cufile=fake)
+        self.addCleanup(staging.close)
+        staging.probe(self.dir)
+        self.assertEqual(fake.level_history, [3, 0])
+        self.assertFalse(fake.stats_started)
+        # A level the operator already raised is left alone.
+        fake.level_history.clear()
+        fake.stats_level = 3
+        staging.probe(self.dir)
+        self.assertEqual(fake.level_history, [])
+        self.assertEqual(fake.stats_level, 3)
+
+    def test_read_path_of(self):
+        self.assertEqual(gds_read.read_path_of((5, 1), (9, 1)), ("direct", 4, 0))
+        self.assertEqual(gds_read.read_path_of((5, 1), (9, 3)), ("posix", 4, 2))
+        self.assertEqual(gds_read.read_path_of((5, 1), (5, 1))[0], "unknown")
+        self.assertEqual(gds_read.read_path_of(None, (5, 1))[0], "unknown")
+
     def test_probe_tags_are_unique(self):
         staging = _staging()
         self.addCleanup(staging.close)
@@ -837,7 +935,7 @@ class TestStartupDecision(unittest.TestCase):
         self.assertEqual(list(r.create.call_args.args[1]), [PoolName.INDEXER])
         pools = r.attach.call_args.args[1]
         self.assertEqual(set(pools), {PoolName.KV, PoolName.INDEXER})
-        r.staging.probe.assert_called_once_with(self.dir)
+        r.staging.probe.assert_called_once_with(self.dir, require_direct=True)
         r.release.assert_called_once()
 
     def test_env_off_skips_everything(self):
@@ -854,6 +952,11 @@ class TestStartupDecision(unittest.TestCase):
         r.agree.assert_not_called()
         with self.assertRaises(RuntimeError):
             self._run(required=True)
+
+    def test_forced_on_accepts_the_posix_fallback(self):
+        r = self._run(required=True)
+        self.assertIs(self.ctrl.gds_read, r.staging)
+        r.staging.probe.assert_called_once_with(self.dir, require_direct=False)
 
     def test_probe_failure_votes_no(self):
         r = self._run(probe="cuFile read of the probe file failed")

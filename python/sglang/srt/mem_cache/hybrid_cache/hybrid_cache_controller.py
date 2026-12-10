@@ -622,7 +622,12 @@ class HybridCacheController(BaseHiCacheController):
                     device=torch.device(self.device),
                 )
                 # Each rank probes its own files; the verdicts meet in the MIN.
-                reason = staging.probe(self.storage_backend.file_path)
+                # Unset: on only when the probe reads went straight into GPU
+                # memory. =1: on even over cuFile's POSIX fallback.
+                reason = staging.probe(
+                    self.storage_backend.file_path,
+                    require_direct=required is not True,
+                )
             except Exception as error:
                 reason = f"setup failed: {error!r}"
             if not self._gds_read_agreed(reason is None) and reason is None:
@@ -635,8 +640,9 @@ class HybridCacheController(BaseHiCacheController):
             )
             self.gds_read = staging
             logger.info(
-                "HiCache GDS read: on (%d staging pages, %.0f MiB GPU, pools %s, "
-                "%d read workers)",
+                "HiCache GDS read: on (%s reads, %d staging pages, %.0f MiB GPU, "
+                "pools %s, %d read workers)",
+                staging.read_path,
                 staging.kv_pool.page_num,
                 staging.reader.nbytes / (1 << 20),
                 [str(name) for name in (PoolName.KV, *staging.sidecar_pools)],

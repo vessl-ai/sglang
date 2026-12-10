@@ -10,9 +10,10 @@ relies on.
 
 Needs CUDA and ``cuda.bindings.cufile``. Set SGLANG_TEST_GDS_DIR to a directory
 on the storage under test (O_DIRECT must work there); otherwise a temporary
-directory is used and the test skips if the cuFile probe fails there. Whether
-cuFile took the GDS path or its compatibility path is not visible here: check
-``gds_stats`` (or the cuFile log) around the run.
+directory is used and the test skips if the cuFile probe fails there. The
+bytes are checked whichever way cuFile reads (straight into GPU memory or its
+POSIX fallback through a host bounce buffer); the probe's ``read_path`` says
+which, and SGLANG_TEST_GDS_EXPECT_DIRECT=1 makes anything but direct a failure.
 """
 
 import os
@@ -220,9 +221,12 @@ class TestGdsReadMatchesHostPath(unittest.TestCase):
             device=torch.device("cuda", torch.cuda.current_device()),
         )
         self.addCleanup(staging.close)
-        reason = staging.probe(self.dir, tag="gpu-test")
+        reason = staging.probe(self.dir, tag="gpu-test", require_direct=False)
         if reason is not None:
             self.skipTest(f"cuFile probe failed in {self.dir}: {reason}")
+        print(f"cuFile read path: {staging.read_path}")
+        if os.environ.get("SGLANG_TEST_GDS_EXPECT_DIRECT") == "1":
+            self.assertEqual(staging.read_path, "direct")
         self.backend.attach_gds_reader(
             staging.reader, {PoolName.KV: staging.kv_pool, **staging.sidecar_pools}
         )

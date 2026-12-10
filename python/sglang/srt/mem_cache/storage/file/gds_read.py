@@ -476,6 +476,69 @@ class CuFileReader:
         self._cufile.buf_deregister(self.base_ptr)
 
 
+STATS_LEVEL_PER_GPU = 3
+
+
+def read_path_counts(cufile) -> Optional[tuple[int, int]]:
+    """(reads, reads that went through POSIX) counted by cuFile in this
+    process over all GPUs, or None when its level-3 statistics cannot be read.
+
+    A file system that cannot take the read into GPU memory (WekaFS answers
+    the RDMA read with EOPNOTSUPP when its client runs without RDMA) makes
+    cuFile fall back to a POSIX read through a host bounce buffer, and the
+    read still succeeds; only these counters tell the two paths apart."""
+    try:
+        stats = cufile.StatsLevel3()
+        cufile.get_stats_l3(stats.ptr)
+        per_gpu = stats.per_gpu_stats
+        reads = sum(int(n) for n in per_gpu.n_total_reads)
+        posix = sum(int(n) for n in per_gpu.n_posix_reads)
+    except Exception:
+        logger.debug("cuFile level-3 statistics are not readable", exc_info=True)
+        return None
+    return reads, posix
+
+
+class _PathStats:
+    """Turns on cuFile's per-GPU statistics for the probe and restores the
+    previous level afterwards."""
+
+    def __init__(self, cufile):
+        self._cufile = cufile
+        self._previous = None
+
+    def __enter__(self) -> _PathStats:
+        try:
+            self._previous = self._cufile.get_stats_level()
+            if self._previous < STATS_LEVEL_PER_GPU:
+                self._cufile.set_stats_level(STATS_LEVEL_PER_GPU)
+            self._cufile.stats_start()
+        except Exception:
+            logger.debug("cuFile statistics could not be started", exc_info=True)
+        return self
+
+    def __exit__(self, *exc) -> None:
+        if self._previous is None or self._previous >= STATS_LEVEL_PER_GPU:
+            return
+        try:
+            self._cufile.set_stats_level(self._previous)
+            if self._previous == 0:
+                self._cufile.stats_stop()
+        except Exception:
+            logger.debug("cuFile statistics level not restored", exc_info=True)
+
+
+def read_path_of(before, after) -> tuple[str, int, int]:
+    """("direct" | "posix" | "unknown", reads, POSIX reads) between two
+    ``read_path_counts`` readings."""
+    if before is None or after is None:
+        return "unknown", 0, 0
+    reads, posix = after[0] - before[0], after[1] - before[1]
+    if reads <= 0:
+        return "unknown", 0, 0
+    return ("posix" if posix > 0 else "direct"), reads, posix
+
+
 class GdsReadStaging:
     """The KV staging pool, its KV-derived sidecar staging pools, and the
     reader over the one region they share."""
@@ -489,6 +552,8 @@ class GdsReadStaging:
         self.kv_pool = kv_pool
         self.sidecar_pools = sidecar_pools
         self.reader = reader
+        # How the last probe's reads reached GPU memory (see read_path_of).
+        self.read_path = "unknown"
 
     @classmethod
     def create(
@@ -523,11 +588,18 @@ class GdsReadStaging:
         reader = CuFileReader(region, num_workers, device_index, cufile=cufile)
         return cls(kv_pool, sidecar_pools, reader)
 
-    def probe(self, storage_dir: str, tag: Optional[str] = None) -> Optional[str]:
+    def probe(
+        self,
+        storage_dir: str,
+        tag: Optional[str] = None,
+        require_direct: bool = True,
+    ) -> Optional[str]:
         """Read one file of real page size per pool (KV page, indexer file)
         through cuFile into that pool's last slot, the far end of the
-        registered region, and compare the bytes after a stream copy. None on
-        success, else why it failed. The files are removed afterwards."""
+        registered region, and compare the bytes after a stream copy. With
+        ``require_direct`` the reads must also have gone straight into GPU
+        memory, not through cuFile's POSIX fallback. None on success, else
+        why it failed. The files are removed afterwards."""
         tag = tag or f"{socket.gethostname()}-{os.getpid()}-{uuid.uuid4().hex}"
         version = cuda_bindings_version()
         pools = [("kv", self.kv_pool)]
@@ -547,7 +619,11 @@ class GdsReadStaging:
                     os.fsync(f.fileno())
                 jobs.append(GdsReadJob(path, ptr, size))
                 expected.append((name, ptr - self.reader.base_ptr, data))
-            ok = self.reader.read(jobs)
+            with _PathStats(self.reader._cufile):
+                before = read_path_counts(self.reader._cufile)
+                ok = self.reader.read(jobs)
+                after = read_path_counts(self.reader._cufile)
+            self.read_path, reads, posix = read_path_of(before, after)
             if self.reader.read_returned_none:
                 return (
                     f"cuda-bindings {version} does not return the byte count "
@@ -566,6 +642,17 @@ class GdsReadStaging:
                         f"the {name} probe bytes differ after the cuFile read "
                         f"into its last slot (cuda-bindings {version})"
                     )
+            if require_direct and self.read_path == "posix":
+                return (
+                    f"cuFile fell back to POSIX reads through a host bounce "
+                    f"buffer for {posix} of {reads} probe reads; the file "
+                    f"system does not take reads straight into GPU memory here"
+                )
+            if require_direct and self.read_path == "unknown":
+                return (
+                    "cuFile statistics do not show how the probe reads reached "
+                    f"GPU memory (cuda-bindings {version})"
+                )
             return None
         except Exception as error:
             return f"probe failed: {error!r} (cuda-bindings {version})"
