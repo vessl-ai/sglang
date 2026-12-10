@@ -274,6 +274,7 @@ from sglang.srt.managers.scheduler_components.dynamic_chunk_sizer import (
     DynamicChunkSizer,
 )
 from sglang.srt.managers.scheduler_components.exit_ledger import record_send
+from sglang.srt.managers.scheduler_components.hc_verify_sk import VerifySkRecorder
 from sglang.srt.managers.scheduler_components.flush_wrapper import SchedulerFlushWrapper
 from sglang.srt.managers.scheduler_components.gc_freezer import GCFreezer
 from sglang.srt.managers.scheduler_components.idle_sleeper import (
@@ -3050,6 +3051,7 @@ class Scheduler(
             uocr_runtime=self.uocr_runtime,
             prefill_launched_reqs=self.prefill_launched_reqs,
             still_in_batch=self.still_in_batch,
+            hc_verify_sk=VerifySkRecorder.from_env(get_parallel().tp_rank),
         )
 
     def init_internal_state(self) -> None:

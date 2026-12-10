@@ -503,4 +503,7 @@ def build_step_span_name(
             base = f"{base} {suffix}"
         if forward_id is not None:
             base = f"{base} forward_id={forward_id}"
+        forward_iter = getattr(forward_batch, "forward_iter", None)
+        if forward_iter is not None:
+            base = f"{base} iter={forward_iter}"
     return f"{base}]"

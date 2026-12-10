@@ -463,6 +463,9 @@ class ForwardBatch(ForwardBatchDeepSeekMHAMixin):
     # and a backend that writes another sub-pool asks the plan for its ids
     # (`RunnerIds.write_ids`).
     iteration_ids: Optional[IterationIds] = None
+    # The scheduler's forward_iter of the batch this forward runs (INF-1080:
+    # the step span names it when detailed annotations are on).
+    forward_iter: Optional[int] = None
     # The part of the plan's window this forward writes (None: all of it).
     iteration_cols: Optional[Cols] = None
     # The same write ids in the virtual space when `out_cache_loc` holds
@@ -1103,6 +1106,7 @@ class ForwardBatch(ForwardBatchDeepSeekMHAMixin):
             sampling_info=batch.sampling_info,
             spec_info=batch.spec_info,
             ragged_verify_layout=ragged_verify_layout,
+            forward_iter=getattr(batch, "forward_iter", None),
         )
 
         # ScheduleBatch and req_to_token keep allocator-global slot identities,

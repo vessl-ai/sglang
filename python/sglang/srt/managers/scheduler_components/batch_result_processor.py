@@ -27,6 +27,7 @@ from sglang.srt.layers.logits_processor import (
 )
 from sglang.srt.managers.auxiliary_output import CommittedTokens
 from sglang.srt.managers.req_types import FINISH_ABORT, FINISH_MATCHED_TOKEN
+from sglang.srt.managers.scheduler_components.hc_verify_sk import VerifySkRecorder
 from sglang.srt.managers.schedule_batch import Req, ScheduleBatch
 from sglang.srt.mem_cache.common import checkpoint_kv_cache
 from sglang.srt.mem_cache.kv.advance import TrackingAdvance
@@ -177,6 +178,8 @@ class SchedulerBatchResultProcessor:
     # staging.
     prefill_launched_reqs: ReqList
     uocr_runtime: Optional[UocrSchedulerRuntime] = None
+    # INF-1080 diagnostic (SGLANG_HC_VERIFY_SK_DIR); None when the variable is unset.
+    hc_verify_sk: Optional[VerifySkRecorder] = None
 
     def process_batch_result_prebuilt(self, batch: ScheduleBatch):
         assert self.disaggregation_mode == DisaggregationMode.DECODE
@@ -1000,6 +1003,12 @@ class SchedulerBatchResultProcessor:
         # --- solar-open2 FSM commit advance ---
         _solar_fsm.advance_committed(result, batch)
 
+        hc_stamp = False
+        if self.hc_verify_sk is not None:
+            hc_stamp = self.hc_verify_sk.before_commit(
+                batch, still_in_batch_rows, len(accept_lens)
+            )
+
         predict_tokens = []
         for i, req in enumerate(batch.reqs):
             accept_tokens = next_token_ids[i * stride : i * stride + accept_lens[i]]
@@ -1030,6 +1039,9 @@ class SchedulerBatchResultProcessor:
                     req.update_spec_cap_lens_histogram(cap_lens[i])
 
             predict_tokens.append(accept_tokens)
+
+        if hc_stamp:
+            self.hc_verify_sk.after_commit(batch, still_in_batch_rows)
 
         return predict_tokens
 
