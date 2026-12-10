@@ -918,11 +918,12 @@ class BufferModePipeline:
         states = self._refresh_pending_backup_intents()
         # Loads have priority (writes are deferrable): the write window is
         # the pool minus prefetch occupancy minus a 10% margin, floored at
-        # the configured fraction.
+        # the configured fraction. GDS reads stage in GPU memory instead.
         pool_tokens = cc.mem_pool_host.size
+        read_occupied = 0 if cc.gds_read is not None else cc.prefetch_tokens_occupied
         live_cap = max(
             int(HICACHE_WRITE_STAGING_POOL_FRACTION * pool_tokens),
-            pool_tokens - cc.prefetch_tokens_occupied - pool_tokens // 10,
+            pool_tokens - read_occupied - pool_tokens // 10,
         )
         while self.pending_write_queue:
             intent = self.pending_write_queue[0]
@@ -1251,14 +1252,21 @@ class BufferModePipeline:
         self._finish_inflight(entry.intent.snapshot.node_id, entry.intent.pool)
 
     def _free_staging_now(
-        self, host_indices: torch.Tensor, aux_xfers: list[PoolTransfer]
+        self,
+        host_indices: torch.Tensor,
+        aux_xfers: list[PoolTransfer],
+        *,
+        read_bounce: bool = False,
     ) -> None:
         """Synchronously free a staging span (KV + aux pools) on the
         scheduler thread; buffer-mode acks/drops all run here, so frees
-        land before the tick's next gate reads pool availability."""
+        land before the tick's next gate reads pool availability. A read
+        bounce's KV slots return to ``prefetch_bounce_pool`` (GPU staging
+        under GDS reads), a write's to the host pool."""
         cc = self._cache.cache_controller
+        kv_pool = cc.prefetch_bounce_pool if read_bounce else cc.mem_pool_host
         if host_indices is not None and host_indices.numel() > 0:
-            cc.mem_pool_host.free(host_indices)
+            kv_pool.free(host_indices)
         for t in aux_xfers or ():
             if (
                 t.host_indices is None
@@ -2167,7 +2175,7 @@ class BufferModePipeline:
     def _free_completed_load_back_buffers(self, f: _OngoingBufferLoadBack) -> None:
         cc = self._cache.cache_controller
         # The H2D consumed the bounce buffers; free them outright.
-        self._free_staging_now(f.host_indices, f.aux_xfers)
+        self._free_staging_now(f.host_indices, f.aux_xfers, read_bounce=True)
         for pool_name, device_indices in f.aux_device_releases:
             entry = cc.mem_pool_host.entry_map[pool_name]
             free_fn = entry.device_free_fn or entry.device_pool.free
@@ -2186,6 +2194,6 @@ class BufferModePipeline:
         if staged is None:
             return False
         self._cache._finish_storage_prefetch(request, fulfilled_tokens=0, reason=reason)
-        self._free_staging_now(staged.host_indices, staged.aux_xfers)
+        self._free_staging_now(staged.host_indices, staged.aux_xfers, read_bounce=True)
         self._cache.cache_controller.prefetch_tokens_occupied -= staged.occupied_tokens
         return True

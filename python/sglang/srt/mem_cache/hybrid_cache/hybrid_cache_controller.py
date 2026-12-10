@@ -13,7 +13,9 @@ from typing import TYPE_CHECKING, Any, Callable, List, Optional
 
 import torch
 
+from sglang.srt.environ import envs
 from sglang.srt.managers.cache_controller import (
+    HICACHE_LOAD_POOL_USAGE_FRACTION,
     CacheOperation,
 )
 from sglang.srt.managers.cache_controller import (
@@ -518,9 +520,156 @@ class HybridCacheController(BaseHiCacheController):
         for entry in host_pools or []:
             self.storage_backend.register_mem_host_pool_v2(entry.host_pool, entry.name)
         self.storage_backend.on_host_pools_registered()
+        self._maybe_enable_gds_read()
+
+    def _gds_read_config_reason(self) -> Optional[str]:
+        """Why this configuration cannot read storage straight into GPU
+        staging, or None. Depends only on rank-identical configuration."""
+        from sglang.srt.mem_cache.hicache_storage import HiCacheFile
+        from sglang.srt.mem_cache.pool_host.dsa import DSAIndexerPoolHost
+        from sglang.srt.mem_cache.pool_host.mamba import MambaPoolHost
+        from sglang.srt.mem_cache.pool_host.mla import MLATokenToKVPoolHost
+        from sglang.srt.mem_cache.storage.file.gds_read import (
+            GDS_ALIGN_BYTES,
+            MLAStagingPool,
+        )
+
+        if self.host_memory_mode != "buffer_only":
+            return f"host memory mode is {self.host_memory_mode}, not buffer_only"
+        if self.storage_backend_type != "file":
+            return f"storage backend is {self.storage_backend_type}, not file"
+        if not isinstance(self.storage_backend, HiCacheFile):
+            return "the file backend is wrapped (test failure injector)"
+        if self.storage_backend._unified_suffixes is not None:
+            return "the unified storage key scheme is not supported"
+        if self.io_backend != "kernel" or self.mem_pool_host.layout != "page_first":
+            return (
+                "needs --hicache-io-backend kernel and --hicache-mem-layout page_first"
+            )
+        if self.pp_prefetch_command_group is not None:
+            # The PP ticket thread allocates bounces from the host pool.
+            return "pipeline parallelism is not supported"
+        if torch.device(self.device).type != "cuda":
+            return "the KV pool is not on a CUDA device"
+        anchor = self.mem_pool_host.anchor_entry
+        kv = anchor.host_pool
+        if (
+            type(kv) is not MLATokenToKVPoolHost
+            or kv._is_dummy
+            or kv._native_buffers is not None
+            or kv.dcp_size != 1
+        ):
+            return f"the KV host pool {type(kv).__name__} is not a plain MLA pool"
+        if MLAStagingPool.page_stride_of(kv) % GDS_ALIGN_BYTES:
+            return "a KV page is not a multiple of 4 KiB"
+        for entry in self.mem_pool_host.entries:
+            pool = entry.host_pool
+            if entry is anchor or isinstance(pool, MambaPoolHost):
+                continue  # Mamba keeps its host bounce.
+            if not (
+                type(pool) is DSAIndexerPoolHost
+                and not pool._is_dummy
+                and pool.layout == "page_first"
+                and pool.storage_pages_per_key == 1
+                and pool.dcp_size == 1
+                and pool.page_size == kv.page_size
+            ):
+                return f"side pool {entry.name} has no GPU staging"
+        return None
+
+    def _gds_read_agreed(self, ok: bool) -> bool:
+        """Whether every storage rank can read into GPU staging. Runs at attach,
+        when no prefetch is in flight, so the hit-query thread is idle on
+        these groups."""
+        flag = torch.tensor([int(ok)], dtype=torch.int32)
+        self._all_reduce(
+            flag, torch.distributed.ReduceOp.MIN, self.prefetch_hits_sync_groups
+        )
+        return bool(flag.item())
+
+    def _maybe_enable_gds_read(self) -> None:
+        """Turn on direct storage -> GPU reads for buffer-mode prefetches
+        (``storage/file/gds_read.py``) when every rank can; log the outcome.
+        Every rank decides the same way, so staging slot ids stay in lockstep."""
+        from sglang.srt.mem_cache.pool_host.dsa import DSAIndexerPoolHost
+        from sglang.srt.mem_cache.storage.file.gds_read import (
+            GdsReadStaging,
+            gds_read_options,
+            release_staging_reserve,
+        )
+
+        required = envs.SGLANG_HICACHE_GDS_READ.get()
+        if required is False:
+            reason = "SGLANG_HICACHE_GDS_READ=0"
+        else:
+            reason = self._gds_read_config_reason()
+        staging = None
+        if reason is None:
+            try:
+                staging_bytes, workers = gds_read_options(
+                    self.storage_config.extra_config
+                )
+                sidecars = {
+                    entry.name: entry.host_pool
+                    for entry in self.mem_pool_host.entries
+                    if type(entry.host_pool) is DSAIndexerPoolHost
+                }
+                staging = GdsReadStaging.create(
+                    self.mem_pool_host.anchor_entry.host_pool,
+                    sidecars,
+                    staging_bytes=staging_bytes,
+                    num_workers=workers,
+                    device=torch.device(self.device),
+                )
+                reason = staging.probe(
+                    self.storage_backend.file_path, tag=str(os.getpid())
+                )
+            except Exception as error:
+                reason = f"setup failed: {error!r}"
+            if not self._gds_read_agreed(reason is None) and reason is None:
+                reason = "another rank could not enable it"
+
+        if reason is None:
+            self.storage_backend.attach_gds_reader(
+                staging.reader, {PoolName.KV: staging.kv_pool, **staging.sidecar_pools}
+            )
+            self.gds_read = staging
+            logger.info(
+                "HiCache GDS read: on (%d staging pages, %.0f MiB GPU, pools %s, "
+                "%d read workers)",
+                staging.kv_pool.page_num,
+                staging.reader.nbytes / (1 << 20),
+                [str(name) for name in (PoolName.KV, *staging.sidecar_pools)],
+                staging.reader.num_workers,
+            )
+            return
+        if staging is not None:
+            staging.close()
+        release_staging_reserve()
+        if required:
+            raise RuntimeError(
+                f"SGLANG_HICACHE_GDS_READ=1 but GDS read is off: {reason}"
+            )
+        logger.info("HiCache GDS read: off (%s)", reason)
+
+    def _disable_gds_read(self, reason: str) -> None:
+        if self.gds_read is None:
+            return
+        staging = self.gds_read.kv_pool
+        if staging.available_size() != staging.size:
+            raise RuntimeError(
+                f"Cannot turn HiCache GDS read off while staging is in use: {reason}"
+            )
+        self.storage_backend.detach_gds_reader()
+        self.gds_read.close()
+        self.gds_read = None
+        logger.warning("HiCache GDS read: off (%s)", reason)
 
     def detach_storage_backend(self):
         super().detach_storage_backend()
+        if self.gds_read is not None:
+            self.gds_read.close()
+            self.gds_read = None
         if self.pp_prefetch_command_group is not None:
             torch.distributed.destroy_process_group(self.pp_prefetch_command_group)
             self.pp_prefetch_command_group = None
@@ -541,6 +690,9 @@ class HybridCacheController(BaseHiCacheController):
             self.extra_host_mem_release_queues.setdefault(entry.name, Queue())
         if storage_attached:
             self.storage_backend.register_mem_host_pool_v2(entry.host_pool, entry.name)
+        # A late pool has no GPU staging; if it derives KV slot ids, its loads
+        # would read staging ids from its host pool.
+        self._disable_gds_read(f"side pool {entry.name} was added after attach")
 
     @staticmethod
     def parse_storage_backend_extra_config(
@@ -682,6 +834,8 @@ class HybridCacheController(BaseHiCacheController):
             for release_queue in self.extra_host_mem_release_queues.values():
                 release_queue.queue.clear()
             self.prefetch_tokens_occupied = 0
+        if self.gds_read is not None:
+            self.gds_read.clear()
 
     def allocate_host_transfers(
         self,
@@ -926,9 +1080,19 @@ class HybridCacheController(BaseHiCacheController):
             independent_transfers.append(transfer)
         return requests, independent_transfers
 
+    @property
+    def prefetch_bounce_pool(self):
+        """GPU staging when storage reads go straight to the GPU (only KV and
+        KV-derived sidecars; other pools keep their host bounce)."""
+        if self.gds_read is not None:
+            return self.gds_read.kv_pool
+        return self.mem_pool_host
+
     def can_fit_prefetch_host_buffers(
         self, operation: StorageOperation, need_size: int, *, empty: bool = True
     ) -> bool:
+        if self.gds_read is not None:
+            return need_size <= self.gds_read.kv_pool.size
         anchor = self.mem_pool_host.anchor_entry
         if not uses_shared_host_layout(anchor.host_pool):
             return super().can_fit_prefetch_host_buffers(operation, need_size)
@@ -941,6 +1105,11 @@ class HybridCacheController(BaseHiCacheController):
         return domain.can_fit_many_then(domain_requests, (), empty=empty)
 
     def prefetch_rate_limited(self) -> bool:
+        if self.gds_read is not None:
+            # GPU staging holds reads only, so no write share is subtracted.
+            staging = self.gds_read.kv_pool
+            used = staging.size - staging.available_size()
+            return used >= int(HICACHE_LOAD_POOL_USAGE_FRACTION * staging.size)
         if self.host_memory_mode == "buffer_only" and uses_shared_host_layout(
             self.mem_pool_host.anchor_entry.host_pool
         ):
@@ -956,6 +1125,11 @@ class HybridCacheController(BaseHiCacheController):
         start_owner: Optional[int] = None,
     ) -> Optional[torch.Tensor]:
         """Atomically allocate every prefetch slice from a shared arena."""
+        if self.gds_read is not None:
+            host_indices = self.gds_read.kv_pool.alloc(need_size)
+            if host_indices is not None:
+                self._sync_prefetch_trailing_keys(operation, need_size)
+            return host_indices
         anchor = self.mem_pool_host.anchor_entry
         if not uses_shared_host_layout(anchor.host_pool):
             host_indices = super().alloc_prefetch_host_buffers(
@@ -1002,6 +1176,11 @@ class HybridCacheController(BaseHiCacheController):
         evict_host: Callable[[int], int],
         start_owner: Optional[int] = None,
     ) -> tuple[Optional[torch.Tensor], int]:
+        if self.gds_read is not None:
+            # Buffer mode fetches all or nothing, and host eviction cannot
+            # make room in GPU staging.
+            assert not allow_partial and start_owner is None
+            return self.alloc_prefetch_host_buffers(operation, hit_tokens), hit_tokens
         # Logical-page KV sharding: the owner class of the first page's slot.
         shard_kwargs = {} if start_owner is None else {"start_owner": start_owner}
         host_indices = self.alloc_prefetch_host_buffers(
@@ -1041,7 +1220,7 @@ class HybridCacheController(BaseHiCacheController):
     ) -> None:
         """Roll back an unsubmitted prefetch's anchor and independent pools."""
         pool_transfers = operation.pool_transfers or []
-        self.mem_pool_host.free(host_indices)
+        self.prefetch_bounce_pool.free(host_indices)
         for transfer in pool_transfers:
             if transfer.indices_from_pool is not None or transfer.host_indices is None:
                 continue
@@ -1161,7 +1340,38 @@ class HybridCacheController(BaseHiCacheController):
                         is_draft=True,
                     )
                 )
+        if self.gds_read is not None:
+            transfers = self._gds_load_sources(transfers, pool_transfers)
         return transfers
+
+    def _gds_load_sources(
+        self,
+        transfers: list[L2Transfer],
+        pool_transfers: Optional[list[PoolTransfer]],
+    ) -> list[L2Transfer]:
+        """Copy a storage fetch's load from the GPU staging its pages were
+        read into: the KV anchor and every KV-derived sidecar. Other pools
+        (Mamba) keep their host bounce. Under GDS reads every load is one:
+        buffer mode loads only staged fetches, and the other caller, decode
+        retraction restore, needs an MHA or hybrid-SWA stack, never the
+        MLA anchor GDS reads require."""
+        anchor = self.mem_pool_host.anchor_entry
+        staging_by_host = {id(anchor.host_pool): self.gds_read.kv_pool}
+        for transfer in pool_transfers or ():
+            if transfer.indices_from_pool != PoolName.KV:
+                continue
+            staging = self.gds_read.sidecar_pools.get(transfer.name)
+            if staging is None:
+                raise RuntimeError(
+                    f"HiCache GDS read: KV-derived pool {transfer.name} has no "
+                    "GPU staging for its staging slot ids."
+                )
+            host_pool = self.mem_pool_host.entry_map[transfer.name].host_pool
+            staging_by_host[id(host_pool)] = staging
+        return [
+            t._replace(host_pool=staging_by_host.get(id(t.host_pool), t.host_pool))
+            for t in transfers
+        ]
 
     def _num_tokens_by_pool(self, op: CacheOperation) -> dict[str, int]:
         """Per-pool token counts for a merged transfer op (anchor + extra
@@ -1865,6 +2075,18 @@ class HybridCacheController(BaseHiCacheController):
             prefix_keys=extra_info.prefix_keys,
             extra_info=trace_extra or None,
         )
+        if self.gds_read is not None:
+            # KV and KV-derived sidecar pages go straight into GPU staging;
+            # the hit is the leading run every pool read, as on the host path.
+            names = (PoolName.KV, *(t.name for t in kv_derived_transfers))
+            transfers = [
+                PoolTransfer(name=n, host_indices=batch_host_indices, keys=batch_hashes)
+                for n in names
+            ]
+            results = self.storage_backend.batch_get_to_staging(
+                transfers, extra_info=extra_info
+            )
+            return min(count_pool_hits(results).values())
         return super()._page_transfer_kv_batch(
             operation,
             batch_hashes,

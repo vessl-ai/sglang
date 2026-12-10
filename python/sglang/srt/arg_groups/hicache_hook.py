@@ -111,6 +111,30 @@ def handle_hicache(server_args: Any):
     # Step 3: DCP compatibility for the L2 (device<->host) path.
     resolve_hicache_dcp_compatibility(server_args)
 
+    validate_hicache_gds_read(server_args)
+
+
+def validate_hicache_gds_read(server_args: Any):
+    """A forced GDS read (SGLANG_HICACHE_GDS_READ=1) needs the one resolved
+    configuration it is built for; the automatic mode checks it at attach."""
+    from sglang.srt.environ import envs
+    from sglang.srt.mem_cache.storage.file.gds_read import gds_read_config_matches
+
+    if envs.SGLANG_HICACHE_GDS_READ.get() is not True:
+        return
+    cfg = resolving_view(server_args)
+    if (
+        not gds_read_config_matches(cfg)
+        or cfg.hicache_storage_key_scheme == "unified"
+        or cfg.pp_size > 1
+    ):
+        raise ValueError(
+            "SGLANG_HICACHE_GDS_READ=1 requires --hicache-host-memory-mode "
+            "buffer_only, --hicache-storage-backend file, --hicache-mem-layout "
+            "page_first, --hicache-io-backend kernel, the default storage key "
+            "scheme and --pp-size 1."
+        )
+
 
 def handle_hicache_ratio_default(server_args: Any):
     """Default the host/device ratio per host memory mode.

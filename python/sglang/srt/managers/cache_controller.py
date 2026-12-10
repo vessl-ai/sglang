@@ -370,6 +370,9 @@ def check_dcp_l3_extra_pool(entry: Any, anchor: Any) -> None:
 
 
 class HiCacheController:
+    # GPU staging for direct storage reads (set by HybridCacheController).
+    gds_read = None
+
     def __init__(
         self,
         token_to_kv_pool_allocator: BaseTokenToKVPoolAllocator,
@@ -1332,6 +1335,11 @@ class HiCacheController:
         """
         operation.mark_terminate()
         return operation.completed_tokens, operation.hash_value
+
+    @property
+    def prefetch_bounce_pool(self):
+        """The pool a storage fetch's KV bounce slots come from and return to."""
+        return self.mem_pool_host
 
     def append_host_mem_release(self, host_indices: torch.Tensor):
         if host_indices.numel() == 0:

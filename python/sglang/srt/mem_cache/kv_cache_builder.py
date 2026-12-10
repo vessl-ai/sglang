@@ -168,6 +168,19 @@ def prepare_hicache_staging(
                 pool = pool.swa_kv_pool
             prepare(pool, sidecar=True)
 
+    if memory.enable_hierarchical_cache:
+        from sglang.srt.mem_cache.hybrid_cache.hybrid_cache_controller import (
+            HybridCacheController,
+        )
+        from sglang.srt.mem_cache.storage.file.gds_read import (
+            maybe_reserve_staging_region,
+        )
+
+        extra_config = HybridCacheController.parse_storage_backend_extra_config(
+            memory.hicache_storage_backend_extra_config
+        )[0]
+        maybe_reserve_staging_region(memory, extra_config)
+
 
 def maybe_register_hicache_draft(
     *,

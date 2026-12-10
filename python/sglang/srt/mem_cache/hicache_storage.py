@@ -962,6 +962,7 @@ class HiCacheFile(HiCacheStorage):
                 self.metadata_cache.remove if self.metadata_cache is not None else None
             ),
         )
+        self.detach_gds_reader()
 
     def _validate_unified_page_bytes(self, page_bytes: int) -> None:
         if self._unified_chunk_spans is not None:
@@ -1337,6 +1338,65 @@ class HiCacheFile(HiCacheStorage):
         extra_info: Optional[HiCacheStorageExtraInfo] = None,
     ) -> dict[str, List[bool]]:
         return self._batch_io_v2(transfers, self._write_page)
+
+    def attach_gds_reader(self, reader, read_staging_pools: dict) -> None:
+        """Read these pools' pages with ``reader`` into their GPU staging
+        (``storage/file/gds_read.py``). ``registered_pools`` keeps the host
+        pools: writes, and reads of every other pool, still go through them."""
+        self._gds_reader = reader
+        self.read_staging_pools = dict(read_staging_pools)
+
+    def detach_gds_reader(self) -> None:
+        self._gds_reader = None
+        self.read_staging_pools = {}
+
+    def batch_get_to_staging(
+        self,
+        transfers: List[PoolTransfer],
+        extra_info: Optional[HiCacheStorageExtraInfo] = None,
+    ) -> dict[str, List[bool]]:
+        """Read each transfer's pages into its GPU staging pool at
+        ``host_indices`` (staging slot ids), all pages of all transfers in
+        flight together. Same file names and byte sizes as the host path."""
+        from sglang.srt.mem_cache.storage.file.gds_read import GdsReadJob
+
+        results: dict[str, List[bool]] = {}
+        jobs, owners = [], []
+        for transfer in transfers:
+            keys = transfer.keys or []
+            results[transfer.name] = [False] * len(keys)
+            pool = self.read_staging_pools.get(transfer.name)
+            host_indices = transfer.host_indices
+            if (
+                pool is None
+                or host_indices is None
+                or host_indices.numel() != len(keys) * pool.storage_page_span
+            ):
+                logger.error(
+                    "GDS read of %s has no staging pool or mismatched indices",
+                    transfer.name,
+                )
+                continue
+            ptrs, sizes = pool.get_page_buffer_meta(host_indices)
+            for i, (key, ptr, size) in enumerate(zip(keys, ptrs, sizes, strict=True)):
+                suffixed = self._get_suffixed_key(self._log_key(transfer.name, key))
+                path = os.path.join(self.file_path, f"{suffixed}.bin")
+                jobs.append(GdsReadJob(path, ptr, size))
+                owners.append((transfer.name, i, suffixed, path))
+
+        for ok, (name, i, suffixed, path) in zip(
+            self._gds_reader.read(jobs), owners, strict=True
+        ):
+            results[name][i] = ok
+            if ok:
+                self._evictor.touch(suffixed, path)
+                if self.metadata_cache is not None:
+                    self.metadata_cache.add(suffixed)
+            else:
+                if self.metadata_cache is not None:
+                    self.metadata_cache.remove(suffixed)
+                logger.warning(f"Failed to fetch {suffixed} from HiCacheFile storage.")
+        return results
 
     def clear(self) -> bool:
         try:
