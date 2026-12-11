@@ -45,7 +45,6 @@ def _pools():
         enable_memory_saver=False,
         ratio=4,
         online=False,
-        request_scoped=False,
         swa_page_size=8,
     )
     pair = CompressStatePool(
@@ -57,7 +56,6 @@ def _pools():
         device="cpu",
         enable_memory_saver=False,
         ratio=2,
-        request_scoped=True,
         online=False,
     )
     req = ReqToTokenPool(
@@ -74,9 +72,11 @@ def _allocations(c4, pair, req, kv):
         req.req_to_token,
         kv,
     ]
-    # The fresh pool's torch.empty rows are arbitrary; make them deterministic so
-    # "same bytes as at startup" is checkable (on GPU they are whatever they are).
+    # The fresh pools' torch.empty rows are arbitrary (construction writes only
+    # the -1 padding row); make them deterministic so "same bytes as at startup"
+    # is checkable (on GPU they are whatever they are).
     c4.kv_score_buffer.kv_score[:-1].fill_(0)
+    pair.kv_score_buffer.kv_score[:-1].fill_(0)
     return {(t.data_ptr(), t.nbytes, 0): t.view(-1).view(torch.uint8) for t in tensors}
 
 
@@ -104,7 +104,7 @@ class TestKVRegionImage(unittest.TestCase):
             self.assertTrue(torch.equal(t, before[seg]), seg)
         c4, pair, req, kv = pools
         self.assertTrue(torch.all(c4.kv_score_buffer[-1].score == float("-inf")))
-        self.assertTrue(torch.all(pair.kv_score_buffer.score == float("-inf")))
+        self.assertTrue(torch.all(pair.kv_score_buffer[-1].score == float("-inf")))
 
     def test_matches_a_freshly_constructed_region_byte_for_byte(self):
         # Without warmup writes the restored region equals a new one exactly.

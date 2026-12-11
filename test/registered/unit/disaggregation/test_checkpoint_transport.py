@@ -521,23 +521,9 @@ class TestKvInitialState(_EnvCase):
         pool.kv_score_buffer = KVAndScore(torch.full((rows, 8), 7.0))
         return pool
 
-    def test_reset_initial_rows_matches_construction(self):
-        import torch
-
-        c4 = self._state_pool(4)
-        c4.reset_initial_rows()
-        buf = c4.kv_score_buffer
-        self.assertTrue(torch.all(buf[-1].kv == 0))
-        self.assertTrue(torch.all(buf[-1].score == float("-inf")))
-        self.assertTrue(torch.all(buf[:-1].kv_score == 7.0))  # live rows untouched
-        pair = self._state_pool(2)
-        pair.reset_initial_rows()
-        self.assertTrue(torch.all(pair.kv_score_buffer.score == float("-inf")))
-        online = self._state_pool(128, online=True)
-        online.reset_initial_rows()
-        self.assertTrue(torch.all(online.kv_score_buffer.kv_score == 7.0))
-
-    def test_restore_resets_target_and_draft_pools_and_padding_row(self):
+    def test_restore_resets_padding_row_and_leaves_compress_state_to_the_image(self):
+        # This tree's CompressStatePool has no reset_initial_rows: its -1 row
+        # comes back with the KV region image, so the reinit leaves it alone.
         import torch
 
         target_c4, draft_c4, idx_c4 = (self._state_pool(4) for _ in range(3))
@@ -555,11 +541,11 @@ class TestKvInitialState(_EnvCase):
         with self.assertLogs(ct.logger, level="INFO") as logs:
             ct.restore_kv_initial_state(s)
         for pool in (target_c4, draft_c4, idx_c4):
-            self.assertTrue(torch.all(pool.kv_score_buffer[-1].score == float("-inf")))
+            self.assertTrue(torch.all(pool.kv_score_buffer.kv_score == 7.0))
         self.assertTrue(torch.all(req_to_token[0] == 0))
         self.assertTrue(torch.all(req_to_token[1:] == 9))
         self.assertIn("phase=kv_reinit", logs.output[-1])
-        self.assertIn("compress_state_pools=3", logs.output[-1])
+        self.assertIn("compress_state_pools=0", logs.output[-1])
 
     def test_every_restore_runs_it_after_the_fill(self):
         order = []
