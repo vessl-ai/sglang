@@ -864,6 +864,9 @@ class TestSchedulerBootsOnTheFakeBackend(unittest.TestCase):
         s.tree_cache = MagicMock()
         s.max_total_num_tokens = 1024
         s.enable_unified_memory = False
+        # Set by Scheduler.__init__ before init_disaggregation in this tree.
+        s.attn_tp_cpu_group = MagicMock()
+        s.ps = SimpleNamespace(tp_rank=0, tp_size=1, gpu_id=0, pp_rank=0, pp_size=1)
         disagg = SimpleNamespace(
             disaggregation_mode="decode",
             disaggregation_transfer_backend="mooncake",
@@ -876,6 +879,7 @@ class TestSchedulerBootsOnTheFakeBackend(unittest.TestCase):
         names = {
             "get_disagg": MagicMock(return_value=disagg),
             "get_device": MagicMock(return_value=SimpleNamespace(gpu_id=0)),
+            "get_parallel": MagicMock(return_value=SimpleNamespace(dp_size=1)),
             "DecodePreallocQueue": MagicMock(),
             "DecodeTransferQueue": MagicMock(),
             "MetadataBuffers": MagicMock(),
