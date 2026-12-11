@@ -1126,11 +1126,13 @@ class TestSchedulerRefusesRequestsDuringAbortPrepare(unittest.TestCase):
         s._release_aborted_request = MagicMock()
         s._reject_while_pd_transport_deferred = MagicMock()
         s.disagg_decode_prealloc_queue = MagicMock()
+        # rid: this tree's _release_aborted_request takes the request id.
         warmup = SimpleNamespace(
-            bootstrap_host=FAKE_BOOTSTRAP_HOST, time_stats=MagicMock()
+            rid="w1", bootstrap_host=FAKE_BOOTSTRAP_HOST, time_stats=MagicMock()
         )
         Scheduler._add_request_to_queue(s, warmup)
         s._reject_while_pd_transport_deferred.assert_called_once()
+        s._release_aborted_request.assert_called_once_with("w1")
         self.assertIn(
             "process checkpoint",
             s._reject_while_pd_transport_deferred.call_args.args[1],
