@@ -41,6 +41,7 @@ from contextlib import nullcontext
 from unittest.mock import Mock, patch
 
 import pytest
+import torch
 
 from sglang.test.ci.ci_register import register_cpu_ci
 
