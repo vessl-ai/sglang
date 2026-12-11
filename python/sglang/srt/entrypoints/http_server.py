@@ -2473,7 +2473,6 @@ def _prepare_on_startup(server_args: ServerArgs) -> bool:
     # pid; the engine prepares only with the last report, so no warmup request
     # can run after the KV cache is released.
     url = f"{server_args.url()}/checkpoint/prepare?startup_worker={os.getpid()}"
-    # The last worker's request returns only when the prepare is done.
     timeout = envs.SGLANG_CHECKPOINT_PREPARE_ON_STARTUP_TIMEOUT_S.get()
     # Without warmup this runs before the server listens, so retry like warmup.
     for _ in range(120):
@@ -2493,10 +2492,18 @@ def _prepare_on_startup(server_args: ServerArgs) -> bool:
         if res.status_code != 200:
             logger.error(f"Checkpoint prepare on startup failed: {res.text}")
             return False
-        if res.json().get("state") != CheckpointState.RUNNING.value:
+        state = res.json().get("state")
+        if state == CheckpointState.PREPARED.value:
             return True
-        # Another worker's report starts the prepare; wait for it.
-        logger.info(f"Checkpoint prepare on startup: {res.json().get('message')}")
+        if state == CheckpointState.FAILED.value:
+            logger.error(f"Checkpoint prepare on startup failed: {res.text}")
+            return False
+        # The prepare returns once started: wait while the scheduler drains
+        # (preparing), or for another worker's report to start it (running).
+        logger.info(
+            f"Checkpoint prepare on startup: state={state} "
+            f"{res.json().get('message')}"
+        )
         return _wait_until_prepared(server_args, headers)
     logger.error("Checkpoint prepare on startup could not reach the server")
     return False

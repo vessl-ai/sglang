@@ -1005,8 +1005,21 @@ class TestHttpStartupPrepare(unittest.TestCase):
         self.assertIn("startup_worker=", p.call_args.args[0])
         return ok
 
-    def test_last_worker_returns_when_the_prepare_starts(self):
-        self.assertTrue(self._run((200, {"state": "preparing"}), []))
+    def test_last_worker_returns_once_prepared(self):
+        self.assertTrue(self._run((200, {"state": "prepared"}), []))
+
+    def test_last_worker_waits_while_the_scheduler_drains(self):
+        # The prepare returns once started: Up only after the drain is done,
+        # and a prepare that fails later fails the boot.
+        self.assertTrue(
+            self._run((200, {"state": "preparing"}), [(503, {}), (200, {})])
+        )
+        self.assertFalse(
+            self._run((200, {"state": "preparing"}), [(500, {"state": "failed"})])
+        )
+
+    def test_failed_prepare_fails_the_boot(self):
+        self.assertFalse(self._run((200, {"state": "failed"}), []))
 
     def test_earlier_worker_waits_for_prepared(self):
         self.assertTrue(
@@ -1036,7 +1049,7 @@ class TestHttpStartupPrepare(unittest.TestCase):
                 with patch.object(hs.requests, "post") as post:
                     post.return_value = SimpleNamespace(
                         status_code=200,
-                        json=lambda: {"state": "preparing"},
+                        json=lambda: {"state": "prepared"},
                         text="",
                     )
                     with (
