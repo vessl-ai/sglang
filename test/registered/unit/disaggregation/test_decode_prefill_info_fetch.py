@@ -284,24 +284,23 @@ class TestDecodePrefillInfoFetch(CustomTestCase):
     def test_resolve_queries_the_dp_rank_once_the_info_is_in(self):
         reqs = self._reqs()
         self._set_pending(reqs)
-        self.queue._init_receiver = MagicMock()
 
         with patch(
             "sglang.srt.disaggregation.decode.CommonKVReceiver.query_prefill_dp_ranks",
             return_value={"7": 1},
         ) as query:
             self.queue._resolve_pending_reqs()
-            if not self.queue._init_receiver.called:
+            if not reqs[0].kv_receiver.init.called:
                 self._settle(ALIVE)
                 self.queue._resolve_pending_reqs()
 
         query.assert_called_once_with(ALIVE, [7])
-        self.queue._init_receiver.assert_called_once_with(reqs[0], 1)
+        # This tree initializes the receiver directly (no _init_receiver).
+        reqs[0].kv_receiver.init.assert_called_once_with(1)
 
     def test_a_fetch_whose_info_the_heartbeat_dropped_is_not_ready(self):
         reqs = self._reqs()
         self._set_pending(reqs)
-        self.queue._init_receiver = MagicMock()
         self._ensure({ALIVE: reqs})
         if ALIVE in self.queue._prefill_info_fetches:
             self._settle(ALIVE)
@@ -315,7 +314,7 @@ class TestDecodePrefillInfoFetch(CustomTestCase):
             self.queue._resolve_pending_reqs()
 
         query.assert_not_called()
-        self.queue._init_receiver.assert_not_called()
+        reqs[0].kv_receiver.init.assert_not_called()
 
     def test_fetches_are_dropped_when_nothing_is_pending(self):
         self._hang()
