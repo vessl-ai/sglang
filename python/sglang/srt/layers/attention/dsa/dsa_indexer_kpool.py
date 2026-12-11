@@ -1010,6 +1010,14 @@ class IndexerKPool(MultiPlatformOp):
             not use_aiter_paged_mqa
             and self._should_use_tilelang_paged_mqa_logits(q_fp8)
         )
+        write_plan = metadata.attn_metadata.kpool_write_plan
+        grouped = write_plan.grouped_verify if write_plan is not None else None
+        use_grouped = (
+            grouped is not None
+            and not (use_aiter_paged_mqa or use_tilelang_paged_mqa)
+            and n_real == grouped.context_lengths.numel() * write_plan.num_draft_tokens
+            and q_fp8.shape[1:] == (32, 128)
+        )
 
         (
             pool_seqlens,
@@ -1022,10 +1030,24 @@ class IndexerKPool(MultiPlatformOp):
             block_tables=block_tables,
             seqlens_32=seqlens_32,
             blocksize=blocksize,
-            build_schedule_metadata=not (use_aiter_paged_mqa or use_tilelang_paged_mqa),
+            build_schedule_metadata=not (
+                use_grouped or use_aiter_paged_mqa or use_tilelang_paged_mqa
+            ),
         )
         pool_max_seq_len = pool_block_tables.shape[1] * blocksize
-        if use_aiter_paged_mqa:
+        if use_grouped:
+            from flashinfer import fp8_paged_mqa_logits
+
+            logits = fp8_paged_mqa_logits(
+                q_fp8.view(-1, write_plan.num_draft_tokens, *q_fp8.shape[1:]),
+                kv_cache_fp8,
+                weights,
+                grouped.page_table,
+                grouped.context_lengths,
+                grouped.page_table.shape[1] * blocksize,
+                schedule_meta=grouped.schedule,
+            )
+        elif use_aiter_paged_mqa:
             # kpool_fp8_index writes in AITER's tile order, so a row-major reader would misread the cache
             if not aiter_can_use_preshuffle_paged_mqa():
                 raise RuntimeError(
