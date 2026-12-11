@@ -123,7 +123,14 @@ class SchedulerCheckpointManager:
             elif recv_req.req_type == CheckpointReqType.PREPARE:
                 logger.info("Preparing for a process checkpoint")
                 self.state = CheckpointState.PREPARING
-                self.check_pending()
+                try:
+                    self.check_pending()
+                except Exception as e:
+                    # Here `poll` must not raise out of the handler: the other
+                    # TP ranks would wait in the all_gather below for this one.
+                    self.state = CheckpointState.FAILED
+                    self._error = f"Failed to prepare for the checkpoint: {e}"
+                    logger.exception(self._error)
         out = CheckpointReqOutput(
             success=success,
             message=message or self._error,

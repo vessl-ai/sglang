@@ -3,7 +3,11 @@ import unittest
 from types import SimpleNamespace
 from unittest.mock import MagicMock
 
-from sglang.srt.managers.io_struct import CheckpointState
+from sglang.srt.managers.io_struct import (
+    CheckpointReqInput,
+    CheckpointReqType,
+    CheckpointState,
+)
 from sglang.srt.managers.scheduler_components.checkpoint_manager import (
     SchedulerCheckpointManager,
 )
@@ -194,6 +198,43 @@ class TestCheckpointManager(unittest.TestCase):
             rank.check_pending()
         self.assertEqual(rank.state, CheckpointState.RUNNING)
         manager().check_pending()  # no poll: as before
+
+    def test_a_poll_failure_in_prepare_still_reaches_the_all_gather(self):
+        """The prepare request runs check_pending before the TP ranks gather
+        their outputs. A poll that raises on one rank must not leave the
+        handler, or the other ranks would wait in the all_gather for it: the
+        rank reports failed through the gather, and the next iteration's poll
+        ends its scheduler as before."""
+        gathered = []
+
+        def failed():
+            raise RuntimeError("the host pool did not come back")
+
+        def manager(poll):
+            return SchedulerCheckpointManager(
+                enable_memory_saver=True,
+                pp_size=1,
+                offload_tags=set(),
+                is_engine_paused=lambda: False,
+                is_fully_idle=MagicMock(return_value=True),
+                release_memory_occupation=lambda req: None,
+                resume_memory_occupation=lambda req: None,
+                all_gather_object=lambda out: gathered.append(out) or list(gathered),
+                poll=poll,
+            )
+
+        ranks = [manager(failed), manager(None)]
+        prepare = CheckpointReqInput(req_type=CheckpointReqType.PREPARE)
+        with self.assertLogs(level="ERROR"):
+            outs = [rank.handle(prepare) for rank in ranks]
+        self.assertEqual(len(gathered), 2)
+        self.assertEqual(
+            [r.state for r in ranks], [CheckpointState.FAILED, CheckpointState.PREPARED]
+        )
+        self.assertEqual(outs[-1].state, CheckpointState.FAILED)
+        self.assertIn("did not come back", outs[-1].message)
+        with self.assertRaisesRegex(RuntimeError, "did not come back"):
+            ranks[0].check_pending()
 
 
 if __name__ == "__main__":
