@@ -700,9 +700,12 @@ def build_transport_on_restore(
     overlap_l3: Optional[bool] = None,
 ) -> None:
     """Run by the checkpoint manager after the KV cache is mapped again.
-    `kv_fill` (request) or SGLANG_CHECKPOINT_RESTORE_KV_FILL (env) fills the
-    KV memory first (see fill_kv_region); the rows the pools initialize at
-    construction are then written again (restore_kv_initial_state). A HiCache
+    The KV region image (SGLANG_CHECKPOINT_KV_REGION_IMAGE) puts the region's
+    startup bytes back first. `kv_fill` (request) or
+    SGLANG_CHECKPOINT_RESTORE_KV_FILL (env) then fills the KV transfer regions
+    over it (see fill_kv_region; zero with the image off); the rows the
+    pools initialize at construction are then written again
+    (restore_kv_initial_state). A HiCache
     host pool released at prepare (SGLANG_CHECKPOINT_RELEASE_HOST_POOL) is
     faulted in and registered again before the L3 client is attached.
     `overlap_l3` (request) or SGLANG_CHECKPOINT_RESTORE_OVERLAP_L3 (env) runs
@@ -716,8 +719,8 @@ def build_transport_on_restore(
         restore_host_pool,
     )
 
-    fill_kv_region(scheduler, kv_fill or envs.SGLANG_CHECKPOINT_RESTORE_KV_FILL.get())
     apply_kv_region_image(scheduler)
+    fill_kv_region(scheduler, _restore_kv_fill_mode(kv_fill))
     restore_kv_initial_state(scheduler)
     defer_pd = getattr(scheduler, "pd_transport_deferred", False)
     defer_l3 = getattr(scheduler, "hicache_storage_deferred", False)
@@ -769,6 +772,15 @@ def build_transport_on_restore(
                 restore_host_pool(scheduler, may_defer=True)
     _log_phase("total", time.perf_counter() - tic, overlap_l3=int(overlap))
     _mark_host_pool_ready(scheduler)
+
+
+def _restore_kv_fill_mode(requested: Optional[str]) -> str:
+    """The fill after the KV region image. With the image off nothing else
+    writes the fresh pages the resume mapped, so "none" becomes "zero"."""
+    mode = requested or envs.SGLANG_CHECKPOINT_RESTORE_KV_FILL.get()
+    if mode == "none" and not envs.SGLANG_CHECKPOINT_KV_REGION_IMAGE.get():
+        return "zero"
+    return mode
 
 
 def _host_pool_in_background(defer_l3: bool) -> bool:

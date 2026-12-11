@@ -771,8 +771,9 @@ class Envs:
     # without the L3 storage client, and attach it in /checkpoint/restore.
     SGLANG_CHECKPOINT_DEFER_HICACHE_STORAGE = EnvBool(False)
     # Diagnostics for /checkpoint/restore (disaggregation/checkpoint_transport.py):
-    # fill the KV transfer regions after resume with "zero" (what a fresh boot
-    # holds) or "poison" (0xFF), or leave them ("none"); and log the registered
+    # fill the KV transfer regions after resume and the KV region image with
+    # "zero" (what a fresh boot holds) or "poison" (0xFF), or leave them
+    # ("none", which is "zero" when the image is off); and log the registered
     # KV regions at boot, registration and restore.
     SGLANG_CHECKPOINT_RESTORE_KV_FILL = EnvStr("none")
     SGLANG_CHECKPOINT_LOG_KV_REGIONS = EnvBool(False)

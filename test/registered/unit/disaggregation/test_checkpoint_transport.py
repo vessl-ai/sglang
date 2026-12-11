@@ -487,6 +487,24 @@ class TestKvDiagnostics(_EnvCase):
             ],
         )
 
+    def test_restore_with_the_region_image_off_zero_fills(self):
+        # Nothing else writes the fresh pages the resume mapped; an explicit
+        # diagnostic fill is kept.
+        self.config()
+        os.environ["SGLANG_CHECKPOINT_KV_REGION_IMAGE"] = "0"
+        modes = []
+        s = self._scheduler(_kv_args())
+        with (
+            patch.object(
+                ct, "fill_kv_region", side_effect=lambda s, m: modes.append(m)
+            ),
+            patch.object(ct, "check_pd_registration"),
+        ):
+            ct.build_transport_on_restore(s, None, None)
+            ct.build_transport_on_restore(s, None, "none")
+            ct.build_transport_on_restore(s, None, "poison")
+        self.assertEqual(modes, ["zero", "zero", "poison"])
+
     def test_kv_args_differences(self):
         self.assertEqual(ct.kv_args_differences(_kv_args(), _kv_args()), [])
         self.assertEqual(
@@ -557,7 +575,7 @@ class TestKvInitialState(_EnvCase):
         self.assertIn("phase=kv_reinit", logs.output[-1])
         self.assertIn("compress_state_pools=0", logs.output[-1])
 
-    def test_every_restore_runs_it_after_the_fill(self):
+    def test_every_restore_runs_it_after_the_image_and_the_fill(self):
         order = []
         s = SimpleNamespace(
             disaggregation_mode=DisaggregationMode.NULL,
@@ -580,7 +598,8 @@ class TestKvInitialState(_EnvCase):
             ),
         ):
             ct.build_transport_on_restore(s, None, None)
-        self.assertEqual(order, ["fill", "image", "reinit"])
+        # The fill goes over the image, or the image's zeroing would undo it.
+        self.assertEqual(order, ["image", "fill", "reinit"])
 
     def test_region_image_is_captured_once_and_applied_on_restore(self):
         import os
