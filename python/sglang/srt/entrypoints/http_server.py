@@ -2528,7 +2528,10 @@ def _wait_until_prepared(server_args: ServerArgs, headers: dict) -> bool:
         except requests.exceptions.RequestException:
             pass
         time.sleep(1)
-    logger.error("Checkpoint prepare on startup: other workers did not finish warmup")
+    logger.error(
+        "Checkpoint prepare on startup did not finish: the other workers' warmup "
+        "or the drain before the prepare timed out"
+    )
     return False
 
 

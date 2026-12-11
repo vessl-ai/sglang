@@ -720,6 +720,8 @@ def build_transport_on_restore(
     )
 
     apply_kv_region_image(scheduler)
+    # A diagnostic fill (zero or poison) overwrites the image's startup bytes
+    # in the regions it covers, sentinel rows included; that is its purpose.
     fill_kv_region(scheduler, _restore_kv_fill_mode(kv_fill))
     restore_kv_initial_state(scheduler)
     defer_pd = getattr(scheduler, "pd_transport_deferred", False)
