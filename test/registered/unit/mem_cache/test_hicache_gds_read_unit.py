@@ -67,6 +67,20 @@ def _same_file(path, fd):
     return (a.st_dev, a.st_ino) == (b.st_dev, b.st_ino)
 
 
+def _pread_buffered(fd, size, offset):
+    """Read like a page-cache read even though the reader opened ``fd`` with
+    O_DIRECT: on Linux an O_DIRECT pread into an unaligned Python buffer fails
+    with EINVAL, so read through a second, buffered open of the same file."""
+    proc_path = f"/proc/self/fd/{fd}"
+    if not os.path.exists(proc_path):
+        return os.pread(fd, size, offset)
+    plain = os.open(proc_path, os.O_RDONLY)
+    try:
+        return os.pread(plain, size, offset)
+    finally:
+        os.close(plain)
+
+
 class FakeCuFile:
     """cuFile stand-in: ``read`` copies the registered fd's bytes into the
     (CPU) target address, short at EOF like a real read."""
@@ -186,7 +200,7 @@ class FakeCuFile:
                 time.sleep(self.delay_s)
             if any(_same_file(p, fd) for p in self.fail_paths):
                 return -5
-            data = os.pread(fd, size, file_offset)
+            data = _pread_buffered(fd, size, file_offset)
             data = data[: max(0, len(data) - self.short_by)]
             ctypes.memmove(base + buf_offset, data, len(data))
             with self._lock:
