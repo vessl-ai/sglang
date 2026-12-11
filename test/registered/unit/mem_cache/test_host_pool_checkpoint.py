@@ -427,6 +427,88 @@ class TestRestoreFailures(_Case):
         self.assertIn("errno=Invalid argument", logs.output[0])
 
 
+class TestUnregisteredPoolFence(_Case):
+    """From the first unregistration at prepare until a restore registers the
+    pool again, the L2 transfer engine refuses every transfer: a prepare or
+    restore that failed must not leave the pool usable unregistered."""
+
+    def scheduler(self, pools=None):
+        s = FakeScheduler(self.pools() if pools is None else pools)
+        self.engine = SimpleNamespace(host_pool_gate=None)
+        s.tree_cache.cache_controller.l2_transfer_engine = self.engine
+        return s
+
+    def assert_refused(self):
+        for operation in ("device_to_host", "host_to_device"):
+            with self.assertRaisesRegex(RuntimeError, "not registered again"):
+                self.engine.host_pool_gate(operation, [])
+
+    def test_held_from_release_until_restore(self):
+        s = self.scheduler()
+        hp.release_host_pool(s)
+        self.assert_refused()
+        hp.restore_host_pool(s)
+        self.assertIsNone(self.engine.host_pool_gate)
+
+    def test_a_prepare_refused_before_unregistering_holds_nothing(self):
+        pools = self.pools() + [
+            FakePool(self.ops, "f", 1, 4 * PAGE, kind="private_file")
+        ]
+        s = self.scheduler(pools)
+        with self.assertRaisesRegex(RuntimeError, "private_file mapping"):
+            hp.release_host_pool(s)
+        self.assertIsNone(self.engine.host_pool_gate)
+
+    def test_a_prepare_that_failed_while_unregistering_keeps_it(self):
+        pools = self.pools()
+        self.ops.fail_unregister.add(pools[1].kv_buffer[0].data_ptr())
+        s = self.scheduler(pools)
+        with self.assertRaisesRegex(RuntimeError, "cudaHostUnregister"):
+            hp.release_host_pool(s)
+        self.assert_refused()
+
+    def test_a_failed_synchronous_restore_keeps_it(self):
+        for name in ("register", "pointer_table", "dontfork"):
+            with self.subTest(name):
+                self.ops = FakeOps()
+                hp.set_ops(self.ops)
+                pools = self.pools()
+                if name == "dontfork":
+                    # Restored by _Case with the other variables.
+                    os.environ["SGLANG_HICACHE_HOST_PARALLEL_ALLOC_THREADS"] = "2"
+                    pools.append(
+                        FakePool(self.ops, "p", 2, 4 * PAGE, kind="private_anon")
+                    )
+                s = self.scheduler(pools)
+                hp.release_host_pool(s)
+                if name == "register":
+                    first = s.released_host_pool.buffers[0].ranges[0][0]
+                    self.ops.fail_register.add(first)
+                    pattern = "re-registering"
+                elif name == "pointer_table":
+                    pools[0].data_ptrs.view(torch.int64)[1] += 4096
+                    pattern = "pointer table differs"
+                else:
+                    self.ops.fail_madvise = {hp.MADV_DONTFORK: errno.EINVAL}
+                    pattern = "MADV_DONTFORK"
+                with self.assertRaisesRegex(RuntimeError, pattern):
+                    hp.restore_host_pool(s)
+                self.assert_refused()
+                self.assertIsNotNone(s.released_host_pool)
+
+    def test_a_restore_that_failed_before_the_pool_keeps_it(self):
+        """A restore can fail before it reaches the pool (here: the PD
+        transport cannot get an IP); the pool stays unregistered and held."""
+        s = self.scheduler()
+        hp.release_host_pool(s)
+        s.pd_transport_deferred = True
+        s.hicache_storage_deferred = False
+        with self.assertRaises(ValueError):
+            ct.build_transport_on_restore(s, "not-an-ip")
+        self.assert_refused()
+        self.assertIsNotNone(s.released_host_pool)
+
+
 class TestRestoreTiming(_Case):
     """The HOST_POOL_TIMING lines of the restore: one per buffer and stage."""
 
@@ -801,7 +883,8 @@ class TestBackgroundRestore(_BackgroundCase):
         self.assertIsNotNone(released)
         self.assertIsNot(released, attach.released)
         self.assertIsNone(s.host_pool_background)
-        self.assertIsNone(self.engine.host_pool_gate)
+        # Released again: transfers are held until the next restore.
+        self.assertIs(self.engine.host_pool_gate, hp._refuse_unregistered_host_pool)
         self.assertEqual(self.ops.registered, {})
         # The next scheduler iteration finds nothing to finish, and the next
         # restore brings the pool back.
@@ -810,6 +893,7 @@ class TestBackgroundRestore(_BackgroundCase):
         hp.restore_host_pool(s)
         self.assertEqual(self.ops.registered, boot)
         self.assertIsNone(s.released_host_pool)
+        self.assertIsNone(self.engine.host_pool_gate)
 
     def test_finish_clears_only_what_its_restore_owns(self):
         pools, s, boot = self.released()
@@ -879,9 +963,11 @@ class TestBackgroundRestore(_BackgroundCase):
         pools[0].data_ptrs.view(torch.int64)[1] += 4096
         with self.assertRaisesRegex(RuntimeError, "pointer table differs"):
             hp.restore_host_pool(s, may_defer=True)
-        # Nothing was started: no thread, no gate, nothing registered.
+        # Nothing was started: no thread, nothing registered, and the gate the
+        # prepare set still refuses every transfer into the released pool.
         self.assertIsNone(getattr(s, "host_pool_background", None))
-        self.assertIsNone(self.engine.host_pool_gate)
+        with self.assertRaisesRegex(RuntimeError, "not registered again"):
+            self.engine.host_pool_gate("host_to_device", [])
         self.assertEqual(self.ops.calls, [])
         self.assertIsNotNone(s.released_host_pool)
 
@@ -1417,10 +1503,11 @@ class TestBackgroundPrivateThpBuffers(_BackgroundCase):
         self.ops.go()
         with self.assertRaisesRegex(RuntimeError, "MADV_DONTFORK"):
             hp.restore_host_pool(s, may_defer=True)
-        # Nothing was started: no thread, no gate, nothing populated or
-        # registered, and the release is still on record.
+        # Nothing was started: no thread, nothing populated or registered,
+        # the release is still on record, and transfers are still refused.
         self.assertIsNone(getattr(s, "host_pool_background", None))
-        self.assertIsNone(self.engine.host_pool_gate)
+        with self.assertRaisesRegex(RuntimeError, "not registered again"):
+            self.engine.host_pool_gate("device_to_host", [])
         self.assertEqual(self.ops.registered, {})
         self.assertFalse(any(c[0] == "register" for c in self.ops.calls))
         self.assertFalse(

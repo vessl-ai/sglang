@@ -14,7 +14,10 @@ Prepare (``before_release``, before the KV cache is released):
    tree, device and host, is empty, so nothing indexes a page that restore
    brings back as zeros.
 2. Every registered host-pool buffer is unregistered from CUDA with exactly
-   the (pointer, size) ranges it was registered with at boot.
+   the (pointer, size) ranges it was registered with at boot. From here until
+   a restore has registered the pool again, the L2 transfer engine's gate
+   refuses every transfer, so a failed prepare or restore cannot copy into
+   or out of the unregistered pool.
 3. Its pages are returned: ``MADV_REMOVE`` on a shared mapping (the Mooncake
    allocator's memfd; this punches a hole in the file, which CRIU skips:
    criu/shmem.c ``do_dump_one_shmem`` dumps only the SEEK_DATA segments),
@@ -375,6 +378,29 @@ def host_pool_release_refusal(scheduler: Scheduler) -> Optional[str]:
     return None
 
 
+def _refuse_unregistered_host_pool(operation: str, transfers=None) -> None:
+    """The L2 transfer engine's gate from the moment a prepare starts to
+    unregister the pool until a restore has registered it again: a transfer
+    would copy between the device and host memory that is not registered.
+    Only a prepare or restore that failed leaves it in place, and then every
+    transfer raises, which ends the scheduler."""
+    raise RuntimeError(
+        f"{operation}: the HiCache host pool released for a process checkpoint "
+        "is not registered again (a prepare or restore failed)"
+    )
+
+
+def _set_host_pool_fence(scheduler: Scheduler, fenced: bool) -> None:
+    # A controller without an L2 transfer engine runs no transfer to hold back.
+    engine = getattr(scheduler.tree_cache.cache_controller, "l2_transfer_engine", None)
+    if engine is None:
+        return
+    if fenced:
+        engine.host_pool_gate = _refuse_unregistered_host_pool
+    elif engine.host_pool_gate is _refuse_unregistered_host_pool:
+        engine.host_pool_gate = None
+
+
 def release_host_pool(scheduler: Scheduler) -> Optional[ReleasedHostPool]:
     """Prepare side; see the module docstring. Raises on anything that would
     leave the pool half released (the prepare then fails)."""
@@ -417,6 +443,9 @@ def release_host_pool(scheduler: Scheduler) -> Optional[ReleasedHostPool]:
             )
         released.buffers.append(ReleasedBuffer(t, ranges, start, end, kind))
 
+    # Held until a restore registers the pool again, also when this prepare
+    # fails after the first buffer is unregistered.
+    _set_host_pool_fence(scheduler, True)
     for buf in released.buffers:
         for ptr, size in reversed(buf.ranges):
             rc = ops.cuda_unregister(ptr)
@@ -623,6 +652,7 @@ def restore_host_pool(scheduler: Scheduler, *, may_defer: bool = False) -> None:
         )
     checked = _check_pointer_tables(host_pools(scheduler.tree_cache))
     scheduler.released_host_pool = None
+    _set_host_pool_fence(scheduler, False)
     _log(
         "restore",
         "host_pool_register",
@@ -932,7 +962,8 @@ class HostPoolBackgroundRestore:
         try:
             self.thread.start()
         except BaseException:
-            self.engine.host_pool_gate = None
+            # The pool is still unregistered: hold transfers back as before.
+            self.engine.host_pool_gate = _refuse_unregistered_host_pool
             self.scheduler.host_pool_background = None
             raise
 
