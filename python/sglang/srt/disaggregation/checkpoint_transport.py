@@ -97,6 +97,12 @@ def validate_checkpoint_deferral(cfg: Any) -> None:
     from sglang.srt.mem_cache.host_pool_checkpoint import validate_host_pool_release
 
     validate_host_pool_release(cfg)
+    if cfg.checkpoint_prepare_on_startup and envs.SGLANG_RUST_SERVER.get():
+        # The Rust server never runs _mark_server_up, which starts the startup
+        # prepare, so the engine would serve unprepared and never defer.
+        raise ValueError(
+            "--checkpoint-prepare-on-startup does not support SGLANG_RUST_SERVER"
+        )
     defer_pd = (
         envs.SGLANG_CHECKPOINT_DEFER_PD_TRANSPORT.get()
         and cfg.disaggregation_mode != "null"

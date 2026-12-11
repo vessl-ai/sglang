@@ -189,6 +189,16 @@ class TestValidation(_EnvCase):
                 with self.assertRaisesRegex(ValueError, needle):
                     ct.validate_checkpoint_deferral(cfg)
 
+    def test_startup_prepare_refuses_the_rust_server(self):
+        # The Rust server skips _mark_server_up, so the prepare would never run,
+        # with or without a deferral.
+        os.environ["SGLANG_RUST_SERVER"] = "1"
+        ct.validate_checkpoint_deferral(_cfg(checkpoint_prepare_on_startup=False))
+        for mode in ("null", "decode"):
+            with self.subTest(mode=mode):
+                with self.assertRaisesRegex(ValueError, "SGLANG_RUST_SERVER"):
+                    ct.validate_checkpoint_deferral(_cfg(disaggregation_mode=mode))
+
     def test_l3_refusals(self):
         os.environ["SGLANG_CHECKPOINT_DEFER_HICACHE_STORAGE"] = "1"
         base = dict(
