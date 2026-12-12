@@ -137,9 +137,32 @@ def mla_quantize_for_fp8_no_rope(
         kv_lora_rank + qk_rope_head_dim,
         dtype=attn_dtype,
     )
-    q_out[..., :kv_lora_rank] = q_nope.to(attn_dtype)
-    q_out[..., kv_lora_rank:] = q_rope.to(attn_dtype)
+    if _is_cuda and _fused_q_cast_fits(q_nope, q_rope):
+        # One pass from the (often head-major) bf16 q into the token-major fp8
+        # buffer; casting first and then copying the strided fp8 result runs a
+        # slow non-vectorized copy.
+        from sglang.kernels.ops.attention.mla_qk_prep import concat_and_cast_q_fp8_heads
+
+        concat_and_cast_q_fp8_heads(q_out, q_nope, q_rope)
+    else:
+        q_out[..., :kv_lora_rank] = q_nope.to(attn_dtype)
+        q_out[..., kv_lora_rank:] = q_rope.to(attn_dtype)
     return q_out, k_nope.to(attn_dtype), k_rope.to(attn_dtype)
+
+
+def _fused_q_cast_fits(q_nope: torch.Tensor, q_rope: torch.Tensor) -> bool:
+    # The Triton kernel takes [T, H, D] with unit last stride and power-of-two D.
+    def pow2(n: int) -> bool:
+        return n == 0 or (n & (n - 1)) == 0
+
+    return (
+        q_nope.dim() == 3
+        and q_rope.dim() == 3
+        and q_nope.stride(-1) == 1
+        and (q_rope.shape[-1] == 0 or q_rope.stride(-1) == 1)
+        and pow2(q_nope.shape[-1])
+        and pow2(q_rope.shape[-1])
+    )
 
 
 def mla_quantize_without_rope_for_fp8(
