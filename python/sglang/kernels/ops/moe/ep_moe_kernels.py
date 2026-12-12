@@ -1500,8 +1500,9 @@ def ep_scatter(
         HIDDEN_SIZE_PAD=triton.next_power_of_2(hidden_size),
         SCALE_HIDDEN_SIZE=scale_hidden_size,
         SCALE_HIDDEN_SIZE_PAD=triton.next_power_of_2(scale_hidden_size),
-        # XXX (MUSA): Atomic add with "relaxed" semaphore on musa backend for better performance
-        ATOMIC_ADD_SEM=None if not _is_musa else "relaxed",
+        # The counter only hands out distinct slots; no other memory is ordered
+        # by it, so relaxed is enough (34% faster on B300 at prefill size).
+        ATOMIC_ADD_SEM="relaxed",
         IS_FP8=is_fp8,
     )
     return
@@ -1604,7 +1605,7 @@ def ep_scatter_from_psum(
         HIDDEN_SIZE_PAD=triton.next_power_of_2(hidden_size),
         SCALE_HIDDEN_SIZE=scale_hidden_size,
         SCALE_HIDDEN_SIZE_PAD=triton.next_power_of_2(scale_hidden_size),
-        ATOMIC_ADD_SEM=None if not _is_musa else "relaxed",
+        ATOMIC_ADD_SEM="relaxed",
         IS_FP8=is_fp8,
     )
     return
