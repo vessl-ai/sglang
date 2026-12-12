@@ -1125,7 +1125,9 @@ class IndexerKPool(MultiPlatformOp):
                     weights=weights[rows].contiguous(),
                     starts=logits_starts[rows],
                     ends=logits_ends[rows],
-                    clean_logits=True,
+                    # The k-pool top-k reads only each row's own window, so
+                    # filling the rest of the row with -inf is wasted writes.
+                    clean_logits=False,
                 )
             topk_chunk = self._topk_from_kpool_logits(
                 logits=logits,
