@@ -1245,6 +1245,12 @@ def pre_permute_standard_to_deep_gemm(
     running_state["src2dst"] = src2dst
     running_state["all_tokens"] = all_tokens
     running_state["contiguous_layout_alignment"] = block_e
+    # CP-gathered rows are the CP ranks' equal blocks in rank order.
+    running_state["hc_cp_rank_rows"] = (
+        hidden_states_shape[0] // get_parallel().attn_cp_size
+        if cp_pre_quant is not None
+        else None
+    )
 
     return DeepGemmRunnerInput(
         hidden_states=packed_input,
@@ -1322,6 +1328,41 @@ def post_permute_deep_gemm_to_standard(
     topk_weights = running_state["topk_weights"]
 
     src2dst = running_state["src2dst"]
+    scale = (
+        runner_config.routed_scaling_factor
+        if runner_config.routed_scaling_factor is not None
+        else 1.0
+    )
+
+    from sglang.srt.models.deepseek_common import hc_cp_moe_rs
+
+    if hc_cp_moe_rs.active(running_state):
+        output, check = hc_cp_moe_rs.combine(
+            runner_output.hidden_states,
+            src2dst,
+            topk_weights,
+            runner_config.top_k,
+            hidden_states_shape[0],
+            hidden_states_shape[1],
+            scale,
+            hidden_states_dtype,
+            hidden_states_device,
+            running_state["hc_cp_rank_rows"],
+        )
+        if check:
+            post_reorder_deepgemm(
+                runner_output.hidden_states,
+                output,
+                src2dst,
+                topk_ids,
+                topk_weights,
+                runner_config.top_k,
+                hidden_states_shape[0],
+                hidden_states_shape[1],
+                scale,
+            )
+        dispose_tensor(runner_output.hidden_states)
+        return StandardCombineInput(hidden_states=output)
 
     with use_symmetric_memory(
         get_parallel().tp_group, disabled=not is_allocation_symmetric()
