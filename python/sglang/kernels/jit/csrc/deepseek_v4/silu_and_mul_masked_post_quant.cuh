@@ -424,6 +424,7 @@ struct SiluMulQuantContigParams {
   int64_t hidden_dim;
   uint32_t num_tokens;
   uint32_t scale_row_stride_int32;  // only used when kTransposed=true
+  uint32_t row_threads;             // hidden_dim / 8: the threads of one row
 };
 
 template <uint32_t kGroupSize, bool kScaleUE8M0, bool kTransposed, bool kSwizzle, bool kUsePDL, bool kApplySwigluLimit>
@@ -437,11 +438,15 @@ __global__ __launch_bounds__(1024, 2) void  // maximize occupancy
   static_assert(kGroupSize == 32 || kGroupSize == 128, "unsupported group_size");
   static_assert(!(kTransposed && !kScaleUE8M0), "transposed layout only supports ue8m0");
 
-  const auto token_id = blockIdx.x;
-  const auto work_id = threadIdx.x / kWorkThreads;
+  // A block holds blockDim.x / row_threads rows: one row per block launches a block per
+  // 1 KB of output, and the block scheduler, not memory, then bounds the kernel.
+  const auto lane = threadIdx.x % params.row_threads;
+  const auto token_id = blockIdx.x * (blockDim.x / params.row_threads) + threadIdx.x / params.row_threads;
+  if (token_id >= params.num_tokens) return;
+  const auto work_id = lane / kWorkThreads;
 
-  const auto input = params.input + token_id * params.hidden_dim * 2;
-  const auto output = params.output + token_id * params.hidden_dim;
+  const auto input = params.input + int64_t(token_id) * params.hidden_dim * 2;
+  const auto output = params.output + int64_t(token_id) * params.hidden_dim;
   [[maybe_unused]]
   const auto output_scale = [&] {
     const auto num_groups = params.hidden_dim / kGroupSize;
@@ -460,11 +465,11 @@ __global__ __launch_bounds__(1024, 2) void  // maximize occupancy
 
   InputVec gate_vec, up_vec;
   if constexpr (kSwizzle) {
-    gate_vec.load(input, threadIdx.x * 2);
-    up_vec.load(input, threadIdx.x * 2 + 1);
+    gate_vec.load(input, lane * 2);
+    up_vec.load(input, lane * 2 + 1);
   } else {
-    gate_vec.load(input, threadIdx.x);
-    up_vec.load(input, threadIdx.x + blockDim.x);
+    gate_vec.load(input, lane);
+    up_vec.load(input, lane + params.row_threads);
   }
 
   float local_max = 0.0f;
@@ -472,7 +477,9 @@ __global__ __launch_bounds__(1024, 2) void  // maximize occupancy
 
 #pragma unroll
   for (uint32_t i = 0; i < 4; ++i) {
-    const auto [x, y] = silu_and_mul<kApplySwigluLimit>(gate_vec[i], up_vec[i], params.swiglu_limit);
+    // Rounded to bf16 as silu_and_mul_clamp stores it, so the quantized output is the one of
+    // the unfused activation + per_token_group_quant pair.
+    const auto [x, y] = silu_and_mul<kApplySwigluLimit, false>(gate_vec[i], up_vec[i], params.swiglu_limit);
     results[2 * i + 0] = x;
     results[2 * i + 1] = y;
     local_max = fmaxf(local_max, fmaxf(fabsf(x), fabsf(y)));
@@ -485,7 +492,7 @@ __global__ __launch_bounds__(1024, 2) void  // maximize occupancy
   uint32_t ue8m0_exp;
 
   if constexpr (kScaleUE8M0) {
-    const float raw_scale = absmax / math::FP8_E4M3_MAX;
+    const float raw_scale = absmax * (1.0f / math::FP8_E4M3_MAX);
     ue8m0_exp = cast_to_ue8m0(raw_scale);
     scale = __uint_as_float(ue8m0_exp << 23);
   } else {
@@ -503,7 +510,7 @@ __global__ __launch_bounds__(1024, 2) void  // maximize occupancy
 
   PDLTriggerSecondary<kUsePDL>();
 
-  out_vec.store(output, threadIdx.x);
+  out_vec.store(output, lane);
   if constexpr (kTransposed) {
     *output_scale = ue8m0_exp;
   } else {
@@ -579,12 +586,14 @@ struct SiluAndMulContigPostQuantKernel {
         .hidden_dim = hidden_dim,
         .num_tokens = num_tokens,
         .scale_row_stride_int32 = scale_row_stride_int32,
+        .row_threads = static_cast<uint32_t>(hidden_dim / 8),
     };
 
-    const auto num_threads = hidden_dim / 8;
-    RuntimeCheck(num_threads % device::kWarpThreads == 0);
+    const auto row_threads = static_cast<uint32_t>(hidden_dim / 8);
+    RuntimeCheck(row_threads % device::kWarpThreads == 0);
+    const uint32_t rows_per_block = std::max(1u, 512u / row_threads);
     const auto kernel = transposed ? kernel_transposed : kernel_normal;
-    LaunchKernel(num_tokens, num_threads, device.unwrap())  //
+    LaunchKernel(host::div_ceil(num_tokens, rows_per_block), row_threads * rows_per_block, device.unwrap())  //
         .enable_pdl(kUsePDL)(kernel, params);
   }
 };
