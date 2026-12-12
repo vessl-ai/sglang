@@ -53,8 +53,22 @@ class L2TransferEngine:
         self.io_backend = io_backend
         self.device_to_host_stream = device_module.Stream()
         self.host_to_device_stream = device_module.Stream()
+        # Set while a host pool released for a checkpoint is still being
+        # populated and registered after /checkpoint/restore returned
+        # (mem_cache/host_pool_checkpoint.py). Called with the name of the
+        # operation and its transfers before anything is submitted: it returns
+        # once the host memory those transfers address is registered again,
+        # or raises.
+        self.host_pool_gate: Optional[Callable[[str, list[L2Transfer]], None]] = None
+
+    def wait_host_pool(self, operation: str, transfers: list[L2Transfer]) -> None:
+        """Return once the host pool memory of `transfers` may be used."""
+        gate = self.host_pool_gate
+        if gate is not None:
+            gate(operation, transfers)
 
     def submit_device_to_host(self, transfers: list[L2Transfer]) -> TransferCompletion:
+        self.wait_host_pool("device_to_host", transfers)
         start_event = self._start_event(None)
         ack_start, ack_finish, timing_enabled = make_timing_event_pair()
         with device_module.stream(self.device_to_host_stream):
@@ -79,6 +93,7 @@ class L2TransferEngine:
         start_event=None,
         on_layer_done=None,
     ) -> TransferCompletion:
+        self.wait_host_pool("host_to_device", transfers)
         start_event = self._start_event(start_event)
         ack_start, ack_finish, timing_enabled = make_timing_event_pair()
         primary = transfers[0] if transfers else None

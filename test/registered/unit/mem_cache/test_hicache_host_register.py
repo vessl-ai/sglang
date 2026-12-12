@@ -1,3 +1,4 @@
+import os
 import unittest
 from types import SimpleNamespace
 from unittest import mock
@@ -28,6 +29,8 @@ from sglang.srt.mem_cache.pool_host.mla import MLATokenToKVPoolHost
 from sglang.test.ci.ci_register import register_cpu_ci
 
 register_cpu_ci(est_time=10, suite="base-a-test-cpu")
+
+_TIMING_LOGGER = "sglang.srt.mem_cache.storage.mmap.mmap_allocator"
 
 
 class _FakeBuffer:
@@ -406,6 +409,34 @@ class TestHiCacheHostRegister(unittest.TestCase):
         )
         for ptr, _, _ in cudart.registrations:
             self.assertEqual((ptr - base) % page_copy_bytes, 0)
+
+    def _register_and_log(self, release_host_pool: bool, level: str):
+        mib = 1024**2
+        cudart = _FakeCudart()
+        buffer = _FakeBuffer(0x10000000, 64 * mib)
+        env = {"SGLANG_CHECKPOINT_RELEASE_HOST_POOL": "1" if release_host_pool else "0"}
+        with (
+            mock.patch.object(torch.cuda, "cudart", return_value=cudart),
+            mock.patch.dict(os.environ, env),
+            self.assertLogs(_TIMING_LOGGER, level=level) as logs,
+        ):
+            _cuda_host_register(buffer, registration_granularity_bytes=mib)
+        self.assertEqual(cudart.registrations, [(0x10000000, 64 * mib, 0)])
+        return logs
+
+    def test_registration_logs_one_timing_line_on_a_checkpoint_engine(self):
+        logs = self._register_and_log(True, "INFO")
+        self.assertEqual(len(logs.output), 1)
+        self.assertIn("INFO", logs.output[0])
+        self.assertIn("HOST_POOL_TIMING path=cold stage=register", logs.output[0])
+        self.assertIn("threads=1 ", logs.output[0])
+        self.assertIn("chunks=1", logs.output[0])
+
+    def test_registration_timing_line_is_debug_on_any_other_engine(self):
+        logs = self._register_and_log(False, "DEBUG")
+        self.assertEqual(len(logs.output), 1)
+        self.assertTrue(logs.output[0].startswith("DEBUG:"), logs.output[0])
+        self.assertIn("HOST_POOL_TIMING path=cold stage=register", logs.output[0])
 
 
 if __name__ == "__main__":

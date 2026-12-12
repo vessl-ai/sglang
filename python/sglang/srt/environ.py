@@ -741,6 +741,11 @@ class Envs:
     # "use_direct_io": false key in --hicache-storage-backend-extra-config.
     SGLANG_HICACHE_NIXL_USE_DIRECT_IO = EnvBool(True)
     SGLANG_HUGEPAGE_SIZE = EnvStr("")
+    # Above 0, alloc_mmap maps a private anonymous THP buffer (MADV_DONTFORK,
+    # MADV_HUGEPAGE) and faults it in with this many threads; 0 keeps the shared
+    # mapping. Every alloc_mmap caller is affected, not only the host pools.
+    # /checkpoint/restore sets the two flags again on such host pool buffers.
+    SGLANG_HICACHE_HOST_PARALLEL_ALLOC_THREADS = EnvInt(0)
 
     # ===================================================================
     # KV-transfer staging and Mooncake transport
@@ -757,6 +762,51 @@ class Envs:
     SGLANG_MOONCAKE_SEND_AUX_TCP = EnvBool(False)
     SGLANG_ENABLE_FAILED_SESSION_PROBE = EnvBool(False)
     SGLANG_FAILED_SESSION_PROBE_INTERVAL_S = EnvFloat(30.0)
+    # With --checkpoint-prepare-on-startup: boot a PD engine on the fake KV
+    # transfer backend, so no Mooncake TransferEngine, RDMA device, KV memory
+    # registration, pod-IP socket or bootstrap registration exists in the process
+    # checkpoint. /checkpoint/restore builds them with the restored pod's IP.
+    SGLANG_CHECKPOINT_DEFER_PD_TRANSPORT = EnvBool(False)
+    # With --checkpoint-prepare-on-startup: boot HiCache with its host pools but
+    # without the L3 storage client, and attach it in /checkpoint/restore.
+    SGLANG_CHECKPOINT_DEFER_HICACHE_STORAGE = EnvBool(False)
+    # Diagnostics for /checkpoint/restore (disaggregation/checkpoint_transport.py):
+    # fill the KV transfer regions after resume and the KV region image with
+    # "zero" (what a fresh boot holds) or "poison" (0xFF), or leave them
+    # ("none", which is "zero" when the image is off); and log the registered
+    # KV regions at boot, registration and restore.
+    SGLANG_CHECKPOINT_RESTORE_KV_FILL = EnvStr("none")
+    SGLANG_CHECKPOINT_LOG_KV_REGIONS = EnvBool(False)
+    # The first /checkpoint/prepare keeps the KV region's non-zero startup bytes
+    # (sentinel rows, warmup pages) in host memory and every restore puts them
+    # back after the resume (mem_cache/kv_region_image.py). Prepare fails when
+    # the image would exceed the cap (a region that has served requests).
+    SGLANG_CHECKPOINT_KV_REGION_IMAGE = EnvBool(True)
+    SGLANG_CHECKPOINT_KV_REGION_IMAGE_MAX_MB = EnvInt(4096)
+    # The first /checkpoint/prepare flushes the cache, unregisters the HiCache
+    # host pool from CUDA and returns its pages (the checkpoint then carries
+    # none); /checkpoint/restore faults them in and registers them again
+    # (mem_cache/host_pool_checkpoint.py). Needs the deferred L3 client.
+    SGLANG_CHECKPOINT_RELEASE_HOST_POOL = EnvBool(False)
+    # Threads per scheduler for the restore's host pool populate and register.
+    SGLANG_CHECKPOINT_HOST_POOL_THREADS = EnvInt(8)
+    # /checkpoint/restore returns without waiting for the host pool: a thread
+    # per scheduler faults it in and registers it while the engine serves. A
+    # host<->device transfer waits until the part of the pool it addresses is
+    # registered (a later prepare or L3 attach waits for all of it), so nothing
+    # touches pool memory before it is registered; a failure there ends the
+    # scheduler. Not used when the restore attaches an L3 client or the decode
+    # host receive is on (both register the pool), or with HiSparse (it copies
+    # outside the L2 transfer engine). Needs SGLANG_CHECKPOINT_RELEASE_HOST_POOL.
+    SGLANG_CHECKPOINT_HOST_POOL_BACKGROUND = EnvBool(False)
+    # /checkpoint/restore attaches the L3 client on a second thread while the
+    # PD transport is built (the request's overlap_l3 overrides this).
+    SGLANG_CHECKPOINT_RESTORE_OVERLAP_L3 = EnvBool(False)
+    # Seconds the --checkpoint-prepare-on-startup request may wait for
+    # /checkpoint/prepare to answer. A prefill engine answers only after it has
+    # returned its HiCache host pool (SGLANG_CHECKPOINT_RELEASE_HOST_POOL),
+    # which can take minutes on a large pool: raise it there.
+    SGLANG_CHECKPOINT_PREPARE_ON_STARTUP_TIMEOUT_S = EnvFloat(60)
 
     # ===================================================================
     # Mooncake store
@@ -1325,6 +1375,13 @@ class Envs:
     # Guards CUDA graph executable dedup via cudaGraphExecUpdate.
     SGLANG_ENABLE_CUDA_GRAPH_DEDUP = EnvBool(False)
     SGLANG_MEMORY_SAVER_CUDA_GRAPH = EnvBool(False)
+    # With --enable-memory-saver, load the weights outside torch_memory_saver's
+    # "weights" region. The region is a private MemPool, so every temporary of the
+    # load (dequant, repack, prewarm scratch) stays reserved in it after the load
+    # (measured on DeepSeek-V4.1-Flash on H200: 24.8 GB per GPU on a TP4 prefill,
+    # 31 GB on an EP8 decoder). For a server that only ever releases the
+    # KV cache (the process checkpoint routes), the weights need no region.
+    SGLANG_MEMORY_SAVER_SKIP_WEIGHTS = EnvBool(False)
     # Reuse wholly-free graph-pool segments for step-local eager allocations.
     SGLANG_ENABLE_GRAPH_POOL_BORROW = EnvBool(False)
     # Mint capture's measured footprint as one span so the graph pool is carved
@@ -1517,6 +1574,10 @@ class Envs:
     SGLANG_DSA_MQA_LOGITS_FREE_MEM_FRACTION = EnvFloat(0.2)
     SGLANG_ENABLE_PCG_DSV2_DUAL_STREAM = EnvBool(False)
     SGLANG_DSA_TOPK_BROADCAST = EnvBool(False)
+    # Opt-in: each attention-TP rank scores a contiguous share of the prefill
+    # indexer rows (logits + top-k) and the ranks all-gather the top-k indices.
+    SGLANG_DSA_INDEXER_TP_SPLIT = EnvBool(False)
+    SGLANG_DSA_INDEXER_TP_SPLIT_MIN_ROWS = EnvInt(1024)
     SGLANG_DISABLE_DSA_INDEXER_FUSION = EnvBool(False)
     # Opt-in perf path for --dsa-prefill-backend flashmla_sparse_q8: fuse the
     # absorbed q bmm with the nope/rope concat + fp8 cast so q is written
