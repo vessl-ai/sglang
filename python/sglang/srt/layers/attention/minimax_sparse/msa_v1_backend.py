@@ -4,6 +4,7 @@
 from __future__ import annotations
 
 import logging
+import os
 
 import torch
 
@@ -12,6 +13,12 @@ from sglang.srt.layers.attention.base_attn_backend import SharedReadEnds
 from sglang.srt.layers.attention.minimax_sparse.base import MiniMaxSparseBaseBackend
 from sglang.srt.layers.attention.minimax_sparse.metadata import (
     MiniMaxSparseForwardMetadata,
+)
+from sglang.srt.layers.attention.minimax_sparse.q8kv4_request_shard import (
+    QUERY_LENGTH,
+    SHARDED,
+    MiniMaxRequestShardGraphs,
+    MiniMaxRequestShardIndexer,
 )
 from sglang.srt.layers.attention.minimax_sparse_ops.msa_plan import (
     MSAV1DecodeAttentionPlan,
@@ -22,7 +29,10 @@ from sglang.srt.layers.attention.minimax_sparse_ops.msa_plan import (
 )
 from sglang.srt.mem_cache.minimax_m3_nvfp4_pool import MiniMaxM3Nvfp4KVPool
 from sglang.srt.model_executor.forward_batch_info import ForwardBatch
+from sglang.srt.model_executor.forward_mode import ForwardMode
+from sglang.srt.model_executor.runner_utils.capture_mode import get_capture_attention_variant
 from sglang.srt.runtime_context import get_parallel, get_spec
+from sglang.srt.speculative.ragged_verify import RaggedVerifyMode, read_ragged_verify_mode
 
 logger = logging.getLogger(__name__)
 
@@ -90,6 +100,14 @@ class MiniMaxMSAV1AttnBackend(MiniMaxSparseBaseBackend):
             )
         self._msa_v1_attention_workspace = None
         self._msa_v1_cuda_graph_plans = {}
+        self._request_sharded_indexers = {}
+        self._enable_request_shard = (
+            os.getenv("SGLANG_HC_MINIMAX_REQUEST_SHARD") == "1"
+            and not runner.is_draft_worker
+            and runner.spec_algorithm.is_dspark()
+        )
+        self._request_sharded_graphs = None
+        self._first_sparse_layer = min(self.sparse_layer_ids)
         self._msa_v1_cuda_graph_attention_plans = {}
         self._msa_v1_using_cuda_graph_plan = False
         self._max_seqlen_q = self._max_seqlen_k = 1
@@ -102,6 +120,27 @@ class MiniMaxMSAV1AttnBackend(MiniMaxSparseBaseBackend):
         return super(MiniMaxSparseBaseBackend, self).forward(
             q, k, v, layer, forward_batch, save_kv_cache, **kwargs
         )
+
+    def get_decode_graph_variants(self, capture_forward_mode, captured_req_width):
+        if not self._enable_request_shard or not capture_forward_mode.is_target_verify():
+            return None
+        parallel = get_parallel()
+        if not (
+            captured_req_width == QUERY_LENGTH
+            and parallel.tp_size == parallel.attn_tp_size == 4
+            and self._msa_v1_num_index_heads == 1
+            and self._msa_v1_qmul4_available
+            and read_ragged_verify_mode() is RaggedVerifyMode.STATIC
+        ):
+            return None
+        logger.info("MiniMax request-sharded Q8KV4 VERIFY graph enabled")
+        self._request_sharded_graphs = MiniMaxRequestShardGraphs()
+        return self._request_sharded_graphs
+
+    def request_shard_page_load(self, reqs):
+        if self._request_sharded_graphs is None:
+            return 0
+        return self._request_sharded_graphs.minimum_balanced_pages(reqs)
 
     def shared_read_ends(self, fm):
         del fm
@@ -297,6 +336,10 @@ class MiniMaxMSAV1AttnBackend(MiniMaxSparseBaseBackend):
             seq_lens=forward_batch.seq_lens,
             is_target_verify=forward_batch.forward_mode.is_target_verify(),
         )
+        if get_capture_attention_variant() == SHARDED and key not in self._request_sharded_indexers:
+            self._request_sharded_indexers[key] = MiniMaxRequestShardIndexer(
+                plan, get_parallel().attn_tp_group
+            )
         self.forward_metadata.msa_v1_decode_plan = plan
         self.forward_metadata.msa_v1_attention_plan = attention_plan
         self._msa_v1_using_cuda_graph_plan = use_cuda_graph
@@ -344,13 +387,16 @@ class MiniMaxMSAV1AttnBackend(MiniMaxSparseBaseBackend):
             raise RuntimeError(
                 "MSA-v1 decode metadata was not prepared before the layer forward."
             )
-        return plan.run(
-            idx_q,
-            self.kv_pool.get_index_k_buffer(layer.layer_id),
-            self.kv_pool.get_index_k_scale_buffer(layer.layer_id),
-            self.kv_pool.index_k_pool.global_scale,
-            out=self.forward_metadata.msa_v1_attention_plan.topk_qht.permute(1, 0, 2),
-        )
+        keys = self.kv_pool.get_index_k_buffer(layer.layer_id)
+        scales = self.kv_pool.get_index_k_scale_buffer(layer.layer_id)
+        out = self.forward_metadata.msa_v1_attention_plan.topk_qht.permute(1, 0, 2)
+        if get_capture_attention_variant() == SHARDED:
+            key = (ForwardMode.TARGET_VERIFY, plan.batch_size, plan.query_length, plan.max_pages)
+            indexer = self._request_sharded_indexers[key]
+            if layer.layer_id == self._first_sparse_layer:
+                indexer.refresh()
+            return indexer.run(idx_q, keys, scales, out)
+        return plan.run(idx_q, keys, scales, self.kv_pool.index_k_pool.global_scale, out=out)
 
     def _run_msa_v1_decode_attention(
         self,

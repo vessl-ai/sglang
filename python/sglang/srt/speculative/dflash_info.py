@@ -56,6 +56,7 @@ class DFlashVerifyInput(SpecInput):
     # part of it this verify writes (`IterationIds.write_ids`).
     iteration_ids: Optional[IterationIds] = None
     iteration_cols: Optional[Cols] = None
+    minimax_request_shard_min_pages: int = 0
 
     def __post_init__(self):
         super().__init__(spec_input_type=SpecInputType.DFLASH_VERIFY)
@@ -112,6 +113,12 @@ class DFlashVerifyInput(SpecInput):
                 batch.max_seq_len_host = (
                     max((req.seqlen for req in reqs), default=0) + self.draft_token_num
                 )
+        if batch.seq_lens_cpu is None and batch.forward_mode.is_target_verify():
+            page_load = getattr(
+                target_worker.model_runner.attn_backend, "request_shard_page_load", None
+            )
+            if page_load is not None:
+                self.minimax_request_shard_min_pages = page_load(getattr(batch, "reqs", None))
         verify_forward_batch = ForwardBatch.init_new(
             batch,
             target_worker.model_runner,
