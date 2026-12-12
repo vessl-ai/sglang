@@ -1048,8 +1048,19 @@ def pre_permute_standard_to_deep_gemm(
 
     topk_weights, topk_ids = topk_weights, topk_ids
 
+    # Rows the CP MoE FP8 gather already quantized (SGLANG_HC_CP_MOE_FP8):
+    # strided views into its payload, in the layout this runner quantizes to.
+    from sglang.srt.models.deepseek_common.hc_cp_moe_fp8 import CpUe8m0PreQuant
+
+    cp_pre_quant = getattr(dispatch_output, "hidden_states_pre_quant", None)
+    if not isinstance(cp_pre_quant, CpUe8m0PreQuant):
+        cp_pre_quant = None
+    elif not deep_gemm_wrapper.DEEPGEMM_SCALE_UE8M0 or quant_info.use_mxfp8:
+        raise RuntimeError("CP MoE FP8 gather needs DeepGEMM UE8M0 FP8 experts")
+
     if (
-        deep_gemm_sm120.allows_masked_standard_layout()
+        cp_pre_quant is None
+        and deep_gemm_sm120.allows_masked_standard_layout()
         and _should_use_masked_standard_layout(runner_config, quant_info, hidden_states)
     ):
         output_dtype = (
@@ -1154,15 +1165,20 @@ def pre_permute_standard_to_deep_gemm(
         )
 
         block_k = quant_info.block_shape[1] if quant_info.block_shape else 128
-        packed_input_source, packed_input_source_scale = (
-            sglang_per_token_group_quant_fp8(
-                hidden_states,
-                block_k,
-                column_major_scales=deep_gemm_wrapper.DEEPGEMM_SCALE_UE8M0,
-                scale_tma_aligned=deep_gemm_wrapper.DEEPGEMM_SCALE_UE8M0,
-                scale_ue8m0=deep_gemm_wrapper.DEEPGEMM_SCALE_UE8M0,
+        if cp_pre_quant is not None:
+            if block_k != 128:
+                raise RuntimeError(f"CP MoE FP8 gather quantized by 128, not {block_k}")
+            packed_input_source, packed_input_source_scale = cp_pre_quant
+        else:
+            packed_input_source, packed_input_source_scale = (
+                sglang_per_token_group_quant_fp8(
+                    hidden_states,
+                    block_k,
+                    column_major_scales=deep_gemm_wrapper.DEEPGEMM_SCALE_UE8M0,
+                    scale_tma_aligned=deep_gemm_wrapper.DEEPGEMM_SCALE_UE8M0,
+                    scale_ue8m0=deep_gemm_wrapper.DEEPGEMM_SCALE_UE8M0,
+                )
             )
-        )
         # ep_scatter writes every live row and the grouped GEMM's results for
         # the alignment padding are dropped by post_reorder, so the zeroing is
         # dead work -- 174 MB per layer at bs=64. The sibling dispatch path in
@@ -1211,9 +1227,10 @@ def pre_permute_standard_to_deep_gemm(
         expert_alignment=block_e,
         expert_start=expert_start,
     )
-    if packed_input_source is not hidden_states:
+    # A gathered payload's views are borrowed: freeing one frees the payload.
+    if cp_pre_quant is None and packed_input_source is not hidden_states:
         dispose_tensor(packed_input_source)
-    if packed_input_source_scale is not None:
+    if cp_pre_quant is None and packed_input_source_scale is not None:
         dispose_tensor(packed_input_source_scale)
 
     # Preserve the input when a shared expert or its gate may still use it.

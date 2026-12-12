@@ -1381,7 +1381,14 @@ class DeepseekV2MoE(nn.Module):
         # hidden in the decoder layer (before the dp gather) and added after the
         # reduce_scatterv. When set, never compute/add it here (on the global buffer).
         shared_output = None
-        if hidden_states.shape[0] > 0:
+        from sglang.srt.models.deepseek_common import hc_cp_moe_fp8
+
+        gathered_prequant = hc_cp_moe_fp8.take(hidden_states)
+        if gathered_prequant is not None:
+            # Rows routed and quantized before the CP gather; the shared
+            # expert is fused into the routed experts (eligibility).
+            pre_quant_input, topk_output = gathered_prequant
+        elif hidden_states.shape[0] > 0:
             # Quantize-once (SGLANG_OPT_MOE_QUANT_ONCE): only worthwhile when
             # the shared expert also runs here on the same tensor.
             pre_quant_input = (
