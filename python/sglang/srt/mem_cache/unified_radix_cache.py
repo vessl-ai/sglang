@@ -4035,7 +4035,8 @@ class UnifiedRadixCache(BasePrefixCache):
                 host_indices_list.append(host_indices)
                 released_tokens += len(host_indices)
             if host_indices_list:
-                cc.mem_pool_host.free(torch.cat(host_indices_list, dim=0))
+                # Buffer mode queues only storage-fetch bounces here.
+                cc.prefetch_bounce_pool.free(torch.cat(host_indices_list, dim=0))
             return len(host_indices_list), released_tokens
 
         def _drain_extra_release():

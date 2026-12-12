@@ -946,6 +946,10 @@ class Envs:
     SGLANG_HICACHE_FILE_BACKEND_ENABLE_METADATA_CACHE = EnvBool(False)
     # Positive cache TTL for filesystem metadata lookups (-1 disables positive expiration)
     SGLANG_HICACHE_FILE_BACKEND_METADATA_TTL = EnvFloat(5.0)
+    # File backend + buffer_only: read KV and DSA indexer pages from storage
+    # straight into GPU staging with cuFile (GDS). Unset: on when the startup
+    # check passes on every rank; 0: off; 1: a failed check is a startup error.
+    SGLANG_HICACHE_GDS_READ = EnvBool(None)
     # Buffer mode: staged prefetches pin their device anchor from IO commit
     # to consumption so eviction cannot waste the fetch. Cap = fraction of
     # the pool the pins may hold; 0 disables pinning.
