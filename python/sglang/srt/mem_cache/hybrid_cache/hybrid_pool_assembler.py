@@ -2435,6 +2435,9 @@ class _MiniMaxSparseStrategy(StackStrategy):
 class _KvStrategy(StackStrategy):
     """One KV pool plus the index sidecars its infos declare."""
 
+    def __init__(self, *, full_layer_mapping: Optional[dict[int, int]] = None):
+        self.full_layer_mapping = full_layer_mapping
+
     def matches(self, kvcache, components):
         # A pool wrapping sub-pool views has a strategy of its own.
         router = kvcache.layer_router
@@ -2467,10 +2470,14 @@ class _KvStrategy(StackStrategy):
         model_name=None,
         enable_storage_metrics=False,
     ):
+        mapping = self.full_layer_mapping
+        if mapping is None:
+            mapping = {i: i for i in range(kvcache.layer_num)}
+        transfer_layer_id_max = max(mapping, default=-1) + 1
         config = prepare_host_pool_config(
             root=kvcache,
-            full_layer_mapping={i: i for i in range(kvcache.layer_num)},
-            transfer_layer_id_max=kvcache.layer_num,
+            full_layer_mapping=mapping,
+            transfer_layer_id_max=transfer_layer_id_max,
             transfer_page_size=params.page_size,
             packed_draft_device_pools=params.mtp_draft_device_pools,
         )
@@ -2479,7 +2486,7 @@ class _KvStrategy(StackStrategy):
             params=params,
             host_pool_group=host_pool_group,
             # The controller adds packed draft transfers after target layers.
-            transfer_layer_id_max=kvcache.layer_num,
+            transfer_layer_id_max=transfer_layer_id_max,
             load_cache_event=load_cache_event,
             storage_backend=storage_backend,
             prefetch_threshold=prefetch_threshold,
@@ -2524,6 +2531,26 @@ def _select_strategy(kvcache: Any, components: set[ComponentType]) -> StackStrat
         f"No matching HiCache strategy for kvcache={type(kvcache).__name__}, "
         f"components={sorted(c.name for c in components)}"
     )
+
+
+def _select_host_strategy(kvcache: Any, components: set[ComponentType]) -> StackStrategy:
+    from sglang.srt.environ import envs
+    from sglang.srt.mem_cache.memory_pool import HybridLinearKVPool
+    from sglang.srt.runtime_context import get_exec
+
+    if (
+        envs.SGLANG_ENABLE_STATE_FREE_DECODE_HICACHE.get()
+        and components == {ComponentType.FULL}
+        and isinstance(kvcache, HybridLinearKVPool)
+        and get_exec().mamba.decode_state_free_radix
+    ):
+        # HybridLinearKVPool waits by stage layer ID, including gaps between KV layers.
+        mapping = _stage_local_layer_mapping(
+            kvcache.full_attention_layer_id_mapping, kvcache.start_layer
+        )
+        logger.info("State-free decode HiCache enabled for %d KV layers", len(mapping))
+        return _KvStrategy(full_layer_mapping=mapping)
+    return _select_strategy(kvcache, components)
 
 
 def _check_device_pools_present(
@@ -2621,7 +2648,7 @@ def attach_hybrid_pool_to_unified_cache(
             )
         else:
             components = set(cache.components.keys())
-            strategy = _select_strategy(kvcache, components)
+            strategy = _select_host_strategy(kvcache, components)
             result = strategy.build(
                 cache=cache,
                 kvcache=kvcache,
