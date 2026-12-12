@@ -1008,6 +1008,16 @@ class DeepseekSparseAttnBackend(
         self.speculative_num_steps = speculative_num_steps
         self.speculative_num_draft_tokens = get_spec().speculative_num_draft_tokens
         self.speculative_step_id = speculative_step_id
+        self._bounded_draft_metadata_copy = (
+            envs.SGLANG_OPT_BOUNDED_DRAFT_DSA_COPY.get()
+            and self.experimental_kpool_metadata_fusion
+            and self.speculative_num_steps > 1
+            and self.topk == 1
+            and self.real_page_span == 64
+            and self.dsa_decode_impl == "trtllm"
+        )
+        if self._bounded_draft_metadata_copy and self.speculative_step_id == 0:
+            logger.info("Bounded DSA draft metadata copy enabled")
         self.use_fused_topk = should_use_dsa_fused_topk(seed_dsa_topk_from_draft_extend)
         if envs.SGLANG_DSA_FUSE_TOPK.get() and not self.use_fused_topk:
             print_warning_once(

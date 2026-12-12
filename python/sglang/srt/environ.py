@@ -2311,6 +2311,7 @@ class Envs:
     # ===================================================================
     # DSA backend (GLM 5 and DeepSeek V3.2)
     # ===================================================================
+    SGLANG_OPT_BOUNDED_DRAFT_DSA_COPY = EnvBool(False)
     SGLANG_DSA_FUSE_TOPK = EnvBool(True)
     SGLANG_DSA_TOPK_FLASHINFER_DETERMINISTIC = EnvBool(False)
     SGLANG_DSA_TOPK_FLASHINFER_TIE_BREAK = EnvStr(None)

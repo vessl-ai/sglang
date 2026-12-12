@@ -6,6 +6,9 @@ import logging
 from functools import partial
 from typing import TYPE_CHECKING
 
+from sglang.kernels.ops.attention.dsa.kpool_metadata.decode import (
+    copy_kpool_draft_table,
+)
 from sglang.kernels.ops.attention.dsa.metadata import (
     fused_dsa_decode_metadata,
     fused_dsa_draft_extend_metadata,
@@ -26,6 +29,24 @@ if TYPE_CHECKING:
 _is_hip = is_hip()
 
 logger = logging.getLogger(__name__)
+
+
+def _copy_kpool_draft_metadata(*, bs, metadata, precomputed):
+    metadata.cache_seqlens_int32[:bs].copy_(precomputed.cache_seqlens)
+    metadata.cu_seqlens_k[1 : bs + 1].copy_(precomputed.cu_seqlens_k[1:])
+    metadata.dsa_cache_seqlens_int32[:bs].copy_(precomputed.dsa_cache_seqlens)
+    metadata.dsa_cu_seqlens_k[1 : bs + 1].copy_(precomputed.dsa_cu_seqlens_k[1:])
+    for src, dst, page_span, block_size in (
+        (precomputed.page_indices, metadata.page_table_1, 1, 1024),
+        (precomputed.real_page_table, metadata.real_page_table, 64, 256),
+    ):
+        copy_kpool_draft_table(
+            src=src,
+            dst=dst,
+            cache_seqlens=precomputed.cache_seqlens,
+            page_span=page_span,
+            block_size=block_size,
+        )
 
 
 def kpool_metadata_fusion_supported(kpool, page_size, topk):
@@ -76,6 +97,14 @@ class DSAMetadataManagementMixin:
             )
 
     def _copy_base_replay_buffers(self, bs, metadata, precomputed, forward_mode):
+        if (
+            self._bounded_draft_metadata_copy
+            and forward_mode.is_decode_or_idle()
+            and bs > 0
+        ):
+            _copy_kpool_draft_metadata(bs=bs, metadata=metadata, precomputed=precomputed)
+            return
+
         # Track whether fused kernel succeeded
         fused_kernel_succeeded = False
 

@@ -12,6 +12,49 @@ from sglang.kernels.ops.attention.dsa.kpool_metadata.scan import (
     bounded_scan_num_splits,
 )
 
+_PAGE_TABLE_BLOCK_N = 128
+
+
+@triton.jit
+def _copy_kpool_draft_table(
+    src,
+    dst,
+    cache_seqlens,
+    width: tl.constexpr,
+    src_stride: tl.constexpr,
+    dst_stride: tl.constexpr,
+    page_span: tl.constexpr,
+    splits: tl.constexpr,
+    block_size: tl.constexpr,
+    page_table_block_n: tl.constexpr,
+):
+    row = tl.program_id(0)
+    split = tl.program_id(1)
+    live_tokens = tl.load(cache_seqlens + row)
+    written_tokens = tl.cdiv(live_tokens, page_table_block_n) * page_table_block_n
+    length = tl.minimum(tl.cdiv(written_tokens, page_span), width)
+    row = row.to(tl.int64)
+    for block in range(split, tl.cdiv(length, block_size), splits):
+        columns = block * block_size + tl.arange(0, block_size)
+        values = tl.load(src + row * src_stride + columns, columns < length, other=0)
+        tl.store(dst + row * dst_stride + columns, values, columns < length)
+
+
+def copy_kpool_draft_table(*, src, dst, cache_seqlens, page_span, block_size):
+    splits = 16
+    _copy_kpool_draft_table[(cache_seqlens.numel(), splits)](
+        src,
+        dst,
+        cache_seqlens,
+        src.shape[1],
+        src.stride(0),
+        dst.stride(0),
+        page_span,
+        splits,
+        block_size,
+        page_table_block_n=_PAGE_TABLE_BLOCK_N,
+    )
+
 
 @triton.jit(
     do_not_specialize=[
@@ -194,7 +237,7 @@ def fused_dsa_decode_metadata_kpool(
         assert page_table_1.is_cuda
 
     block_bs = _metadata_block(bs, _MIN_BLOCK_BS)
-    block_n = 128
+    block_n = _PAGE_TABLE_BLOCK_N
     num_col_blocks = triton.cdiv(max_len, block_n)
     num_splits = bounded_scan_num_splits(bs, num_col_blocks)
     grid = (1 + bs * num_splits,)
