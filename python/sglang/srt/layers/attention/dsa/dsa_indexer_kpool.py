@@ -64,6 +64,7 @@ from sglang.srt.model_executor.runner_backend_utils.breakable_cuda_graph import 
 )
 from sglang.srt.model_executor.runner_utils import capture_mode
 from sglang.srt.runtime_context import get_device, get_exec
+from sglang.srt.utils.log_utils import print_info_once
 
 logger = logging.getLogger(__name__)
 
@@ -172,6 +173,9 @@ class IndexerKPool(MultiPlatformOp):
         self.index_kpool = config.index_kpool
         self.index_kpool_always_select_tail = config.index_kpool_always_select_tail
         self.index_kpool_compress = config.index_kpool_compress
+        self.trim_decode_padding = envs.SGLANG_ENABLE_KPOOL_DECODE_UNPAD.get()
+        if self.trim_decode_padding:
+            print_info_once("KPool decode padding exclusion enabled")
 
         assert (
             self.index_kpool > 1
@@ -360,6 +364,15 @@ class IndexerKPool(MultiPlatformOp):
         if batch == 0:
             return
 
+        seq_lens = metadata.get_seqlens_int32()
+        # Eager draft plans attention before MLP sync pads the projections.
+        if self.trim_decode_padding and seq_lens.shape[0] < batch:
+            assert seq_lens.shape[0] == forward_batch._original_batch_size
+            print_info_once("KPool decode skipped MLP padding rows")
+            batch = seq_lens.shape[0]
+            key = key[:batch]
+            gate_score = gate_score[:batch]
+
         pool = get_token_to_kv_pool()
         if hasattr(pool, "invalidate_index_buffer_for_layer"):
             pool.invalidate_index_buffer_for_layer(layer_id)
@@ -372,7 +385,7 @@ class IndexerKPool(MultiPlatformOp):
             block_tables=metadata.get_page_table_64(),
             req_pool_indices=forward_batch.req_pool_indices[:batch],
             positions=positions[:batch],
-            seq_lens=metadata.get_seqlens_int32()[:batch],
+            seq_lens=seq_lens[:batch],
             out_cache_loc=forward_batch.out_cache_loc[:batch],
             round_scale=self.scale_fmt is not None,
         )

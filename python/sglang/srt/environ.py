@@ -1984,6 +1984,7 @@ class Envs:
     # recurrent state and no tree-held state is ever read. Unset: the model's
     # default (on for Kimi-K3.1); 0 or 1 forces it.
     SGLANG_DECODE_STATE_FREE_RADIX = EnvBool(None)
+    SGLANG_ENABLE_STATE_FREE_DECODE_HICACHE = EnvBool(False)
     # Opt-in: store radix mamba checkpoints only in the hicache host pool.
     # Matched prefixes and donated checkpoints then occupy no GPU mamba slot,
     # so the pool ratio is the live slot plus the ping-pong slots extra-buffer
@@ -2345,6 +2346,7 @@ class Envs:
     # DSA backend (GLM 5 and DeepSeek V3.2)
     # ===================================================================
     SGLANG_DSA_FUSE_TOPK = EnvBool(True)
+    SGLANG_ENABLE_KPOOL_DECODE_UNPAD = EnvBool(False)
     SGLANG_DSA_TOPK_FLASHINFER_DETERMINISTIC = EnvBool(False)
     SGLANG_DSA_TOPK_FLASHINFER_TIE_BREAK = EnvStr(None)
     SGLANG_DSA_PREFILL_DENSE_ATTN_KV_LEN_THRESHOLD = EnvInt(2048)
