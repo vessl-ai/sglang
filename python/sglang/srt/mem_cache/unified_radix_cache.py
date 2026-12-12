@@ -3,6 +3,7 @@ from __future__ import annotations
 import atexit
 import json
 import logging
+import os
 import threading
 import time
 import zlib
@@ -30,6 +31,7 @@ from sglang.srt.distributed.communication_tags import P2PTag
 from sglang.srt.environ import envs
 from sglang.srt.layers.cp.base import get_cp_strategy, is_cp_sharded_padded
 from sglang.srt.managers.cache_controller import CacheOperation
+from sglang.srt.managers.mm_cache_proof import is_mm_page_proof_namespace
 from sglang.srt.managers.scheduler_components.shm_tag_exchange import (
     ShmTagExchange,
     fold_u64,
@@ -441,6 +443,13 @@ class UnifiedRadixCache(BasePrefixCache):
         }
 
         self.reset()
+        self._single_key_copy = (
+            os.getenv("HC_MINIMAX_CACHE_KEY_COPY") == "1"
+            and self.page_size > 1
+            and self.tree_components == (BASE_COMPONENT_TYPE,)
+        )
+        if self._single_key_copy:
+            logger.info("HC single-copy paged cache keys enabled")
         logger.info(
             f"Init Unified Radix Cache. Components: {self.tree_components}. "
             f"Tree Core: {type(self.tree_core).__name__}"
@@ -1777,7 +1786,18 @@ class UnifiedRadixCache(BasePrefixCache):
         # A finished request hands its component state (mamba) to the tree
         # instead of forking it, and the tree frees what the request still held.
         is_finished = req.finished()
-        token_ids = req.full_untruncated_fill_ids[:up_to]
+        single_copy = (
+            self._single_key_copy
+            and self.linker is None
+            and not is_mm_page_proof_namespace(req.cache_salt)
+        )
+        if single_copy:
+            # page_aligned takes the owning copy before insertion.
+            token_ids = req.full_untruncated_fill_ids
+            token_count = slice(up_to).indices(len(token_ids))[1]
+        else:
+            token_ids = req.full_untruncated_fill_ids[:up_to]
+            token_count = len(token_ids)
 
         if self.disable:
             if is_finished:
@@ -1786,7 +1806,7 @@ class UnifiedRadixCache(BasePrefixCache):
             return
 
         kv_indices_orig = self.req_to_token_pool.req_to_token[
-            req.kv.req_pool_idx, : len(token_ids)
+            req.kv.req_pool_idx, : token_count
         ]
 
         # components prepare insert data + return effective cache_len
@@ -1797,12 +1817,12 @@ class UnifiedRadixCache(BasePrefixCache):
             session_id=req.session_id,
             rotation_base=req.kv_rotation_base,
         )
-        effective_cache_len = len(token_ids)
+        effective_cache_len = token_count
         for comp in self._components_tuple:
             cl = comp.prepare_for_caching_req(
                 req=req,
                 insert_params=insert_params,
-                token_ids_len=len(token_ids),
+                token_ids_len=token_count,
                 is_finished=is_finished,
             )
             if cl is not None:
@@ -1813,8 +1833,9 @@ class UnifiedRadixCache(BasePrefixCache):
 
         radix_key = RadixKey.from_req(
             req,
-            token_ids[:effective_cache_len],
+            token_ids if single_copy else token_ids[:effective_cache_len],
             is_bigram=self.tree_core.is_eagle,
+            limit=effective_cache_len if single_copy else None,
         )
 
         if (
@@ -1880,14 +1901,20 @@ class UnifiedRadixCache(BasePrefixCache):
         # Split the leaf at the prompt boundary so eviction can drop the output
         # KV without the prompt. prev_prefix_len keeps the overlapping indices
         # from being freed as duplicates.
-        prompt_key = RadixKey.from_req(
-            req,
-            req.origin_input_ids,
-            is_bigram=self.tree_core.is_eagle,
-        ).page_aligned(self.page_size)
+        prompt_key = None
+        if (
+            not single_copy
+            or len(req.origin_input_ids) - int(self.tree_core.is_eagle) < page_aligned_len
+        ):
+            prompt_key = RadixKey.from_req(
+                req,
+                req.origin_input_ids,
+                is_bigram=self.tree_core.is_eagle,
+            ).page_aligned(self.page_size)
         if (
             len(self._components_tuple) == 1
             and self._components_tuple[0].component_type == BASE_COMPONENT_TYPE
+            and prompt_key is not None
             and 0 < len(prompt_key) < len(radix_key)
         ):
             self.insert(
@@ -1952,7 +1979,7 @@ class UnifiedRadixCache(BasePrefixCache):
         if (
             is_finished
             and result.swa_branch_inserted
-            and effective_cache_len < len(token_ids)
+            and effective_cache_len < token_count
         ):
             # No later checkpoint picks up what the branch cut off a finished request.
             self._checkpoint_into_tree(req, up_to=up_to, **kwargs)
@@ -1971,7 +1998,7 @@ class UnifiedRadixCache(BasePrefixCache):
         if (
             not is_finished
             and result.swa_branch_inserted
-            and effective_cache_len < len(token_ids)
+            and effective_cache_len < token_count
             and up_to >= len(req.origin_input_ids)
         ):
             self.checkpoint_into_tree(req, up_to=up_to, **kwargs)

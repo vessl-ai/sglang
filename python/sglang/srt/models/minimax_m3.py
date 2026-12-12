@@ -660,7 +660,7 @@ class MiniMaxM3MoE(nn.Module):
         defer_finalize = forward.defer_moe_finalize
         if (
             _ROUNDED_MOE
-            and hidden_states.shape == (12288, 6144)
+            and hidden_states.shape in ((12288, 6144), (16384, 6144))
             and not defer_finalize
             and not forward.sp_active
             and is_in_breakable_cuda_graph()

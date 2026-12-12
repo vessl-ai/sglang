@@ -989,6 +989,18 @@ class SchedulerDisaggregationPrefillMixin:
     @torch.no_grad()
     def event_loop_normal_disagg_prefill(self: Scheduler) -> None:
         """A normal scheduler loop for prefill worker in disaggregation mode."""
+        poll_input = (
+            envs.SGLANG_ENABLE_DISAGG_PREFILL_CONTINUOUS_INPUT_POLLING.get()
+            and self.spec_algorithm.is_dspark()
+            and get_parallel().attn_cp_size == get_parallel().attn_dp_size == 1
+            and self.is_generation
+            and self.dllm_config is None
+            and not get_disagg().enable_pd_role_switch
+        )
+        if poll_input:
+            completion = torch.empty(1, dtype=torch.int32, device="cpu")
+            logger.info("DSpark single intake before prefill result wait enabled")
+
         while True:
             if self.gracefully_exit:
                 break
@@ -1017,6 +1029,18 @@ class SchedulerDisaggregationPrefillMixin:
                 if self.enable_staging:
                     self.maybe_prefetch_staging_for_batch(batch)
                 result = self.run_batch(batch)
+                if poll_input and batch.forward_mode.is_extend():
+                    # Abort and idle checks must see the in-flight batch during intake.
+                    self.last_batch = batch
+                    if (
+                        not self.gracefully_exit
+                        and self.pause_state.may_launch()
+                        and not self.is_disagg_prefill_batch_result_ready(
+                            result, completion
+                        )
+                    ):
+                        self.ingest_requests(stop_at_pause=True)
+                        self.disagg_prefill_bootstrap_queue.admit_room_waiters()
                 self.process_batch_result(batch, result)
             else:
                 self._sched_idled = True

@@ -10,7 +10,7 @@ from sglang.srt.runtime_context import get_parallel
 
 TOP_K = 4
 HIDDEN = 6144
-_logged = False
+_logged = set()
 HEADER_SHA256 = "b02e5cec9a18a68b2b4ceaffdeaa6397bdd61e3a3e617a2c39341cc03169dad6"
 
 
@@ -39,10 +39,9 @@ def rounded_module():
 
 
 def rounded_finalize(deferred, shared):
-    global _logged
     rows = shared.shape[0]
     if (
-        shared.shape != (12288, HIDDEN)
+        shared.shape not in ((12288, HIDDEN), (16384, HIDDEN))
         or shared.dtype != torch.bfloat16
         or deferred.top_k != TOP_K
         or deferred.gemm2_out.shape[-1] != HIDDEN
@@ -58,8 +57,8 @@ def rounded_finalize(deferred, shared):
         shared,
         True,
     )
-    if not _logged and torch.cuda.is_current_stream_capturing():
-        _logged = True
+    if rows not in _logged and torch.cuda.is_current_stream_capturing():
+        _logged.add(rows)
         logging.getLogger(__name__).info(
             "hc-minimax-prefill-rounded-moe: rank=%d rows=%d",
             get_parallel().tp_group.rank_in_group,

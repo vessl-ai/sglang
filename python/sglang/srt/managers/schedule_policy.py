@@ -249,6 +249,9 @@ class SchedulePolicy:
             raise ValueError(
                 "shortest_prefill_aging_factor requires schedule_policy=shortest-prefill-first"
             )
+        self._skip_empty_output_copy = os.getenv("HC_MINIMAX_CACHE_KEY_COPY") == "1"
+        if self._skip_empty_output_copy:
+            logger.info("HC skip empty output copy for prefix ranking enabled")
         self.tree_cache = tree_cache
         self.enable_hierarchical_cache = enable_hierarchical_cache
         self.enable_priority_scheduling = enable_priority_scheduling
@@ -602,7 +605,9 @@ class SchedulePolicy:
         # share a prefix, only one runs, so the shared prefix is computed once.
         candidates = []
         for r in waiting_queue:
-            prefix_ids = r.origin_input_ids + r.output_ids
+            prefix_ids = r.origin_input_ids
+            if not self._skip_empty_output_copy or r.output_ids:
+                prefix_ids = prefix_ids + r.output_ids
             match_kv_cache(r, self.tree_cache, prefix_ids)
             if r.prefix_len <= IN_BATCH_PREFIX_CACHING_CHECK_THRESHOLD:
                 threshold = IN_BATCH_PREFIX_CACHING_DEPRIORITIZE_THRESHOLD
