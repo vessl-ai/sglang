@@ -17,6 +17,7 @@
 
 import dataclasses
 import logging
+import os
 from contextlib import nullcontext
 from functools import partial
 from typing import Iterable, List, Optional, Set, Tuple, Union
@@ -204,6 +205,7 @@ if _is_hip and envs.SGLANG_USE_AITER.get():
         _has_aiter_fused_qknorm = False
 
 logger = logging.getLogger(__name__)
+_ROUNDED_MOE = os.environ.get("HC_MINIMAX_ROUNDED_MOE") == "1"
 
 
 class MultiHeadRMSNorm(nn.Module):
@@ -654,7 +656,29 @@ class MiniMaxM3MoE(nn.Module):
     def forward_normal(
         self, hidden_states: torch.Tensor
     ) -> Union[torch.Tensor, MoeDeferredFinalize]:
-        defer_finalize = get_forward().defer_moe_finalize
+        forward = get_forward()
+        defer_finalize = forward.defer_moe_finalize
+        if (
+            _ROUNDED_MOE
+            and hidden_states.shape == (12288, 6144)
+            and not defer_finalize
+            and not forward.sp_active
+            and is_in_breakable_cuda_graph()
+            and not is_dp_attention_enabled()
+            and get_moe_a2a_backend().is_none()
+            and self.shared_experts is not None
+            and self.supports_deferred_finalize
+            and self.experts.moe_tp_size == 4
+            and self.experts.moe_ep_size == 1
+            and not self.experts.reduce_results
+            and not self.experts._dwdp_bound
+            and not self.experts.dispatcher.fp4_allgather
+        ):
+            from hc_moe_rounded import rounded_finalize
+
+            shared_output = self._forward_shared_experts(hidden_states)
+            routed_output = self._forward_router_experts(hidden_states, defer_finalize=True)
+            return rounded_finalize(routed_output, shared_output)
         if hidden_states.shape[0] > 0:
             if (
                 self.alt_stream is not None
