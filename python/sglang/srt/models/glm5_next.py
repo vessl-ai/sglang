@@ -584,6 +584,17 @@ class Glm5NextLinearAttention(nn.Module):
             reduce_results=reduce_results,
             parallel_group=head_parallel_group,
         )
+        from sglang.srt.models import glm5_kda_cp_comm
+
+        if glm5_kda_cp_comm.ENABLED:
+            # Every head's o_proj, filled from the shards at load (CP transport).
+            self.o_proj_full = ReplicatedLinear(
+                projection_size,
+                self.hidden_size,
+                bias=False,
+                quant_config=None,
+                prefix=f"{prefix}.o_proj_full",
+            )
 
         conv_weights = self.qkv_conv1d.weight.squeeze(1)
         bias = self.qkv_conv1d.bias
@@ -663,7 +674,10 @@ class Glm5NextLinearAttention(nn.Module):
     def quantize_projections_to_fp8(self, fp8_method: Fp8LinearMethod) -> None:
         # Must run before the loader's process_weights_after_loading pass,
         # which prepares these weights for the FP8 GEMM backend.
-        for proj in (self.qkv_proj, self.o_proj):
+        projs = [self.qkv_proj, self.o_proj]
+        if hasattr(self, "o_proj_full"):
+            projs.append(self.o_proj_full)
+        for proj in projs:
             weight, scale = per_block_cast_to_fp8(proj.weight.data)
             proj.weight = nn.Parameter(weight, requires_grad=False)
             proj.weight_scale_inv = nn.Parameter(scale, requires_grad=False)
@@ -722,11 +736,28 @@ class Glm5NextLinearAttention(nn.Module):
             cp_interleave_to_sequence_order,
             cp_sequence_to_interleave_order,
         )
+        from sglang.srt.models import glm5_kda_cp_comm
 
-        gathered_rows = hidden_states.shape[0]
-        hidden_states = cp_interleave_to_sequence_order(hidden_states, forward_batch)
+        cp_comm = kwargs.get("kda_cp_comm", False)
+        checked = False
+        if cp_comm:
+            # hidden_states are this rank's rows; the transport gathers them.
+            new_input = glm5_kda_cp_comm.gather_input(
+                self, hidden_states, forward_batch
+            )
+            checked = glm5_kda_cp_comm.check_once(
+                self, hidden_states, forward_batch, new_input
+            )
+            mixed_qkv, beta, forget_gate, g_proj_states, gathered_rows = new_input
+        else:
+            gathered_rows = hidden_states.shape[0]
+            hidden_states = cp_interleave_to_sequence_order(
+                hidden_states, forward_batch
+            )
 
-        if self.do_fuse_qkvbfg:
+        if cp_comm:
+            pass
+        elif self.do_fuse_qkvbfg:
             mixed_qkv, beta, forget_gate, g_proj_states = self.forward_qkvbfg_fused(
                 hidden_states, forward_batch
             )
@@ -769,6 +800,11 @@ class Glm5NextLinearAttention(nn.Module):
         core_attn_out = cp_sequence_to_interleave_order(
             core_attn_out, forward_batch, gathered_rows
         )
+        if cp_comm:
+            out = glm5_kda_cp_comm.output(self, core_attn_out)
+            if checked:
+                glm5_kda_cp_comm.check_output(self, core_attn_out)
+            return out
         return self.o_proj(core_attn_out)[0]
 
 
@@ -1053,9 +1089,23 @@ class Glm5NextDecoderLayer(nn.Module):
     ):
         hidden_states_orig = residual_access.buffer(hidden_states)
 
-        hidden_states = self.attn_boundary.prepare(
-            hidden_states, forward_batch, capture=capture_output
-        )
+        from sglang.srt.models import glm5_kda_cp_comm
+        from sglang.srt.models.deepseek_common import hc_cp_moe_fp8
+
+        attn_kwargs = {}
+        if isinstance(
+            self.self_attn, Glm5NextLinearAttention
+        ) and glm5_kda_cp_comm.eligible(forward_batch):
+            # The KDA layer gathers its own input (see glm5_kda_cp_comm).
+            with hc_cp_moe_fp8.local_ffn_rows():
+                hidden_states = self.attn_boundary.prepare(
+                    hidden_states, forward_batch, capture=capture_output
+                )
+            attn_kwargs["kda_cp_comm"] = True
+        else:
+            hidden_states = self.attn_boundary.prepare(
+                hidden_states, forward_batch, capture=capture_output
+            )
 
         hidden_states = self.self_attn(
             positions=positions,
@@ -1064,6 +1114,7 @@ class Glm5NextDecoderLayer(nn.Module):
             zero_allocator=zero_allocator,
             input_on_attn_tp_slices=(self.attn_boundary.input_on_attn_tp_slices),
             prev_topk_indices=prev_topk_indices,
+            **attn_kwargs,
         )
         if isinstance(hidden_states, tuple):
             hidden_states, topk_indices = hidden_states
@@ -1072,7 +1123,14 @@ class Glm5NextDecoderLayer(nn.Module):
         get_attn_tp_context().clear_attn_inputs()
 
         hidden_states = self.attn_boundary.finish(hidden_states, forward_batch)
-        hidden_states = self.ffn_boundary.prepare(hidden_states, forward_batch)
+
+        if hc_cp_moe_fp8.eligible(self.mlp, forward_batch):
+            with hc_cp_moe_fp8.local_ffn_rows():
+                hidden_states = self.ffn_boundary.prepare(hidden_states, forward_batch)
+            hidden_states = hc_cp_moe_fp8.gather(self.mlp, hidden_states)
+        else:
+            hidden_states = self.ffn_boundary.prepare(hidden_states, forward_batch)
+        glm5_kda_cp_comm.check_consumed()
 
         if isinstance(self.mlp, Glm5NextMLP):
             gemm_output_zero_allocator = None
@@ -1095,6 +1153,7 @@ class Glm5NextDecoderLayer(nn.Module):
                 forward_batch,
                 gemm_output_zero_allocator,
             )
+        hc_cp_moe_fp8.check_consumed()
         hidden_states = self.ffn_boundary.finish(hidden_states, forward_batch)
 
         return (hidden_states, topk_indices)
@@ -2041,11 +2100,15 @@ class Glm5NextForConditionalGeneration(nn.Module):
                     weight_loader(param, loaded_weight)
 
         if not is_nextn and envs.SGLANG_GLM5_KDA_FP8_PROJ.get():
+            from sglang.srt.models import glm5_kda_cp_comm
+
             fp8_method = Fp8LinearMethod(self.quant_config)
             for layer in self.model.layers:
                 if not isinstance(layer, PPMissingLayer) and isinstance(
                     layer.self_attn, Glm5NextLinearAttention
                 ):
+                    if glm5_kda_cp_comm.ENABLED:
+                        glm5_kda_cp_comm.prepare_weights(layer.self_attn)
                     layer.self_attn.quantize_projections_to_fp8(fp8_method)
 
         # Weight-loading unit tests run this unbound on a stand-in with no decoder stack.
