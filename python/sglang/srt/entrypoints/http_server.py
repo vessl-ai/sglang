@@ -2501,8 +2501,7 @@ def _prepare_on_startup(server_args: ServerArgs) -> bool:
         # The prepare returns once started: wait while the scheduler drains
         # (preparing), or for another worker's report to start it (running).
         logger.info(
-            f"Checkpoint prepare on startup: state={state} "
-            f"{res.json().get('message')}"
+            f"Checkpoint prepare on startup: state={state} {res.json().get('message')}"
         )
         return _wait_until_prepared(server_args, headers)
     logger.error("Checkpoint prepare on startup could not reach the server")
