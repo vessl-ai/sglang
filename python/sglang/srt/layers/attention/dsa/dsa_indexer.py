@@ -98,6 +98,9 @@ from sglang.srt.utils import (
     is_xpu,
     print_info_once,
 )
+from sglang.srt.utils.common import get_bool_env_var
+
+_HC_UNPACK_INDEX = get_bool_env_var("MAGMA_HC_KIMI_UNPACK_INDEX")
 from sglang.srt.utils.custom_op import register_custom_op
 
 logger = logging.getLogger(__name__)
@@ -354,6 +357,10 @@ class Indexer(DSANPUIndexerMixin, BaseFusedOp):
         self.index_topk = index_topk
         self.q_lora_rank = q_lora_rank
         self.layer_id = layer_id
+        self._hc_schedule_mqa = get_bool_env_var("MAGMA_HC_KIMI_MQA_SCHEDULE")
+        self._hc_mqa_logged = False
+        if self._hc_schedule_mqa:
+            print_info_once("hillclimb MQA schedule enabled")
         self.is_neox_style = is_neox_style
         self.block_size = block_size
         self.scale_fmt = scale_fmt
@@ -1427,6 +1434,23 @@ class Indexer(DSANPUIndexerMixin, BaseFusedOp):
         q_padded, w_padded, _ = self._pad_heads_for_deep_gemm(q_fp8, weights)
         if use_bf16_indexer_logits():
             return fp8_mqa_logits_bf16(q_padded, kv_fp8, w_padded, ks, ke)
+        if self._hc_schedule_mqa and q_padded.shape[0] > 0:
+            import deep_gemm
+
+            meta = deep_gemm.get_mqa_logits_metadata_legacy(
+                ks, ke, kv_fp8[0].shape[0], q_padded.shape[1]
+            )
+            logits = deep_gemm.fp8_fp4_mqa_logits_legacy(
+                q_padded, kv_fp8, w_padded, ks, ke, False, 0, torch.float32, meta
+            )
+            if not self._hc_mqa_logged and get_parallel().attn_tp_group.rank_in_group == 0:
+                logger.info(
+                    "hillclimb MQA schedule executed layer=%d rows=%d",
+                    self.layer_id,
+                    q_padded.shape[0],
+                )
+                self._hc_mqa_logged = True
+            return logits
         return resolve_fp8_mqa_logits_fn()(
             q_padded,
             kv_fp8,
@@ -2262,6 +2286,16 @@ class Indexer(DSANPUIndexerMixin, BaseFusedOp):
         rows = k_fp8.shape[0]
         k_bytes = k_fp8.view(torch.uint8).view(rows, -1)
         s_bytes = k_scale.view(torch.uint8).view(rows, -1)
+        if (
+            _HC_UNPACK_INDEX
+            and k_bytes.shape[1] == 128 and s_bytes.shape[1] == 4
+            and not torch.cuda.is_current_stream_capturing()
+        ):
+            from sglang.srt.layers.attention.dsa import dsa_dcp_sharded_hip
+
+            return dsa_dcp_sharded_hip.dcp_gather_request_rows(
+                torch.cat([k_bytes, s_bytes], dim=-1), seq_lens_cpu, split_index=True
+            )
         gathered = dcp_gather_request_rows(
             torch.cat([k_bytes, s_bytes], dim=-1), seq_lens_cpu
         )

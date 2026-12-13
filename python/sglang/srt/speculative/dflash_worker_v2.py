@@ -62,6 +62,7 @@ from sglang.srt.model_loader.weight_utils import get_pp_stage_load_group
 from sglang.srt.models.dflash import DFlashMLAAttention
 from sglang.srt.platforms import current_platform
 from sglang.srt.runtime_context import (
+    get_disagg,
     get_exec,
     get_memory,
     get_parallel,
@@ -634,6 +635,14 @@ class DFlashWorkerV2(BaseSpecWorker):
         # Ascend keeps selector proposal aligned with its greedy-only verify path.
         self._selector_sampling_enabled = not _is_npu
         self.lilicorr = self.draft_model.lilicorr
+        self._hc_draft_tail = (
+            os.getenv("MAGMA_HC_KIMI_DRAFT_TAIL") == "1"
+            and get_disagg().disaggregation_mode == "prefill"
+            and self.lilicorr is None
+        )
+        self._hc_tail_logged = False
+        if self._hc_draft_tail:
+            logger.info("hillclimb DFLASH draft tail enabled")
         # The sampled commit rides the selector's accept path.
         self._lilicorr_sampling_enabled = self.lilicorr is not None and (
             resolve_sampling_enabled(device_supported=self._selector_sampling_enabled)
@@ -3152,9 +3161,41 @@ class DFlashWorkerV2(BaseSpecWorker):
             device = next_token_ids.device
             # Enqueue metadata copies without waiting for the target prefill's
             # outstanding GPU work; the same stream orders their consumers.
-            ctx_lens = async_h2d(batch.extend_lens, dtype=torch.int32, device=device)
+            hidden = logits_output.hidden_states
+            lengths, prefixes = batch.extend_lens, batch.prefix_lens
+            ring = self.draft_kv_ring
+            if (
+                self._hc_draft_tail
+                and ring is not None
+                and not ring.paged
+                and max(lengths, default=0) > ring.span
+                and not torch.cuda.is_current_stream_capturing()
+            ):
+                # Earlier rows only write to the ring sink. Keep absolute positions
+                # for the live suffix and record floors from the original batch.
+                total = sum(lengths)
+                if hidden.shape[0] < total:
+                    raise ValueError("DFLASH missing target rows before ring trim")
+                parts = hidden[:total].split(lengths)
+                tails = [part[-ring.span :] for part in parts]
+                hidden = tails[0] if len(tails) == 1 else torch.cat(tails, dim=0)
+                del parts, tails
+                prefixes = [
+                    p + max(n - ring.span, 0)
+                    for p, n in zip(prefixes, lengths, strict=True)
+                ]
+                lengths = [min(n, ring.span) for n in lengths]
+                if not self._hc_tail_logged:
+                    logger.info(
+                        "hillclimb DFLASH draft tail span=%d rows=%d kept=%d",
+                        ring.span,
+                        total,
+                        sum(lengths),
+                    )
+                    self._hc_tail_logged = True
+            ctx_lens = async_h2d(lengths, dtype=torch.int32, device=device)
             draft_seq_lens = async_h2d(
-                batch.prefix_lens, dtype=torch.int32, device=device
+                prefixes, dtype=torch.int32, device=device
             )
 
             if batch.out_cache_loc is None:
@@ -3165,7 +3206,7 @@ class DFlashWorkerV2(BaseSpecWorker):
                 self.model_runner.prefill_attention_backend_str,
                 draft_seq_lens,
                 ctx_lens,
-                int(sum(batch.extend_lens)),
+                int(sum(lengths)),
             )
             if self.draft_kv_ring is not None:
                 self.draft_kv_ring.record_floors(
@@ -3183,7 +3224,7 @@ class DFlashWorkerV2(BaseSpecWorker):
                 # The draft KV goes to the slots the target prefill just wrote.
                 draft_cache_loc = self._draft_write_ids(iteration_ids)
             self._append_target_hidden_to_draft_kv_by_loc(
-                target_hidden=logits_output.hidden_states,
+                target_hidden=hidden,
                 cache_loc=draft_cache_loc,
                 swa_cache_loc=(
                     None
@@ -3196,6 +3237,7 @@ class DFlashWorkerV2(BaseSpecWorker):
                 extend_lens=ctx_lens,
             )
 
+            del hidden
             # Avoid copying large hidden-state buffers to CPU in overlap scheduling.
             logits_output.hidden_states = None
 

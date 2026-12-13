@@ -63,6 +63,9 @@ from sglang.srt.kernel_plugins.nvidia.binding import megakernel_enabled
 from sglang.srt.layers.dcp.comm import all_gather_kv_cache_for_dcp
 from sglang.srt.runtime_context import get_parallel, get_platform
 from sglang.srt.utils import print_info_once
+from sglang.srt.utils.common import get_bool_env_var
+
+_HC_INDEX_PLAN = get_bool_env_var("MAGMA_HC_KIMI_DCP_INDEX")
 
 _SIDE_STREAMS: dict[torch.device, torch.cuda.Stream] = {}
 
@@ -533,10 +536,17 @@ def dcp_gather_request_rows(
     request, the rows of positions 0..seq_len-1 (the layout of the ragged
     top-k indices).
     """
-    if get_platform().is_gfx95:
+    if get_platform().is_gfx95 or (
+        _HC_INDEX_PLAN
+        and local_rows.shape[1] == 132
+        and not torch.cuda.is_current_stream_capturing()
+    ):
         from sglang.srt.layers.attention.dsa import dsa_dcp_sharded_hip
 
-        return dsa_dcp_sharded_hip.dcp_gather_request_rows(local_rows, seq_lens_cpu)
+        gathered = dsa_dcp_sharded_hip.dcp_gather_request_rows(local_rows, seq_lens_cpu)
+        if _HC_INDEX_PLAN:
+            print_info_once(f"hillclimb DCP index gather width={gathered.shape[1]}")
+        return gathered
     return all_gather_kv_cache_for_dcp(local_rows, local_rows[:, :0], seq_lens_cpu)
 
 

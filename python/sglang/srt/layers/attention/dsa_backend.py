@@ -148,10 +148,14 @@ from sglang.srt.utils import (
     is_xpu,
     print_warning_once,
 )
+from sglang.srt.utils.common import get_bool_env_var
+from sglang.srt.utils.log_utils import print_info_once
 from sglang.srt.utils.torch_memory_saver_adapter import TorchMemorySaverAdapter
 
+_HC_KV_PLAN = get_bool_env_var("MAGMA_HC_KIMI_DCP_KV")
+
 _IS_GFX95 = is_gfx95_supported()
-if _IS_GFX95:
+if _IS_GFX95 or _HC_KV_PLAN:
     from sglang.srt.layers.attention.dsa import dsa_backend_hip
 
 if TYPE_CHECKING:
@@ -1588,10 +1592,17 @@ class DeepseekSparseAttnBackend(
     ) -> torch.Tensor:
         # DCP prefill: the batch's KV rows from all ranks, request after request
         # in position order, padded to whole pages (the ragged top-k layout)
-        if _IS_GFX95:
-            return dsa_backend_hip.dcp_gather_kv_cache(
+        if _IS_GFX95 or (
+            _HC_KV_PLAN and not torch.cuda.is_current_stream_capturing()
+        ):
+            gathered = dsa_backend_hip.dcp_gather_kv_cache(
                 self, kv_cache, forward_batch, metadata
             )
+            if _HC_KV_PLAN:
+                print_info_once(
+                    f"hillclimb DCP KV gather width={self.kv_cache_dim} page={self.physical_page_size}"
+                )
+            return gathered
         rows = kv_cache.view(torch.uint8).view(-1, self.kv_cache_dim)
         gathered = dcp_gather_request_rows(
             rows[metadata.dcp_local_kv_rows], forward_batch.seq_lens_cpu

@@ -666,6 +666,16 @@ def all_reduce_flags(
 
 def _all_reduce_polls(polls: List[int], group: dist.ProcessGroup) -> List[int]:
     """MIN-reduce poll states so no rank commits ahead of its peers."""
+    if polls and len(polls) <= 256 and envs.SGLANG_OPT_SCHEDULER_SHM_SYNC.get():
+        from sglang.srt.managers.scheduler_components.shm_tag_exchange import (
+            get_shm_exchange,
+        )
+
+        exchange = get_shm_exchange(group, "kvpoll", width=256)
+        if exchange is not None:
+            # Publish every slot each round so a wrapped tag cannot match a stale tail.
+            rows = exchange.allgather(polls + [0] * (exchange.width - len(polls)))
+            return [min(column) for column in zip(*rows)][: len(polls)]
     return all_reduce_flags(flags=polls, group=group, op=dist.ReduceOp.MIN)
 
 

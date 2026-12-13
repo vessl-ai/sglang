@@ -6,6 +6,11 @@ from typing import Optional
 
 import torch
 import triton
+import triton.language as tl
+from sglang.srt.utils.common import get_bool_env_var
+from sglang.srt.utils.log_utils import print_info_once
+
+_HC_UNPACK_KV = get_bool_env_var("MAGMA_HC_KIMI_UNPACK_KV")
 
 from sglang.kernels.ops.attention.dsa.dcp_topk_hip import (
     _candidates_to_slots_kernel,
@@ -195,13 +200,49 @@ def _as_words(rows: torch.Tensor) -> torch.Tensor:
     return rows
 
 
+
+@triton.jit
+def _hc_unpack_rows(src, mapping, out, scale, n, padded, INDEX: tl.constexpr, BLOCK: tl.constexpr):
+    rows = tl.program_id(0) * BLOCK + tl.arange(0, BLOCK)
+    real = rows < n
+    pos = tl.load(mapping + rows, mask=real, other=0)
+    if INDEX:
+        cols = tl.arange(0, 32)
+        keys = tl.load(src + pos[:, None] * 33 + cols[None, :], mask=real[:, None], other=0)
+        factors = tl.load(src + pos * 33 + 32, mask=real, other=0)
+        tl.store(out + rows[:, None] * 32 + cols[None, :], keys, mask=real[:, None])
+        tl.store(scale + rows, factors, mask=real)
+    else:
+        for start in tl.static_range(0, 144, 16):
+            cols = start + tl.arange(0, 16)
+            values = tl.load(src + pos[:, None] * 144 + cols[None, :], mask=real[:, None], other=0)
+            tl.store(out + rows[:, None] * 144 + cols[None, :], values, mask=rows[:, None] < padded)
+
+
+def _hc_unpack(gathered, recv_idx, page_size, index):
+    n = recv_idx.shape[0]
+    padded = n + (-n % page_size)
+    assert gathered.shape[1] == (132 if index else 576)
+    out = gathered.new_empty((padded, 128 if index else 576))
+    scale = gathered.new_empty((n, 4)) if index else None
+    if n:
+        block = 32 if index else 8
+        _hc_unpack_rows[(triton.cdiv(n if index else padded, block),)](
+            gathered.view(torch.int32), recv_idx, out.view(torch.int32),
+            scale.view(torch.int32) if index else None, n, padded, index, block,
+            num_warps=4,
+        )
+    return (out, scale) if index else out
+
+
 def dcp_gather_request_rows(
     local_rows: torch.Tensor,
     seq_lens_cpu: torch.Tensor,
     *,
     row_ids: Optional[torch.Tensor] = None,
     page_size: int = 1,
-) -> torch.Tensor:
+    split_index: bool = False,
+) -> torch.Tensor | tuple[torch.Tensor, torch.Tensor]:
     """Prefill: every request's cache rows from all ranks, in position order.
 
     ``local_rows``: [sum of this rank's shares, W] uint8, request by request
@@ -223,6 +264,10 @@ def dcp_gather_request_rows(
         send = _as_words(local_rows).index_select(0, src).view(torch.uint8)
     gathered = local_rows.new_empty((parallel.dcp_size * num_slots, width))
     parallel.dcp_group.all_gather_into_tensor(gathered, send.view(torch.uint8))
+    if split_index or (_HC_UNPACK_KV and width == 576 and page_size == 64
+                       and not torch.cuda.is_current_stream_capturing()):
+        print_info_once(f"hillclimb DCP unpack width={width}")
+        return _hc_unpack(gathered, recv_idx, page_size, split_index)
     num_rows = recv_idx.shape[0]
     out = local_rows.new_empty((num_rows + (-num_rows % page_size), width))
     torch.index_select(_as_words(gathered), 0, recv_idx, out=_as_words(out)[:num_rows])
