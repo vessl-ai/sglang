@@ -3,6 +3,7 @@ is described in ``jit/csrc/dsa/dcp_topk_merge.cuh``."""
 
 from __future__ import annotations
 
+import os
 from typing import TYPE_CHECKING
 
 import torch
@@ -16,10 +17,16 @@ if TYPE_CHECKING:
 @cache_once
 def _jit_dcp_topk_merge_module(num_ranks: int, topk: int, cand_k: int) -> Module:
     args = make_cpp_args(num_ranks, topk, cand_k)
+    name = "dcp_topk_merge"
+    source = "dsa/dcp_topk_merge.cuh"
+    if (num_ranks, topk, cand_k) == (8, 2048, 384) and os.environ.get("MAGMA_HC_KIMI_MERGE_PREFIX") == "1":
+        name = "kimi_merge_2ae6d0e3f541"
+        source = "dsa/kimi_merge_2ae6d0e3f541.cuh"
+        print("hillclimb Kimi DCP merge prefix 2ae6d0e3f541 enabled", flush=True)
     return load_jit(
-        "dcp_topk_merge",
+        name,
         *args,
-        cuda_files=["dsa/dcp_topk_merge.cuh"],
+        cuda_files=[source],
         cuda_wrappers=[("dcp_topk_merge", f"DcpTopKMergeKernel<{args}>::run")],
     )
 

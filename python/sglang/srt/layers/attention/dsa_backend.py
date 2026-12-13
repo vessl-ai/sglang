@@ -1,6 +1,7 @@
 from __future__ import annotations
 
 import logging
+import os
 from dataclasses import dataclass
 from typing import (
     TYPE_CHECKING,
@@ -187,6 +188,7 @@ def prepare_kv_for_attention(
     )
 
 
+_HC_Q_CAST = os.getenv("MAGMA_HC_KIMI_Q_CAST") == "1"
 _is_cuda = is_cuda()
 _is_hip = is_hip()
 _is_xpu = is_xpu()
@@ -4949,7 +4951,20 @@ class DeepseekSparseAttnBackend(
             and cos_sin_cache is None
             and q_rope is not None
         )
-        if q_prebuilt:
+        if (
+            _HC_Q_CAST
+            and dcp_partial
+            and forward_batch.forward_mode.is_target_verify()
+            and use_prims_ts
+            and not save_kv_cache
+            and q_rope is None
+            and q.dtype == torch.float8_e4m3fn
+        ):
+            # Kimi verify already stored KV and prepared the full FP8 query.
+            assert cos_sin_cache is None and q.shape[1:] == (96, 576)
+            q_all = q
+            q_prebuilt = True
+        elif q_prebuilt:
             # The pool casts k on write, the same values as casting it here.
             q_all = self._trtllm_q_fp8(
                 q, q_rope, layer.tp_q_head_num, pad_heads=not use_prims_ts

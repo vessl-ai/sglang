@@ -1,12 +1,16 @@
 from __future__ import annotations
 
 import logging
+import os
 from dataclasses import dataclass
 from typing import TYPE_CHECKING, Optional
 
 import torch
 
-from sglang.kernels.ops.attention.mla_qk_prep import absorbed_bmm_concat_cast_q_fp8
+from sglang.kernels.ops.attention.mla_qk_prep import (
+    absorbed_bmm_concat_cast_q_fp8,
+    concat_and_cast_q_fp8_heads,
+)
 from sglang.kernels.ops.quantization.fp8_kernel import (
     per_tensor_quant_mla_fp8,
     per_token_group_quant_mla_deep_gemm_masked_fp8,
@@ -68,6 +72,8 @@ from sglang.srt.state_capturer.indexer_topk import (
 from sglang.srt.utils import BumpAllocator
 
 logger = logging.getLogger(__name__)
+_HC_DRAFT_PAD = os.getenv("MAGMA_HC_KIMI_DRAFT_PAD") == "1"
+_HC_Q_CAST = os.getenv("MAGMA_HC_KIMI_Q_CAST") == "1"
 _SGLANG_EXPERIMENTAL_LORA_OPTI = envs.SGLANG_EXPERIMENTAL_LORA_OPTI.get()
 _ENABLE_DSA_Q8KV8_BORN_FP8_Q = envs.SGLANG_ENABLE_DSA_Q8KV8_BORN_FP8_Q.get()
 _ENABLE_DSA_Q8KV8_QPREP_OVERLAP = envs.SGLANG_ENABLE_DSA_Q8KV8_QPREP_OVERLAP.get()
@@ -588,6 +594,26 @@ class DeepseekMLAForwardMixin:
                                     k_pe,
                                 )
                                 self._kv_cache_saved_early = True
+                                if (
+                                    _HC_Q_CAST
+                                    and q_replicate_active
+                                    and forward_batch.forward_mode.is_target_verify()
+                                    and get_exec().kernel.dsa_decode_backend == "prims_ts"
+                                    and q_nope_out_alt.shape[1:] == (96, 512)
+                                    and q_pe.shape[1:] == (96, 64)
+                                ):
+                                    # Full-head Q is ready here. The existing stream
+                                    # join orders the packed Q before sparse attention.
+                                    packed = q_nope_out_alt.new_empty(
+                                        (q.shape[0], 96, 576), dtype=torch.float8_e4m3fn
+                                    )
+                                    q_nope_out_alt = concat_and_cast_q_fp8_heads(
+                                        packed, q_nope_out_alt, q_pe
+                                    )
+                                    q_pe = None
+                                    if not getattr(self, "_hc_q_cast_logged", False):
+                                        logger.info("hillclimb Kimi Q cast on alt stream enabled")
+                                        self._hc_q_cast_logged = True
                 else:
                     # Issued after the indexer so the join stays on the main lane at graph replay.
                     with torch.cuda.stream(self.alt_stream):
@@ -1077,7 +1103,16 @@ class DeepseekMLAForwardMixin:
                         )
                     else:
                         # A2A exchange of head partials + LSE, then local Triton combine.
-                        if not (self.use_dsa and dsa_shards_index_k()):
+                        strided_draft = (
+                            _HC_DRAFT_PAD
+                            and dcp_comm_backend == "fi_a2a"
+                            and not self.use_dsa
+                            and attn_output.dtype == torch.bfloat16
+                            and attn_output.shape[1:] == (96, 512)
+                            and attn_output.stride() == (128 * 512, 512, 1)
+                            and attn_output.storage_offset() % 2 == 0
+                        )
+                        if not (strided_draft or (self.use_dsa and dsa_shards_index_k())):
                             # K3.1's DSA partials are strided views the pack reads as is
                             attn_output = attn_output.contiguous()
                             lse = lse.contiguous()

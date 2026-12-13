@@ -7,6 +7,7 @@
 #   - Full-rank KDA gate (use_full_rank_gate)
 
 import logging
+import os
 import re
 from array import array
 from collections.abc import Iterable
@@ -601,6 +602,41 @@ def _shared_experts_tp_size() -> Optional[int]:
 
 def _replicates_shared_experts() -> bool:
     return _uses_ep_a2a() and _shared_experts_tp_size() in (None, 1)
+
+
+def _hc_layout(weights, config, path):
+    import hashlib
+    import struct
+
+    if (config.num_experts, config.num_expert_group, config.topk_group, config.num_hidden_layers) != (896, 1, 1, 93):
+        raise ValueError("Unexpected Kimi expert layout")
+    with open(path, "rb") as source:
+        raw = source.read()
+    if hashlib.sha256(raw).hexdigest() != "d76bef931fee0154fcae99d696dea1732f09b04021dbfc1e5640f52269cf475a":
+        raise ValueError("Unexpected Kimi expert map")
+    # Each table swaps pairs, so the same map converts checkpoint IDs to
+    # destination IDs and selects source rows for the gate and its bias.
+    tables = dict(enumerate(struct.iter_unpack("<896H", raw), 1))
+    expert = re.compile(r"^model\.layers\.(\d+)\.mlp\.experts\.(\d+)\.")
+    gate = re.compile(r"^model\.layers\.(\d+)\.mlp\.gate\.(weight|e_score_correction_bias)$")
+    tensors = gates = 0
+    for item in weights:
+        name, weight = item[:2]
+        match = expert.match(name)
+        if match:
+            target = tables[int(match[1])][int(match[2])]
+            name = name[:match.start(2)] + str(target) + name[match.end(2):]
+            tensors += 1
+            yield (name, weight, *item[2:])
+        elif match := gate.match(name):
+            order = torch.tensor(tables[int(match[1])], device=weight.device, dtype=torch.long)
+            gates += 1
+            yield (name, weight.index_select(0, order), *item[2:])
+        else:
+            yield item
+    if (tensors, gates) != (92 * 896 * 6, 92 * 2):
+        raise ValueError(f"Incomplete Kimi layout: {tensors} expert tensors, {gates} gate tensors")
+    logger.info("hillclimb Kimi expert layout d76bef931fee loaded 494592 expert and 184 gate tensors")
 
 
 class KimiK3MoE(nn.Module):
@@ -2947,6 +2983,9 @@ class KimiK3MLAAttention(DeepseekV2AttentionMLA):
             self._gate_bs_limit = (
                 _k3_side_stream_max_tokens() if self._gate_alt_stream is not None else 0
             )
+            if self._gate_bs_limit == 288 and os.getenv("MAGMA_HC_KIMI_MLA_GATE_SIDE") == "1":
+                self._gate_bs_limit = 576
+                logger.info("hillclimb Kimi MLA gate side stream enabled through 576 rows")
             self._pre_o_proj_out: Optional[torch.Tensor] = None
             self._return_pre_o_proj = False
             _orig_o_proj_forward = self.o_proj.forward
@@ -4000,6 +4039,8 @@ class KimiK3LinearForCausalLM(nn.Module):
         )
 
     def load_weights(self, weights: Iterable[tuple[str, torch.Tensor]]):
+        if path := os.environ.get("MAGMA_HC_KIMI_LAYOUT"):
+            weights = _hc_layout(weights, self.config, path)
         params_dict = dict(self.named_parameters())
         loaded_params: set[str] = set()
         use_full_rank_gate = bool(

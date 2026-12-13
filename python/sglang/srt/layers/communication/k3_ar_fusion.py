@@ -18,6 +18,7 @@ as the attn-res prefix sum) or ``None``.
 from __future__ import annotations
 
 import logging
+import os
 from typing import TYPE_CHECKING, List, Literal, NamedTuple, Optional, overload
 
 import torch
@@ -63,6 +64,7 @@ _PULL_ROWS_PER_GROUP = 2
 _PULL_SMALL_MAX_BYTES = 672 * 1024
 _PULL_SMALL_NUM_BLOCKS = 8
 _PULL_LARGE_NUM_BLOCKS = 24
+_hc_norm_grid = {408: 28, 414: 28, 432: 32, 444: 32, 480: 32, 492: 32, 510: 32}
 # Side-stream pull: few CTAs so the routed GEMMs it overlaps keep their SMs.
 # Measured on GB300 x8 at K3 widths (alone, not under overlap).
 _LOW_SM_PULL_BLOCKS = 4
@@ -302,6 +304,9 @@ def try_symm_buffer(
     return symm_buffer(name, rows, width, dtype)
 
 
+_hc_pull_grid = {360: 12, 384: 12, 408: 12, 414: 12, 444: 12, 492: 12, 510: 12}
+
+
 def all_reduce(
     x: torch.Tensor,
     residual: Optional[torch.Tensor] = None,
@@ -320,7 +325,11 @@ def all_reduce(
             x,
             get_mc_ptr(x),
             residual=residual,
-            num_blocks_hint=0,
+            num_blocks_hint=(
+                _hc_pull_grid.get(x.shape[0], 0)
+                if residual is not None and state.world_size == 8 and x.shape[1] == 7168
+                else 0
+            ),
             num_unroll=4,
         )
     return x
@@ -374,6 +383,19 @@ def _k3_push_all_reduce(
     )
 
 
+@cache_once
+def _hc_rotate_module():
+    args = nvlink_comm.make_cpp_args(torch.bfloat16, nvlink_comm.is_arch_support_pdl())
+    return nvlink_comm.load_jit(
+        "nvlink_rotate_a1d7d19c5f67", *args, "unroll4",
+        cuda_files=["distributed/hc_rotate_a1d7d19c5f67.cuh"],
+        cuda_wrappers=[
+            (name, f"NVLinkComm<{args}>::{name}_pull<4>")
+            for name in nvlink_comm._PRIMITIVES
+        ],
+    )
+
+
 @register_custom_op(op_name="k3_pull_all_reduce", mutates_args=["x"])
 def _k3_pull_all_reduce(
     world_size: int,
@@ -384,6 +406,13 @@ def _k3_pull_all_reduce(
     num_unroll: int,
 ) -> None:
     rows = _rows(x)
+    if num_blocks_hint == 12:
+        assert world_size == 8 and num_unroll == 4 and residual is not None
+        assert x.dtype == torch.bfloat16 and x.shape[1] == 7168
+        _hc_rotate_module().all_reduce(
+            kimi_k3_comm.get_comm(world_size), rows, rows, _rows(residual), x_mc, x_mc, 12
+        )
+        return
     nvlink_comm.all_reduce_pull(
         kimi_k3_comm.get_comm(world_size),
         rows,
@@ -424,6 +453,8 @@ def all_reduce_norm_prefix(
         if nbytes <= _PULL_SMALL_MAX_BYTES
         else _PULL_LARGE_NUM_BLOCKS
     )
+    if state.world_size == 8 and x.shape == (num_tokens, NORM_DIM):
+        num_blocks = _hc_norm_grid.get(num_tokens, num_blocks)
     _k3_pull_all_reduce_norm_prefix(
         world_size=state.world_size,
         x=x,
@@ -488,6 +519,9 @@ def moe_finalize_all_reduce_norm_fits(num_tokens: int) -> bool:
 # Largest batch where the sharded up_proj tail beats the replicated GEMM + add3,
 # measured on GB300 TP8 (the only TP size KimiK3MoE runs the tail at).
 _SHARDED_UP_MAX_TOKENS = 256
+if os.getenv("MAGMA_HC_KIMI_UP_SLICE") == "1":
+    _SHARDED_UP_MAX_TOKENS = 576
+    logger.info("hillclimb Kimi sharded up projection through 576 rows")
 
 
 def gemm_ag_up_fits(num_tokens: int) -> bool:

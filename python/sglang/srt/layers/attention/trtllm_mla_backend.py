@@ -5,12 +5,14 @@ Support attention backend for TRTLLM MLA kernels from flashinfer.
 from __future__ import annotations
 
 import logging
+import os
 import math
 from dataclasses import dataclass
 from typing import TYPE_CHECKING, Optional, Union
 
 import torch
 import triton
+import triton.language as tl
 
 from sglang.kernels.ops.attention.dcp_kernels import create_mla_kv_page_table_for_dcp
 from sglang.kernels.ops.attention.fixup_zero_kv import (
@@ -114,6 +116,27 @@ def _multi_ctas_kv_counter_bytes(
     return flashinfer.utils.get_trtllm_gen_multi_ctas_kv_counter_bytes(
         batch_size, num_q_heads, sm_count
     )
+
+
+_HC_DRAFT_PAD = os.getenv("MAGMA_HC_KIMI_DRAFT_PAD") == "1"
+
+
+@triton.jit
+def _hc_pad_q_kernel(src, dst, BLOCK: tl.constexpr):
+    # Each request row holds 96 heads of 576 bytes. Write all 128 heads.
+    row = tl.program_id(0)
+    offset = tl.program_id(1) * BLOCK + tl.arange(0, BLOCK)
+    data = tl.load(src + row * 13824 + offset, mask=offset < 13824, other=0)
+    tl.store(dst + row * 18432 + offset, data)
+
+
+def _hc_pad_q(query):
+    rows = query.shape[0]
+    padded = query.new_empty((rows, 1, 128, 576))
+    _hc_pad_q_kernel[(rows, 18)](
+        query.view(torch.int32), padded.view(torch.int32), BLOCK=1024
+    )
+    return padded
 
 
 def trtllm_padded_heads(num_heads: int) -> int:
@@ -355,6 +378,8 @@ class TRTLLMMLABackend(FlashInferMLAAttnBackend):
         self._verify_mask = None
         # Tree-mask scratch is fetched from the target backend only.
         self.is_draft_runner = model_runner.is_draft_worker
+        if _HC_DRAFT_PAD and self.is_draft_runner:
+            logger.info("hillclimb Kimi draft MLA padding enabled")
         self._draft_kv_ring = None
 
         # Fused KV-scatter + q-concat on the decode dense-loc path (one launch
@@ -1536,7 +1561,24 @@ class TRTLLMMLABackend(FlashInferMLAAttnBackend):
         indices, counts = self._window_sparse_indices(layer, forward_batch)
         kernel_heads = trtllm_padded_heads(heads)
         query = q.reshape(rows, 1, heads, head_dim)
-        if kernel_heads != heads:
+        strided_draft = (
+            _HC_DRAFT_PAD
+            and self.is_draft_runner
+            and get_parallel().dcp_enabled
+            and get_parallel().dcp_comm_backend == "fi_a2a"
+            and heads == 96
+            and kernel_heads == 128
+            and head_dim == 576
+            and rows > 0
+        )
+        if (
+            strided_draft
+            and query.dtype == torch.float8_e4m3fn
+            and query.is_contiguous()
+            and query.storage_offset() % 4 == 0
+        ):
+            query = _hc_pad_q(query)
+        elif kernel_heads != heads:
             padded = query.new_zeros((rows, 1, kernel_heads, head_dim))
             padded[:, :, :heads].copy_(query)
             query = padded
@@ -1564,6 +1606,8 @@ class TRTLLMMLABackend(FlashInferMLAAttnBackend):
         # trtllm-gen returns a base-2 LSE; -inf rows (no owned key) stay -inf.
         if is_mla_dcp_lse_base_on_e(self.decode_attention_backend_str):
             lse = lse * math.log(2.0)
+        if strided_draft:
+            return out.flatten(1), lse.contiguous()
         return out.contiguous().flatten(1), lse.contiguous()
 
     def forward_extend(

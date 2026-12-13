@@ -53,6 +53,38 @@ def _jit_module(world_size: int) -> Module:
     )
 
 
+_hc_dual = True
+
+
+@cache_once
+def _dual_module(world_size: int) -> Module:
+    args = make_cpp_args(K, N, world_size, GEMV_MAX_TOKENS, is_arch_support_pdl())
+    cls = f"GEMMAGKernel<{args}>"
+    return load_jit(
+        "kimi_k3_dual_f9e3dcc852a9",
+        *args,
+        cuda_files=["kimi_k3/comm/hc_dual.cuh"],
+        cuda_wrappers=[("run", f"{cls}::run"), ("gather", f"{cls}::gather")],
+        extra_cuda_cflags=["-O3"],
+    )
+
+
+_hc_triple = True
+
+
+@cache_once
+def _triple_module(world_size: int) -> Module:
+    args = make_cpp_args(K, N, world_size, GEMV_MAX_TOKENS, is_arch_support_pdl())
+    cls = f"GEMMAGKernel<{args}>"
+    return load_jit(
+        "kimi_k3_triple_0320cd5eebf6",
+        *args,
+        cuda_files=["kimi_k3/comm/hc_triple.cuh"],
+        cuda_wrappers=[("run", f"{cls}::run"), ("gather", f"{cls}::gather")],
+        extra_cuda_cflags=["-O3"],
+    )
+
+
 @register_custom_op(mutates_args=["out"])
 def _gemm_ag_op(
     world_size: int,
@@ -73,7 +105,12 @@ def _gather_add3_op(
     c: Optional[torch.Tensor],
     out: torch.Tensor,
 ) -> None:
-    _jit_module(world_size).gather(get_comm(world_size), local, b, c, out)
+    module = _dual_module if _hc_dual and world_size == 8 and local.shape[0] in (288, 576) else _jit_module
+    if world_size == 8 and local.shape[0] in (360, 384, 408, 432, 480, 492):
+        module = _triple_module
+    if _hc_triple and world_size == 8 and local.shape[0] in (414, 444, 510, 552):
+        module = _triple_module
+    module(world_size).gather(get_comm(world_size), local, b, c, out)
 
 
 def gemm_ag_up_proj(

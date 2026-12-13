@@ -20,6 +20,8 @@ Consolidated from the two merged DCP implementations:
   - _correct_attn_cp_out_kernel / correct_attn_out / CPTritonContext  (PR #14194)
 """
 
+import logging
+import os
 from typing import Optional, Tuple
 
 import torch
@@ -811,10 +813,16 @@ class DcpDirectAllToAll:
 
     def __init__(self, group):
         self.group = group
-        self.enabled = (
-            group.world_size == 8
-            and torch.cuda.get_device_name(group.device) == "NVIDIA B300 SXM6 AC"
-        )
+        device = torch.cuda.get_device_name(group.device) if group.world_size == 8 else None
+        self._draft_rows = frozenset()
+        if device == "NVIDIA B300 SXM6 PC":
+            sizes = os.getenv("MAGMA_HC_KIMI_DIRECT_ROWS", "")
+            if sizes:
+                self._draft_rows = frozenset(map(int, sizes.split(",")))
+                logging.getLogger(__name__).info(
+                    "hillclimb Kimi draft direct exchange enabled for rows %s", sizes
+                )
+        self.enabled = device == "NVIDIA B300 SXM6 AC" or bool(self._draft_rows)
         self.buffers = {}
 
     def __call__(self, output: torch.Tensor, lse: torch.Tensor):
@@ -824,6 +832,7 @@ class DcpDirectAllToAll:
             and output.ndim == 3
             and output.shape[1] == 96
             and output.shape[2] in (128, 512)
+            and (not self._draft_rows or output.shape[2] == 512)
             and output.stride(2) == 1
             and output.stride(0) % 2 == 0
             and output.stride(1) % 2 == 0
@@ -856,7 +865,10 @@ class DcpDirectAllToAll:
             storage = self.buffers[dim] = (buffer, handle, peers)
         buffer, handle, peers = storage
         rows = output.shape[0]
-        if rows < 512:
+        if self._draft_rows:
+            if rows not in self._draft_rows:
+                return None
+        elif rows < 512:
             return None
         words = output.view(torch.int32)
         _dcp_pack_exchange_kernel[(128,)](

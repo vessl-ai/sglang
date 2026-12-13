@@ -8,6 +8,7 @@ pack + all-to-all + combine sequence. See ``csrc/dsa/dcp_push_combine.cuh``.
 
 from __future__ import annotations
 
+import os
 from typing import TYPE_CHECKING, Callable
 
 import torch
@@ -32,12 +33,16 @@ SLOT_BYTES_PER_ROW = HEAD_DIM * 2 + 16
 
 
 @cache_once
-def _jit_module(world_size: int) -> Module:
+def _jit_module(world_size: int, large: bool = False) -> Module:
     args = make_cpp_args(world_size, is_arch_support_pdl())
+    name = "dcp_push_combine"
+    if large and world_size == 8 and os.getenv("MAGMA_HC_KIMI_PUSH_WIDTH") == "768":
+        name = "kimi_push_58aab97faa2a"
+        print("hillclimb Kimi push 768 enabled", flush=True)
     return load_jit(
-        "dcp_push_combine",
+        name,
         *args,
-        cuda_files=["dsa/dcp_push_combine.cuh"],
+        cuda_files=[f"dsa/{name}.cuh"],
         cuda_wrappers=[("run", f"DcpPushCombineKernel<{args}>::run")],
         extra_cuda_cflags=["-O3"],
     )
@@ -65,7 +70,9 @@ def _push_combine_op(
     out: torch.Tensor,
     lse_base_e: bool,
 ) -> None:
-    _jit_module(world_size).run(_COMMS.get(world_size), v, lse, out, lse_base_e)
+    large = v.shape[1] == 96 and v.shape[0] in (576, 564, 552, 540, 528, 516, 510, 504, 492, 480, 468, 456, 444, 432, 420, 414, 408, 396, 384, 372, 360, 348, 336, 324, 312, 300)
+    module = _jit_module(world_size, large)
+    module.run(_COMMS.get(world_size), v, lse, out, lse_base_e)
 
 
 def dcp_push_combine(

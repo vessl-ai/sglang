@@ -32,12 +32,17 @@ Linear chain only (dspark γ chain, topk<=1).
 
 from __future__ import annotations
 
+import os
+
 import torch
 import triton
 import triton.language as tl
 
 # Measured on GB300 (K=V=128); any BV keeps the fold bit-identical, re-tune freely.
 KDA_FOLD_BLOCK_V = 8
+_GROUP_HEADS = os.environ.get("MAGMA_HC_KIMI_FOLD_HEADS") == "1"
+if _GROUP_HEADS:
+    print("hillclimb Kimi adjacent fold heads enabled", flush=True)
 
 
 @triton.jit
@@ -78,12 +83,15 @@ def kda_replayssm_exact_fold_kernel(
     ring_indices,
     stride_ring: tl.constexpr,
     SEPARATE_RING_INDEX: tl.constexpr,
+    GROUP_HEADS: tl.constexpr = False,
 ):
-    i_v = tl.program_id(0)
+    if GROUP_HEADS:
+        i_v = tl.program_id(0) % (V // BV)
+        i_hvl = tl.program_id(2) * HV + tl.program_id(0) // (V // BV)
+    else:
+        i_v = tl.program_id(0)
+        i_hvl = tl.program_id(2)
     i_n = tl.program_id(1)
-    # program_id(2) packs (layer, v-head): layer-major so a single launch folds
-    # all KDA layers. num_layers=1 launches (per-layer entry) keep i_layer == 0.
-    i_hvl = tl.program_id(2)
     # int64: layer stride * i_layer overflows int32 at K3 scale (69 layers x
     # ~34M-element per-layer stride > 2^31).
     i_layer = (i_hvl // HV).to(tl.int64)
@@ -290,7 +298,10 @@ def commit_kda_replayssm_spec_all_layers(
     B = ssm_state_indices.shape[0]
     BK = triton.next_power_of_2(K)
     BV = min(triton.next_power_of_2(V), KDA_FOLD_BLOCK_V)
+    group_heads = _GROUP_HEADS and V == 128 and BV == 8 and HV == 12 and num_layers == 69
     grid = (triton.cdiv(V, BV), B, HV * num_layers)
+    if group_heads:
+        grid = (triton.cdiv(V, BV) * HV, B, num_layers)
     has_track = mamba_track_indices is not None and mamba_steps_to_track is not None
     if has_track:
         track_idx_t = mamba_track_indices
@@ -339,6 +350,7 @@ def commit_kda_replayssm_spec_all_layers(
         ring_indices=ssm_state_indices if ring_indices is None else ring_indices,
         stride_ring=0 if ring_indices is None else ring_indices.stride(0),
         SEPARATE_RING_INDEX=ring_indices is not None,
+        GROUP_HEADS=group_heads,
         num_warps=1,
         num_stages=3,
     )
