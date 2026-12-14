@@ -307,3 +307,64 @@ def router_gemm_bf16x3_cublas(x: torch.Tensor, w: torch.Tensor) -> torch.Tensor:
     n = w.shape[0]
     w3 = split_fp32_to_bf16x3(w)
     return torch.mm(x, w3.t(), out_dtype=torch.float32).view(-1, 3, n).sum(dim=1)
+
+
+@triton.jit
+def _bf16x3_ksplit_reduce_kernel(
+    partials_ptr,  # [SPLIT_K, M, 3, N] fp32, contiguous
+    out_ptr,  # [M, N] fp32
+    mn,
+    n,
+    SPLIT_K: tl.constexpr,
+    BLOCK: tl.constexpr,
+):
+    offs = tl.program_id(0) * BLOCK + tl.arange(0, BLOCK)
+    mask = offs < mn
+    base = (offs // n) * (3 * n) + offs % n
+    big = tl.zeros((BLOCK,), tl.float32)
+    small = tl.zeros((BLOCK,), tl.float32)
+    for s in tl.static_range(SPLIT_K):
+        p = partials_ptr + s * 3 * mn + base
+        big += tl.load(p, mask=mask, other=0.0)
+        small += tl.load(p + n, mask=mask, other=0.0)
+        small += tl.load(p + 2 * n, mask=mask, other=0.0)
+    tl.store(out_ptr + offs, big + small, mask=mask)
+
+
+def sum_bf16x3_partials(partials: torch.Tensor) -> torch.Tensor:
+    """[S, M, 3N] fp32 partial logits (hi, mid, lo blocks per K slice) -> [M, N]."""
+    split_k, m, n3 = partials.shape
+    out = torch.empty(m, n3 // 3, device=partials.device, dtype=torch.float32)
+    # Small blocks: decode-sized M still spreads the reduction over the SMs.
+    block = 128
+    _bf16x3_ksplit_reduce_kernel[(triton.cdiv(out.numel(), block),)](
+        partials,
+        out,
+        out.numel(),
+        n3 // 3,
+        SPLIT_K=split_k,
+        BLOCK=block,
+        num_warps=4,
+    )
+    return out
+
+
+def router_gemm_bf16x3_ksplit(
+    x: torch.Tensor, w_bf16x3: torch.Tensor, split_k: int
+) -> torch.Tensor:
+    """[M, K] bf16 x [N, K] fp32 router logits from the gate's [3N, K] bf16
+    hi/mid/lo split (split_fp32_to_bf16x3), on BF16 tensor cores.
+
+    Tensor cores accumulate a long K chain with less than FP32 accuracy, so K runs
+    as split_k independent slices summed in FP32; 8 slices of K = 6144 match the
+    max error of an FP32 cuBLAS GEMM.
+    """
+    m, k = x.shape
+    n3 = w_bf16x3.shape[0]
+    kc = k // split_k
+    partials = torch.bmm(
+        x.view(m, split_k, kc).transpose(0, 1),
+        w_bf16x3.view(n3, split_k, kc).permute(1, 2, 0),
+        out_dtype=torch.float32,
+    )
+    return sum_bf16x3_partials(partials)
