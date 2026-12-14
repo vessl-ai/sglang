@@ -1,5 +1,6 @@
 import json
 import logging
+import os
 import re
 from typing import Any, Dict, List, Optional, Tuple
 
@@ -25,6 +26,21 @@ CONTAINER_TYPES = {"object", "array"}
 # Exact-case only; "none"/"nil" are valid string enum values, never null-coerced.
 NULL_STRINGS = {"null", "Null", "NULL"}
 UNTYPED_LITERALS = {"true": True, "false": False, "null": None}
+
+# Off by default. On, a streamed complex parameter whose body fails to parse is
+# emitted as its raw text instead of raising out of the stream.
+STREAM_PARSE_FALLBACK_ENV = "SGLANG_MINIMAX_M3_STREAM_PARSE_FALLBACK"
+STREAM_PARSE_FALLBACK_BODY_CHARS = 1000
+
+
+def _stream_parse_fallback_enabled() -> bool:
+    return os.environ.get(STREAM_PARSE_FALLBACK_ENV) == "1"
+
+
+# WARNING, not INFO: this module is imported before the server configures
+# logging, and INFO is dropped at that point.
+if _stream_parse_fallback_enabled():
+    logger.warning("minimax_m3 tool-call parser: nested parse fallback on")
 
 
 class MinimaxM3Detector(BaseFormatDetector):
@@ -315,9 +331,27 @@ class MinimaxM3Detector(BaseFormatDetector):
             return False
 
         self._current_param_buffer += self._buffer[:end]
-        value = self._parse_parameter(
-            self._current_param_buffer, self._current_param_schema
-        )
+        try:
+            value = self._parse_parameter(
+                self._current_param_buffer, self._current_param_schema
+            )
+        except Exception as exc:
+            if not _stream_parse_fallback_enabled():
+                raise
+            # The "name": prefix is already streamed, so the value must still
+            # be emitted for the call's arguments to close as JSON.
+            body = self._current_param_buffer
+            logger.warning(
+                "minimax_m3 nested parse fallback: tool=%s param=%s error=%s: %s body=%s",
+                self._current_function_name,
+                self._current_param_name,
+                type(exc).__name__,
+                exc,
+                body[:STREAM_PARSE_FALLBACK_BODY_CHARS]
+                .replace("\r", "\\r")
+                .replace("\n", "\\n"),
+            )
+            value = body
         self._append_stream_call(calls, json.dumps(value, ensure_ascii=False))
         self._buffer = self._buffer[end + len(end_token) :]
         self._clear_current_param()
