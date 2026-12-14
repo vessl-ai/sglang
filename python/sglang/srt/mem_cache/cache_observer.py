@@ -24,6 +24,21 @@ Per request (``kind=req``):
 On decode the line carries finish (stop/length/abort), output length and
 whether the output holds the tool-call token; join with prefill by ``room``.
 
+L3 prefetch timing (``pf``): queue_s is the time the operation waited for
+the prefetch IO thread (from its enqueue after the host allocation), read_s
+the IO thread's time on it (to now when it was retired before the IO ended,
+io_done false), first_batch_s the time to its first KV batch, t_io the wall
+clock of those points, admit_wait_s the time since the first blocked
+admission poll and budget_s the deadline budget; with the IO-clock deadline,
+cut ("io" or "cap") and extensions. host_cap on the request line: how often
+the L3 hit could not get host memory (the prefetch was dropped for a later
+retry) and the seconds from the first such drop to the next enqueue or the
+admission. Summary: io_queue (operations already queued for the IO thread
+at each enqueue: mean and max, overall and since the last summary),
+host_cap (drops, tokens, seconds), backup_ack_s (L3 write enqueue to ack
+drained by the scheduler, p50/p90/p99/max over writes acked since the last
+summary) and pf_io (sums of queue_s and read_s).
+
 Host eviction (summary ``evict``): for every node whose host KV is freed,
 size (tokens), age (s since its pages reached DRAM), idle (s since their last
 DRAM -> GPU load or arrival) and host_loads (DRAM -> GPU loads), as log2
@@ -119,6 +134,19 @@ class CacheObserver:
         # rid -> its L3 prefetch outcome, until the request is released.
         self._pending_pf: "OrderedDict[str, dict]" = OrderedDict()
         self.prefetch_stats_fn = None
+        # IO queue length seen at each enqueue: overall and since the last
+        # summary ([n, sum, max]).
+        self.io_queue = [0, 0, 0]
+        self.io_queue_win = [0, 0, 0]
+        # rid -> host-capacity drops of its L3 hit: count, seconds, open since.
+        self._host_cap: "OrderedDict[str, dict]" = OrderedDict()
+        self.host_cap = {"defers": 0, "tokens": 0, "s": 0.0, "max_s": 0.0}
+        # L3 write (backup) operation id -> enqueue time; acked latencies
+        # since the last summary.
+        self._backup_t: "OrderedDict[int, float]" = OrderedDict()
+        self.backup_lat: list[float] = []
+        self.backup_acked = 0
+        self.pf_io = {"n": 0, "queue_s": 0.0, "read_s": 0.0}
 
     # ---- setup ----
 
@@ -263,15 +291,122 @@ class CacheObserver:
         self.counters["admitted"] += 1
         if prev is not None:
             self.counters["prev_found"] += 1
+        self._close_host_cap(req.rid, time.perf_counter())
 
     @_never_raises
     def on_prefetch(self, rid: str, info: dict) -> None:
         if not self.enabled:
             return
         self.counters["pf_" + info.get("outcome", "unknown")] += 1
+        self.note_prefetch_io(info)
         self._pending_pf[rid] = info
         if len(self._pending_pf) > 100_000:
             self._pending_pf.popitem(last=False)
+
+    # ---- L3 prefetch IO queue, host capacity, backup latency ----
+
+    @_never_raises
+    def on_io_enqueue(self, rid: str, queued: int) -> None:
+        """A prefetch got its host memory and joined the IO queue, behind
+        ``queued`` operations."""
+        for acc in (self.io_queue, self.io_queue_win):
+            acc[0] += 1
+            acc[1] += int(queued)
+            acc[2] = max(acc[2], int(queued))
+        self._close_host_cap(rid, time.perf_counter())
+
+    @_never_raises
+    def on_host_capacity_defer(self, rid: str, tokens: int) -> None:
+        now = time.perf_counter()
+        entry = self._host_cap.get(rid)
+        if entry is None:
+            entry = self._host_cap[rid] = {"n": 0, "s": 0.0, "open": None}
+            while len(self._host_cap) > _LEAF_INDEX_CAP:
+                self._host_cap.popitem(last=False)
+        entry["n"] += 1
+        if entry["open"] is None:
+            entry["open"] = now
+        self.host_cap["defers"] += 1
+        self.host_cap["tokens"] += int(tokens)
+
+    def _close_host_cap(self, rid: str, now: float) -> None:
+        entry = self._host_cap.get(rid)
+        if entry is None or entry["open"] is None:
+            return
+        dt = max(0.0, now - entry["open"])
+        entry["open"] = None
+        entry["s"] += dt
+        self.host_cap["s"] += dt
+        self.host_cap["max_s"] = max(self.host_cap["max_s"], dt)
+
+    def pop_host_cap(self, rid: str) -> Optional[dict]:
+        if rid not in self._host_cap:
+            return None
+        self._close_host_cap(rid, time.perf_counter())
+        entry = self._host_cap.pop(rid)
+        return {"n": entry["n"], "s": round(entry["s"], 3)}
+
+    @_never_raises
+    def on_backup_enqueue(self, op_id: int) -> None:
+        self._backup_t[op_id] = time.perf_counter()
+        while len(self._backup_t) > 1_000_000:
+            self._backup_t.popitem(last=False)
+
+    @_never_raises
+    def on_backup_ack(self, op_ids) -> None:
+        now = time.perf_counter()
+        for op_id in op_ids:
+            t = self._backup_t.pop(op_id, None)
+            if t is None:
+                continue
+            self.backup_acked += 1
+            if len(self.backup_lat) < 1_000_000:
+                self.backup_lat.append(now - t)
+
+    def note_prefetch_io(self, info: dict) -> None:
+        if "queue_s" in info or "read_s" in info:
+            self.pf_io["n"] += 1
+            self.pf_io["queue_s"] += info.get("queue_s") or 0.0
+            self.pf_io["read_s"] += info.get("read_s") or 0.0
+
+    def _timing_summary(self) -> dict:
+        def mean_max(acc):
+            return {
+                "n": acc[0],
+                "mean": round(acc[1] / acc[0], 3) if acc[0] else None,
+                "max": acc[2],
+            }
+
+        out = {
+            "io_queue": {"all": mean_max(self.io_queue), "win": mean_max(self.io_queue_win)},
+            "host_cap": {
+                "defers": self.host_cap["defers"],
+                "tokens": self.host_cap["tokens"],
+                "s": round(self.host_cap["s"], 3),
+                "max_s": round(self.host_cap["max_s"], 3),
+                "open": sum(1 for e in self._host_cap.values() if e["open"] is not None),
+            },
+            "pf_io": {
+                "n": self.pf_io["n"],
+                "queue_s": round(self.pf_io["queue_s"], 3),
+                "read_s": round(self.pf_io["read_s"], 3),
+            },
+        }
+        lat = self.backup_lat
+        ack = {"acked": self.backup_acked, "pending": len(self._backup_t), "n": len(lat)}
+        if lat:
+            arr = np.asarray(lat, dtype=np.float64)
+            p50, p90, p99 = np.percentile(arr, [50, 90, 99])
+            ack.update(
+                p50=round(float(p50), 4),
+                p90=round(float(p90), 4),
+                p99=round(float(p99), 4),
+                max=round(float(arr.max()), 4),
+            )
+        out["backup_ack_s"] = ack
+        self.io_queue_win = [0, 0, 0]
+        self.backup_lat = []
+        return out
 
     @_never_raises
     def on_release(self, req) -> None:
@@ -323,6 +458,9 @@ class CacheObserver:
             )
             self.counters["input_tokens"] += adm["input"]
             self.counters["state_miss_tokens"] += rec["state_miss"]
+        host_cap = self.pop_host_cap(req.rid)
+        if host_cap is not None:
+            rec["host_cap"] = host_cap
         pf = self._pending_pf.pop(req.rid, None)
         if pf is not None:
             rec["pf"] = pf
@@ -437,6 +575,10 @@ class CacheObserver:
                 rec["prefetch"] = dict(self.prefetch_stats_fn())
             except Exception:
                 pass
+        try:
+            rec.update(self._timing_summary())
+        except Exception:
+            self.counters["obs_errors"] += 1
         self.emit(rec)
 
 

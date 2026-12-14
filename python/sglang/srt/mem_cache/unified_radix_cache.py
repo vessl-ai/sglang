@@ -66,6 +66,7 @@ from sglang.srt.mem_cache.cache_observer import get_cache_observer
 from sglang.srt.mem_cache.capacity import owner_rows_ready
 from sglang.srt.mem_cache.common import RetractionBackup
 from sglang.srt.mem_cache.hicache_storage import (
+    STORAGE_BATCH_SIZE,
     PoolHitPolicy,
     PoolName,
     PoolTransfer,
@@ -206,6 +207,14 @@ class _StoragePrefetchWait(msgspec.Struct):
     timeout_s: float = 0.0
     # Rank-agreed verdict of the per-tick vote; admission polls only read it.
     expired: bool = False
+    # IO-clock deadline (SGLANG_HICACHE_PREFETCH_DEADLINE_FROM_IO, PP0 only):
+    # the current deadline (perf_counter), the completed tokens seen at the
+    # last check, how often progress moved the deadline, and which limit cut
+    # the prefetch ("io" or "cap").
+    io_deadline: Optional[float] = None
+    io_seen_completed: int = 0
+    io_extensions: int = 0
+    io_cut: Optional[str] = None
 
 
 class _OngoingPrefetch(NamedTuple):
@@ -225,6 +234,11 @@ class UnifiedRadixCache(BasePrefixCache):
     # Whether eviction walks every component in one joint LRU order; set from the
     # eviction policy at construction (a cache built piecemeal walks per component).
     evicts_by_joint_lru: bool = False
+    # IO-clock prefetch deadline (SGLANG_HICACHE_PREFETCH_DEADLINE_*), set by
+    # _init_env_knobs; off keeps the admission-poll clock.
+    prefetch_deadline_from_io: bool = False
+    prefetch_deadline_extend_s: float = 0.0
+    prefetch_deadline_cap: float = 2.0
 
     def __init__(
         self,
@@ -691,6 +705,23 @@ class UnifiedRadixCache(BasePrefixCache):
             anchor_pool = cc.mem_pool_host.anchor_entry.host_pool
             obs.attach_host_pool(anchor_pool.size, self.page_size)
             obs.prefetch_stats_fn = lambda: self._prefetch_outcome_stats
+            cc.prefetch_io_timing = True
+        self.prefetch_deadline_from_io = bool(
+            envs.SGLANG_HICACHE_PREFETCH_DEADLINE_FROM_IO.get()
+        )
+        if self.prefetch_deadline_from_io:
+            self.prefetch_deadline_extend_s = float(
+                envs.SGLANG_HICACHE_PREFETCH_DEADLINE_EXTEND_S.get()
+            )
+            self.prefetch_deadline_cap = max(
+                1.0, float(envs.SGLANG_HICACHE_PREFETCH_DEADLINE_CAP.get())
+            )
+            logger.info(
+                "HiCache prefetch deadline counts from the IO start: extend %s s "
+                "on progress, cap %.2f budgets",
+                self.prefetch_deadline_extend_s or "one-batch budget",
+                self.prefetch_deadline_cap,
+            )
             cc.prefetch_io_timing = True
 
     def register_sidecar_pool(
@@ -2627,6 +2658,7 @@ class UnifiedRadixCache(BasePrefixCache):
         self._backup_requested_tokens[operation_id] = (
             len(spec.hash_value) * self.page_size
         )
+        get_cache_observer().on_backup_enqueue(operation_id)
 
     def is_backuped(self, node_id: NodeId) -> bool:
         return self.tree_core.is_backuped(node_id)
@@ -2886,10 +2918,55 @@ class UnifiedRadixCache(BasePrefixCache):
             # KV landed: cutting the pending sidecar read would salvage nothing.
             return False
         wait = self._storage_prefetch_wait.get(operation.handle)
+        if self.prefetch_deadline_from_io and wait is not None and not wait.expired:
+            return self._io_clock_deadline_expired(operation, wait)
         return wait is not None and (
             wait.expired
             or (wait.timer.running and wait.timer.elapsed() > wait.timeout_s)
         )
+
+    def _io_clock_deadline_expired(
+        self, operation: PrefetchOperation, wait: _StoragePrefetchWait
+    ) -> bool:
+        """SGLANG_HICACHE_PREFETCH_DEADLINE_FROM_IO: the budget runs from the IO
+        thread's start of the operation (never before the first blocked
+        admission poll, so it is never stricter than the poll clock); KV
+        progress since the last check moves the deadline to at least
+        now + extend; the cap (budgets after the first blocked poll) bounds the
+        wait whatever the progress, including time queued before the IO.
+        Called on PP0 by the per-tick vote only, so the state it keeps on the
+        wait advances once per tick."""
+        if not wait.timer.running:
+            return False
+        now = time.perf_counter()
+        started = wait.timer.started_at
+        cap = max(1.0, self.prefetch_deadline_cap)
+        if now - started > cap * wait.timeout_s:
+            wait.io_cut = "cap"
+            return True
+        io_start = getattr(operation, "io_start_time", None)
+        if io_start is None:
+            # Still queued for the IO thread: only the cap applies.
+            return False
+        completed = operation.completed_tokens
+        if wait.io_deadline is None:
+            wait.io_deadline = max(io_start, started) + wait.timeout_s
+            wait.io_seen_completed = completed
+        elif completed > wait.io_seen_completed:
+            wait.io_seen_completed = completed
+            extend = self.prefetch_deadline_extend_s
+            if extend <= 0:
+                extend = (
+                    self.prefetch_timeout_base
+                    + STORAGE_BATCH_SIZE * self.prefetch_timeout_per_page
+                )
+            if now + extend > wait.io_deadline:
+                wait.io_deadline = now + extend
+                wait.io_extensions += 1
+        if now > wait.io_deadline:
+            wait.io_cut = "io"
+            return True
+        return False
 
     def _mark_prefetch_deadline_expired(self, operation: PrefetchOperation) -> None:
         operation.deadline_expired = True
@@ -3106,6 +3183,8 @@ class UnifiedRadixCache(BasePrefixCache):
             )
         self.cache_controller.terminate_prefetch(operation)
         if operation.host_indices is None:
+            if cut_reason is None and already_terminated:
+                cut_reason = self._obs_cut_reason(operation)
             if cut_reason is not None:
                 # Cut before staging. If the lookup had not answered, the
                 # whole requested span is lost to this attempt. If it had
@@ -3123,6 +3202,9 @@ class UnifiedRadixCache(BasePrefixCache):
                     lost_tokens = operation.stats_requested_tokens
                 self._count_prefetch_outcome(f"revoked_{cut_reason}")
                 self._count_prefetch_outcome("deadline_tokens", lost_tokens)
+                self._observe_prefetch(
+                    operation, "cut_unstaged", completed_tokens=0, loaded_tokens=0
+                )
             if operation.deadline_expired:
                 self._finish_storage_prefetch(request, 0, reason="deadline")
             else:
@@ -3170,7 +3252,7 @@ class UnifiedRadixCache(BasePrefixCache):
                 allocated_tokens - completed_tokens,
                 reason="deadline" if operation.deadline_expired else "storage_transfer",
             )
-            cut_reason = operation.stats_cut_reason
+            cut_reason = self._obs_cut_reason(operation)
             if cut_reason is not None:
                 if completed_tokens == 0:
                     self._count_prefetch_outcome(f"revoked_{cut_reason}")
@@ -3272,6 +3354,56 @@ class UnifiedRadixCache(BasePrefixCache):
         )
         return
 
+    def _obs_cut_reason(self, operation) -> Optional[str]:
+        """The stop-policy cut reason to count. The per-tick deadline vote
+        terminates a prefetch before its poll or ack drain retires it, and
+        those then record no reason, so the cut lands in
+        revoked_all_or_nothing; with SGLANG_CACHE_OBS it is counted as
+        revoked_deadline and deadline_tokens instead."""
+        cut_reason = operation.stats_cut_reason
+        if (
+            cut_reason is None
+            and getattr(operation, "deadline_expired", False)
+            and get_cache_observer().enabled
+        ):
+            return "deadline"
+        return cut_reason
+
+    def _prefetch_io_timing(self, operation) -> dict:
+        """Queue and read times of one prefetch (perf_counter stamps from the
+        tree cache and the IO thread), and its deadline budget state."""
+        now = time.perf_counter()
+        info: dict = {}
+        enq = getattr(operation, "io_enqueue_time", None)
+        start = getattr(operation, "io_start_time", None)
+        first = getattr(operation, "io_first_batch_time", None)
+        end = getattr(operation, "io_end_time", None)
+        if enq is not None:
+            info["queue_s"] = round((start if start is not None else now) - enq, 4)
+            info["io_started"] = start is not None
+        if start is not None:
+            info["read_s"] = round((end if end is not None else now) - start, 4)
+            info["io_done"] = end is not None
+            if first is not None:
+                info["first_batch_s"] = round(first - start, 4)
+        to_wall = time.time() - now
+        stamps = {
+            k: round(v + to_wall, 3)
+            for k, v in (("enq", enq), ("start", start), ("first", first), ("end", end))
+            if v is not None
+        }
+        if stamps:
+            info["t_io"] = stamps
+        wait = self._storage_prefetch_wait.get(operation.handle)
+        if wait is not None and wait.timeout_s > 0:
+            info["budget_s"] = round(wait.timeout_s, 3)
+            if wait.timer.running:
+                info["admit_wait_s"] = round(now - wait.timer.started_at, 4)
+            if self.prefetch_deadline_from_io:
+                info["cut"] = wait.io_cut
+                info["extensions"] = wait.io_extensions
+        return info
+
     def _observe_prefetch(
         self, operation, outcome: str, *, completed_tokens: int, loaded_tokens: int
     ) -> None:
@@ -3307,6 +3439,7 @@ class UnifiedRadixCache(BasePrefixCache):
             info["l3_restorable_pages"] = (
                 max(restorable) if restorable else len(operation.hash_value)
             )
+        info.update(self._prefetch_io_timing(operation))
         return info
 
     def _check_hybrid_prefetch_result(
@@ -3394,7 +3527,7 @@ class UnifiedRadixCache(BasePrefixCache):
                     )
             reason = "deadline" if operation.deadline_expired else "storage_transfer"
             self._finish_storage_prefetch(request, fulfilled_tokens=0, reason=reason)
-            cut_reason = operation.stats_cut_reason
+            cut_reason = self._obs_cut_reason(operation)
             if cut_reason is not None:
                 self._count_prefetch_outcome(f"revoked_{cut_reason}")
                 self._count_prefetch_outcome("deadline_tokens", expected_tokens)
@@ -3930,6 +4063,9 @@ class UnifiedRadixCache(BasePrefixCache):
                 evict_host=self.evict_host,
             )
             if host_indices is None:
+                get_cache_observer().on_host_capacity_defer(
+                    request.rid, max(alloc_len, aux_hit_tokens)
+                )
                 self._finish_storage_prefetch(
                     request, fulfilled_tokens=0, reason="host_capacity"
                 )
@@ -3943,6 +4079,9 @@ class UnifiedRadixCache(BasePrefixCache):
                 return True
             if not self._alloc_prefetch_aux_staging(info, aux_hit_tokens):
                 # Same outcome as a KV shortfall: nothing stays staged.
+                get_cache_observer().on_host_capacity_defer(
+                    request.rid, max(alloc_len, aux_hit_tokens)
+                )
                 cc.append_host_mem_release(host_indices=host_indices)
                 self._finish_storage_prefetch(
                     request, fulfilled_tokens=0, reason="host_capacity"
@@ -3963,6 +4102,11 @@ class UnifiedRadixCache(BasePrefixCache):
             operation.hash_value = operation.hash_value[: alloc_len // self.page_size]
             operation.host_indices = host_indices
             self.ongoing_prefetch[request] = info._replace(host_indices=host_indices)
+            if getattr(cc, "prefetch_io_timing", False) is True:
+                operation.io_enqueue_time = time.perf_counter()
+                get_cache_observer().on_io_enqueue(
+                    request.rid, cc.prefetch_buffer.qsize()
+                )
             cc.prefetch_buffer.put(operation)
             return True
 
@@ -3986,6 +4130,23 @@ class UnifiedRadixCache(BasePrefixCache):
                 if hit_tokens > 0:
                     self._record_storage_prefetch_hit(request, hit_tokens)
                 if operation.is_terminated():
+                    if operation.deadline_expired and get_cache_observer().enabled:
+                        # Cut by the deadline vote before staging; without
+                        # SGLANG_CACHE_OBS this cut is not counted.
+                        self._count_prefetch_outcome("revoked_deadline")
+                        self._count_prefetch_outcome(
+                            "deadline_tokens",
+                            max(
+                                0,
+                                min(hit_tokens, operation.stats_requested_tokens),
+                            ),
+                        )
+                        self._observe_prefetch(
+                            operation,
+                            "cut_unstaged",
+                            completed_tokens=0,
+                            loaded_tokens=0,
+                        )
                     # A storage miss can retry; a policy deadline cannot.
                     if hit_tokens > 0:
                         reason = None
@@ -4057,6 +4218,9 @@ class UnifiedRadixCache(BasePrefixCache):
             acked = list(_drain_queue(cc.ack_backup_queue, n_backup))
             if not acked:
                 return 0
+            obs = get_cache_observer()
+            if obs.enabled:
+                obs.on_backup_ack([op.id for op in acked])
             page_size = self.page_size
             # The requested KV span comes from the scheduler-side record, not
             # the operation: a native controller's operation exposes only its

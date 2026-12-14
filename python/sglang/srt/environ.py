@@ -956,6 +956,18 @@ class Envs:
     # One log line per storage prefetch (TP rank 0): read time, files, bytes,
     # and the reader process's read and copy time. Off: unchanged.
     SGLANG_HICACHE_FILE_READ_LOG = EnvBool(False)
+    # `timeout` prefetch policy: count the deadline budget (base + per-page)
+    # from when the prefetch IO thread starts the operation, not from the first
+    # blocked admission poll, so time spent queued behind other reads does not
+    # use it up (never earlier than that poll). While the KV is still arriving
+    # (completed tokens grew since the last tick's check) the deadline moves to
+    # at least now + SGLANG_HICACHE_PREFETCH_DEADLINE_EXTEND_S (0: the budget
+    # of one storage batch, base + 128 pages * per-page). Whatever the clock,
+    # a prefetch is cut SGLANG_HICACHE_PREFETCH_DEADLINE_CAP budgets after the
+    # first blocked admission poll. Off: unchanged.
+    SGLANG_HICACHE_PREFETCH_DEADLINE_FROM_IO = EnvBool(False)
+    SGLANG_HICACHE_PREFETCH_DEADLINE_EXTEND_S = EnvFloat(0.0)
+    SGLANG_HICACHE_PREFETCH_DEADLINE_CAP = EnvFloat(2.0)
     SGLANG_HICACHE_FILE_BACKEND_STORAGE_DIR = EnvStr(None)
     # File-backend LRU eviction (opt-in; sizes accept SI/IEC suffixes, "0" disables).
     SGLANG_HICACHE_FILE_BACKEND_MAX_SIZE = EnvStr(None)
