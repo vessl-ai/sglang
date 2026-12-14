@@ -1,9 +1,17 @@
+import importlib
 import json
+import os
 import unittest
+from unittest import mock
 
 from sglang.srt.entrypoints.openai.protocol import Function, Tool
+from sglang.srt.function_call import minimax_m3
 from sglang.srt.function_call.function_call_parser import FunctionCallParser
-from sglang.srt.function_call.minimax_m3 import MINIMAX_NS_TOKEN, MinimaxM3Detector
+from sglang.srt.function_call.minimax_m3 import (
+    MINIMAX_NS_TOKEN,
+    STREAM_PARSE_FALLBACK_ENV,
+    MinimaxM3Detector,
+)
 from sglang.test.ci.ci_register import register_cpu_ci
 from sglang.test.test_utils import CustomTestCase
 
@@ -788,6 +796,215 @@ class TestMinimaxM3WithoutTools(CustomTestCase):
         text = '<tool_call>{"name": "lookup", "arguments": {}}</tool_call>'
         parser = FunctionCallParser(tools=[], tool_call_parser="hermes")
         self.assertEqual(parser.parse_non_stream(text), (text, []))
+
+
+_FALLBACK_ON = {STREAM_PARSE_FALLBACK_ENV: "1"}
+_MINIMAX_LOGGER = "sglang.srt.function_call.minimax_m3"
+
+
+def _stream_text(wire, tools, chunk_size=None):
+    """Feed the wire text to a fresh detector; return its streamed tool calls."""
+    detector = MinimaxM3Detector()
+    step = chunk_size or len(wire)
+    calls = []
+    for i in range(0, len(wire), step):
+        calls.extend(
+            detector.parse_streaming_increment(wire[i : i + step], tools).calls
+        )
+    return _collect_streamed_tool_calls(calls)
+
+
+def _env(**overrides):
+    """A process environment without the fallback switch, plus overrides."""
+    env = {k: v for k, v in os.environ.items() if k != STREAM_PARSE_FALLBACK_ENV}
+    env.update(overrides)
+    return mock.patch.dict(os.environ, env, clear=True)
+
+
+class TestMinimaxM3StreamParseFallback(CustomTestCase):
+    """A complex parameter whose body fails to parse must not end the stream."""
+
+    # Inside <location> (an object) the <city> tag has text and then a child
+    # tag: the parser cannot place the child under the text.
+    _BAD_LOCATION = (
+        "<location>",
+        "<city>NYC",
+        "<zip>10001",
+        "</zip>",
+        "</city>",
+        "</location>",
+    )
+    # The child's name is also in the text, which fails on a different line.
+    _BAD_LOCATION_NAMED = (
+        "<location>",
+        "<city>zip code",
+        "<zip>10001",
+        "</zip>",
+        "</city>",
+        "</location>",
+    )
+
+    def setUp(self):
+        self.tools = _make_tools()
+
+    def _wire_call(self, location, trailing_title="After"):
+        return _wire(
+            "<tool_call>",
+            '<invoke name="create_event">',
+            "<title>Before",
+            "</title>",
+            *location,
+            "<tags>",
+            "<item>red",
+            "</item>",
+            "</tags>",
+            "</invoke>",
+            '<invoke name="create_event">',
+            "<title>" + trailing_title,
+            "</title>",
+            "</invoke>",
+            "</tool_call>",
+        )
+
+    def test_switch_on_streams_the_raw_body_and_keeps_the_rest(self):
+        for name, location in (
+            ("text_only_in_body", self._BAD_LOCATION),
+            ("child_name_in_text", self._BAD_LOCATION_NAMED),
+        ):
+            raw = _wire(*location[1:-1])
+            for chunk_size in (None, 1):
+                with (
+                    self.subTest(case=name, chunk_size=chunk_size),
+                    _env(**_FALLBACK_ON),
+                    self.assertLogs(_MINIMAX_LOGGER, level="WARNING") as logs,
+                ):
+                    calls = _stream_text(
+                        self._wire_call(location), self.tools, chunk_size
+                    )
+                    self.assertEqual(len(calls), 2)
+                    first = json.loads(calls[0]["parameters"])
+                    self.assertEqual(first["location"], raw)
+                    self.assertEqual(first["title"], "Before")
+                    self.assertEqual(first["tags"], ["red"])
+                    self.assertEqual(
+                        json.loads(calls[1]["parameters"]), {"title": "After"}
+                    )
+                    self.assertEqual(len(logs.records), 1)
+
+    def test_parameter_without_a_schema_falls_back_too(self):
+        # get_current_date declares no parameters, so "location" has no schema.
+        wire = _wire(
+            "<tool_call>",
+            '<invoke name="get_current_date">',
+            *self._BAD_LOCATION,
+            "<other>x",
+            "</other>",
+            "</invoke>",
+            "</tool_call>",
+        )
+        for chunk_size in (None, 1):
+            with (
+                self.subTest(chunk_size=chunk_size),
+                _env(**_FALLBACK_ON),
+                self.assertLogs(_MINIMAX_LOGGER, level="WARNING"),
+            ):
+                calls = _stream_text(wire, self.tools, chunk_size)
+            self.assertEqual(len(calls), 1)
+            args = json.loads(calls[0]["parameters"])
+            self.assertEqual(args["location"], _wire(*self._BAD_LOCATION[1:-1]))
+            self.assertEqual(args["other"], "x")
+
+    def test_warning_names_the_call_and_quotes_the_body(self):
+        with (
+            _env(**_FALLBACK_ON),
+            self.assertLogs(_MINIMAX_LOGGER, level="WARNING") as logs,
+        ):
+            _stream_text(self._wire_call(self._BAD_LOCATION), self.tools)
+        message = logs.records[0].getMessage()
+        for expected in ("create_event", "location", "TypeError", "<city>NYC"):
+            self.assertIn(expected, message)
+
+    def test_warning_body_is_cut_and_single_line(self):
+        prefix = NS + "<city>x\n"
+        text = "x\n" + "y" * 1500
+        location = (
+            "<location>",
+            "<city>" + text,
+            "<zip>1",
+            "</zip>",
+            "</city>",
+            "</location>",
+        )
+        with (
+            _env(**_FALLBACK_ON),
+            self.assertLogs(_MINIMAX_LOGGER, level="WARNING") as logs,
+        ):
+            _stream_text(self._wire_call(location), self.tools)
+        message = logs.records[0].getMessage()
+        kept = 1000 - len(prefix)
+        self.assertIn("y" * kept, message)
+        self.assertNotIn("y" * (kept + 1), message)
+        self.assertNotIn("\n", message)
+        self.assertIn("x\\ny", message)
+
+    def test_switch_on_also_covers_a_mismatched_closing_tag(self):
+        location = ("<location>", "<city>NYC", "</zip>", "</city>", "</location>")
+        with _env(**_FALLBACK_ON), self.assertLogs(_MINIMAX_LOGGER, "WARNING") as logs:
+            calls = _stream_text(self._wire_call(location), self.tools)
+        self.assertEqual(len(calls), 2)
+        self.assertEqual(
+            json.loads(calls[0]["parameters"])["location"], _wire(*location[1:-1])
+        )
+        self.assertIn("ValueError", logs.records[0].getMessage())
+
+    def test_switch_off_raises_as_before(self):
+        for chunk_size in (None, 1):
+            for location in (self._BAD_LOCATION, self._BAD_LOCATION_NAMED):
+                with self.subTest(chunk_size=chunk_size), _env():
+                    with self.assertRaises(TypeError):
+                        _stream_text(self._wire_call(location), self.tools, chunk_size)
+
+    def test_switch_value_other_than_one_is_off(self):
+        for value in ("0", "", "true"):
+            with self.subTest(value=value), _env(**{STREAM_PARSE_FALLBACK_ENV: value}):
+                with self.assertRaises(TypeError):
+                    _stream_text(self._wire_call(self._BAD_LOCATION), self.tools)
+
+    def test_parsable_input_is_the_same_with_the_switch_on_or_off(self):
+        good_location = (
+            "<location>",
+            "<city>NYC",
+            "</city>",
+            "<zip>10001",
+            "</zip>",
+            "</location>",
+        )
+        wire = self._wire_call(good_location)
+        with _env():
+            off = _stream_text(wire, self.tools)
+        with _env(**_FALLBACK_ON), self.assertNoLogs(_MINIMAX_LOGGER, "WARNING"):
+            on = _stream_text(wire, self.tools)
+        self.assertEqual(on, off)
+        self.assertEqual(
+            json.loads(on[0]["parameters"])["location"], {"city": "NYC", "zip": 10001}
+        )
+
+    def test_startup_log_only_when_switch_is_on(self):
+        try:
+            with (
+                _env(**_FALLBACK_ON),
+                self.assertLogs(_MINIMAX_LOGGER, level="WARNING") as logs,
+            ):
+                importlib.reload(minimax_m3)
+            self.assertEqual(
+                [r.getMessage() for r in logs.records],
+                ["minimax_m3 tool-call parser: nested parse fallback on"],
+            )
+            with _env(), self.assertNoLogs(_MINIMAX_LOGGER, level="DEBUG"):
+                importlib.reload(minimax_m3)
+        finally:
+            with _env():
+                importlib.reload(minimax_m3)
 
 
 if __name__ == "__main__":
