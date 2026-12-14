@@ -14,6 +14,7 @@ from typing import TYPE_CHECKING, Any, Iterable, List, Optional, Sequence, Set
 import torch
 
 from sglang.srt.environ import envs
+from sglang.srt.mem_cache import hicache_file_integrity as l3_integrity
 
 if TYPE_CHECKING:
     from sglang.srt.mem_cache.pool_host import HostKVCache
@@ -813,6 +814,10 @@ class HiCacheStorageFailureInjector(HiCacheStorage):
 
 
 class HiCacheFile(HiCacheStorage):
+    # Subclasses that skip HiCacheFile.__init__ (fast_file) keep raw pages.
+    _integrity = False
+    _fsync = False
+
     def _init_config_suffix(self, storage_config: HiCacheStorageConfig) -> None:
         """Derive the per-deployment key suffix from the storage config."""
         self._unified_suffixes = None
@@ -937,6 +942,8 @@ class HiCacheFile(HiCacheStorage):
         else:
             self.metadata_cache = None
 
+        self._init_integrity(storage_config)
+
         # All LRU / size accounting and disk eviction lives in the evictor so
         # this backend stays a thin raw-bytes store. Imported lazily: the storage
         # package __init__ pulls in the backend factory, which imports this
@@ -962,6 +969,62 @@ class HiCacheFile(HiCacheStorage):
                 self.metadata_cache.remove if self.metadata_cache is not None else None
             ),
         )
+
+    def _init_integrity(self, storage_config: HiCacheStorageConfig) -> None:
+        """Read the integrity footer and fsync settings (extra config first)."""
+        extra = storage_config.extra_config or {}
+
+        def flag(key, env) -> bool:
+            raw = extra.get(key)
+            if raw is None:
+                return bool(env.get())
+            if isinstance(raw, str):
+                return raw.strip().lower() in ("1", "true", "yes", "y", "on")
+            return bool(raw)
+
+        self._integrity = flag("integrity", envs.SGLANG_HICACHE_FILE_BACKEND_INTEGRITY)
+        self._fsync = flag("fsync", envs.SGLANG_HICACHE_FILE_BACKEND_FSYNC)
+        identity = extra.get("integrity_identity")
+        if identity is None:
+            identity = envs.SGLANG_HICACHE_FILE_BACKEND_INTEGRITY_IDENTITY.get()
+        self._integrity_identity = str(identity) if identity else None
+        if self._integrity and self._unified_suffixes is not None:
+            # Unified chunks are shared across differently sharded deployments
+            # and are existence-checked by exact size; not covered yet.
+            logger.warning(
+                "HiCacheFile integrity footer is not supported with the unified "
+                "key scheme; continuing without it."
+            )
+            self._integrity = False
+        # id(pool) -> (pool, fingerprint); the pool is kept so the id stays unique.
+        self._fingerprints: dict[int, tuple[Any, bytes]] = {}
+        self._integrity_stats = l3_integrity.IntegrityStats()
+        if self._integrity:
+            logger.info(
+                "HiCacheFile integrity footer enabled (crc32, %d-byte footer, "
+                "identity=%s, fsync=%s).",
+                l3_integrity.FOOTER_SIZE,
+                "set" if self._integrity_identity else "unset",
+                self._fsync,
+            )
+
+    def _pool_fingerprint(self, pool: Any) -> bytes:
+        cached = self._fingerprints.get(id(pool))
+        if cached is not None and cached[0] is pool:
+            return cached[1]
+        digest = l3_integrity.fingerprint_digest(
+            l3_integrity.pool_fingerprint_fields(pool, self._integrity_identity)
+        )
+        self._fingerprints[id(pool)] = (pool, digest)
+        return digest
+
+    def _anchor_pool(self) -> Any:
+        """The pool of pages read and written through the key-only get/set."""
+        return getattr(self, "mem_pool_host", None)
+
+    def integrity_stats(self) -> dict:
+        """Counters of verified, written and rejected pages (all zero when off)."""
+        return self._integrity_stats.snapshot()
 
     def _validate_unified_page_bytes(self, page_bytes: int) -> None:
         if self._unified_chunk_spans is not None:
@@ -1040,8 +1103,13 @@ class HiCacheFile(HiCacheStorage):
         target_location: torch.Tensor,
         target_sizes: Optional[Any] = None,
     ) -> torch.Tensor | None:
+        return self._get_for_pool(key, target_location, self._anchor_pool())
+
+    def _get_for_pool(
+        self, key: str, target_location: torch.Tensor, pool: Any
+    ) -> torch.Tensor | None:
         if self._unified_suffixes is None:
-            return self._get_file(self._get_suffixed_key(key), target_location)
+            return self._get_file(self._get_suffixed_key(key), target_location, pool)
         # Do not expose a partially restored page if any chunk is missing,
         # truncated, or evicted between the existence check and the read.
         scratch = torch.empty_like(
@@ -1053,7 +1121,9 @@ class HiCacheFile(HiCacheStorage):
         target_location.copy_(scratch)
         return target_location
 
-    def _get_file(self, suffixed: str, target_location: torch.Tensor):
+    def _get_file(self, suffixed: str, target_location: torch.Tensor, pool=None):
+        if self._integrity:
+            return self._get_file_verified(suffixed, target_location, pool)
         tensor_path = os.path.join(self.file_path, f"{suffixed}.bin")
         try:
             expected = target_location.numel() * target_location.element_size()
@@ -1072,6 +1142,78 @@ class HiCacheFile(HiCacheStorage):
                 self.metadata_cache.remove(suffixed)
             logger.warning(f"Failed to fetch {suffixed} from HiCacheFile storage.")
             return None
+
+    def _get_file_verified(self, suffixed: str, target_location: torch.Tensor, pool):
+        """Read a page and its footer; any mismatch is a miss.
+
+        Callers pass a scratch page (``get_dummy_flat_data_page``) and copy it
+        into the host pool only on success, so a rejected page never reaches
+        the pool even though its bytes were read into the scratch page.
+        """
+        tensor_path = os.path.join(self.file_path, f"{suffixed}.bin")
+        expected = target_location.numel() * target_location.element_size()
+        footer_size = l3_integrity.FOOTER_SIZE
+        kind = None
+        try:
+            with open(tensor_path, "rb", buffering=0) as f:
+                st = os.fstat(f.fileno())
+                identity = (st.st_dev, st.st_ino)
+                if st.st_size == expected + footer_size:
+                    buf = memoryview(
+                        target_location.view(torch.uint8).contiguous().numpy()
+                    )
+                    footer = b""
+                    if f.readinto(buf) == expected:
+                        footer = f.read(footer_size)
+                    kind = l3_integrity.check_footer(
+                        footer,
+                        payload=buf,
+                        payload_length=expected,
+                        fingerprint=self._pool_fingerprint(pool),
+                        key=l3_integrity.key_digest(suffixed),
+                    )
+                elif st.st_size == expected:
+                    kind = l3_integrity.LEGACY
+                else:
+                    kind = l3_integrity.SIZE
+        except OSError:
+            if self.metadata_cache is not None:
+                self.metadata_cache.remove(suffixed)
+            logger.warning(f"Failed to fetch {suffixed} from HiCacheFile storage.")
+            return None
+        if kind is not None:
+            self._integrity_stats.record_mismatch(kind, suffixed)
+            if self.metadata_cache is not None:
+                self.metadata_cache.remove(suffixed)
+            if kind != l3_integrity.SHORT_READ:
+                # _set_file skips keys already on disk, so a bad page left in
+                # place would never be rewritten.
+                self._discard_bad_file(suffixed, tensor_path, identity)
+            return None
+        self._integrity_stats.record_ok()
+        self._evictor.touch(suffixed, tensor_path)
+        if self.metadata_cache is not None:
+            self.metadata_cache.add(suffixed)
+        return target_location
+
+    def _discard_bad_file(self, suffixed: str, tensor_path: str, identity) -> None:
+        """Remove a page that failed verification, unless a writer replaced it."""
+        try:
+            st = os.stat(tensor_path)
+            if (st.st_dev, st.st_ino) != identity:
+                return
+            os.remove(tensor_path)
+        except FileNotFoundError:
+            return
+        except OSError as e:
+            self._integrity_stats.record_discard(False)
+            logger.warning(
+                f"Failed to remove rejected HiCacheFile page {suffixed}: {e}"
+            )
+            return
+        self._integrity_stats.record_discard(True)
+        # Refund the evictor's accounting for the removed file.
+        self._evictor.abort(suffixed)
 
     def batch_get(
         self,
@@ -1093,8 +1235,11 @@ class HiCacheFile(HiCacheStorage):
         target_location: Optional[Any] = None,
         target_sizes: Optional[Any] = None,
     ) -> bool:
+        return self._set_for_pool(key, value, self._anchor_pool())
+
+    def _set_for_pool(self, key: str, value: torch.Tensor, pool: Any) -> bool:
         if self._unified_suffixes is None:
-            return self._set_file(self._get_suffixed_key(key), value)
+            return self._set_file(self._get_suffixed_key(key), value, pool)
         for suffixed, chunk in self._page_chunks(key, value):
             if not self._set_file(suffixed, chunk):
                 return False
@@ -1102,11 +1247,17 @@ class HiCacheFile(HiCacheStorage):
         # a later one. Partial pages must not be acknowledged as complete.
         return self.exists(key)
 
-    def _set_file(self, suffixed: str, value: torch.Tensor) -> bool:
+    def _set_file(self, suffixed: str, value: torch.Tensor, pool=None) -> bool:
         tensor_path = os.path.join(self.file_path, f"{suffixed}.bin")
+        value_bytes = value.numel() * value.element_size()
+        file_bytes = value_bytes + (l3_integrity.FOOTER_SIZE if self._integrity else 0)
 
         # Fast path: same key already on disk. Refresh recency and skip rewrite.
-        if self._file_exists(suffixed):
+        # With the footer on, a file of another size (a page written without
+        # the footer) is replaced instead.
+        if self._file_exists(suffixed) and (
+            not self._integrity or self._has_size(tensor_path, file_bytes)
+        ):
             logger.debug(f"Key {suffixed} already exists. Skipped.")
             self._evictor.touch(suffixed, tensor_path)
             return True
@@ -1114,18 +1265,31 @@ class HiCacheFile(HiCacheStorage):
         tmp_path = None
         reserved = False
         try:
-            value_bytes = value.numel() * value.element_size()
             # Ask the evictor to admit + reserve disk space (evicting if needed).
-            if not self._evictor.reserve(suffixed, value_bytes, key=suffixed):
+            if not self._evictor.reserve(suffixed, file_bytes, key=suffixed):
                 return False
             reserved = True
 
             tmp_path = os.path.join(self.file_path, f".{uuid.uuid4().hex}.tmp")
-            value.contiguous().view(dtype=torch.uint8).numpy().tofile(tmp_path)
+            payload = value.contiguous().view(dtype=torch.uint8).numpy()
+            if self._integrity:
+                footer = l3_integrity.encode_footer(
+                    value_bytes,
+                    self._pool_fingerprint(pool),
+                    l3_integrity.key_digest(suffixed),
+                    l3_integrity.payload_checksum(payload),
+                )
+                self._write_tmp_file(tmp_path, payload, footer)
+            elif self._fsync:
+                self._write_tmp_file(tmp_path, payload, b"")
+            else:
+                payload.tofile(tmp_path)
             os.replace(tmp_path, tensor_path)
             self._evictor.commit(suffixed)
             if self.metadata_cache is not None:
                 self.metadata_cache.add(suffixed)
+            if self._integrity:
+                self._integrity_stats.record_written()
             return True
         except Exception as e:
             logger.error(f"Failed to save tensor {suffixed}: {e}")
@@ -1140,6 +1304,26 @@ class HiCacheFile(HiCacheStorage):
             if self.metadata_cache is not None:
                 self.metadata_cache.remove(suffixed)
             return False
+
+    @staticmethod
+    def _has_size(path: str, size: int) -> bool:
+        try:
+            return os.stat(path).st_size == size
+        except OSError:
+            return False
+
+    def _write_tmp_file(self, tmp_path: str, payload, footer: bytes) -> None:
+        """Write payload then footer to a new file, fsyncing it when configured."""
+        fd = os.open(tmp_path, os.O_WRONLY | os.O_CREAT | os.O_EXCL, 0o666)
+        try:
+            for chunk in (memoryview(payload).cast("B"), memoryview(footer)):
+                offset = 0
+                while offset < len(chunk):
+                    offset += os.write(fd, chunk[offset:])
+            if self._fsync:
+                os.fsync(fd)
+        finally:
+            os.close(fd)
 
     def batch_set(
         self,
@@ -1284,7 +1468,9 @@ class HiCacheFile(HiCacheStorage):
     def _read_page(self, pool_name: str, key: str, host_pool, page_offset: int) -> bool:
         """Read one page from storage into host_pool at page_offset."""
         storage_key = self._log_key(pool_name, key)
-        data_page = self.get(storage_key, host_pool.get_dummy_flat_data_page())
+        data_page = self._get_for_pool(
+            storage_key, host_pool.get_dummy_flat_data_page(), host_pool
+        )
         if data_page is None:
             return False
         host_pool.set_from_flat_data_page(page_offset, data_page)
@@ -1296,7 +1482,7 @@ class HiCacheFile(HiCacheStorage):
         """Write one page from host_pool at page_offset to storage as raw bytes."""
         storage_key = self._log_key(pool_name, key)
         data_page = host_pool.get_data_page(page_offset, flat=True)
-        return self.set(storage_key, data_page)
+        return self._set_for_pool(storage_key, data_page, host_pool)
 
     def _batch_io_v2(self, transfers: List[PoolTransfer], op_fn):
         results: dict[str, List[bool]] = {}

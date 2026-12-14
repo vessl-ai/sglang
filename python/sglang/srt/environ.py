@@ -946,6 +946,16 @@ class Envs:
     SGLANG_HICACHE_FILE_BACKEND_ENABLE_METADATA_CACHE = EnvBool(False)
     # Positive cache TTL for filesystem metadata lookups (-1 disables positive expiration)
     SGLANG_HICACHE_FILE_BACKEND_METADATA_TTL = EnvFloat(5.0)
+    # Append a footer (host-pool format fingerprint + CRC32) to every file-backend
+    # page and verify it on read; a page that fails is a miss and is removed.
+    # Pages written without the footer are misses for an engine with it on, and
+    # footer pages are size mismatches (misses) for an engine with it off.
+    SGLANG_HICACHE_FILE_BACKEND_INTEGRITY = EnvBool(False)
+    # Optional deployment identity (e.g. checkpoint revision) mixed into the
+    # fingerprint, so pages of other weights under the same served name miss.
+    SGLANG_HICACHE_FILE_BACKEND_INTEGRITY_IDENTITY = EnvStr(None)
+    # fsync each page file before publishing it under its key.
+    SGLANG_HICACHE_FILE_BACKEND_FSYNC = EnvBool(False)
     # Buffer mode: staged prefetches pin their device anchor from IO commit
     # to consumption so eviction cannot waste the fetch. Cap = fraction of
     # the pool the pins may hold; 0 disables pinning.
