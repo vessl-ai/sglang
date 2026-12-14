@@ -291,15 +291,17 @@ def host_memory_preflight(
     aggregate stack-level checks whose constituent pools bill themselves at
     construction.
     """
-    shared_host_kv_owner = getattr(allocator, "shared_host_kv_owner", None)
-    if shared_host_kv_owner is not None:
+    from sglang.srt.mem_cache.pool_host.shared_host_kv import (
+        SharedHostKVTensorAllocator,
+        shared_host_kv_preflight,
+    )
+
+    if isinstance(allocator, SharedHostKVTensorAllocator):
         # One buffer for the whole TP group (SGLANG_HICACHE_SHARED_HOST_KV):
         # its owner charges it once against the host, the other ranks nothing.
-        from sglang.srt.mem_cache.pool_host.shared_host_kv import (
-            shared_host_kv_preflight,
+        return shared_host_kv_preflight(
+            mapping_lengths, owner=allocator.shared_host_kv_owner
         )
-
-        return shared_host_kv_preflight(mapping_lengths, owner=shared_host_kv_owner)
 
     available = _host_memory_budget.get()
     if available is not None:

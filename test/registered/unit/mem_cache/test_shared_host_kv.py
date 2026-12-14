@@ -730,14 +730,29 @@ class TestTornReads(unittest.TestCase):
 
 class TestBudgetAndConditions(unittest.TestCase):
     def test_owner_books_host_wide_and_others_book_nothing(self):
-        owner = SimpleNamespace(shared_host_kv_owner=True)
-        other = SimpleNamespace(shared_host_kv_owner=False)
+        owner = object.__new__(shk.SharedHostKVTensorAllocator)
+        owner.shared_host_kv_owner = True
+        other = object.__new__(shk.SharedHostKVTensorAllocator)
+        other.shared_host_kv_owner = False
         avail = base.HICACHE_HOST_MEMORY_RESERVE_BYTES + 100 * GiB
         with mock.patch("sglang.srt.mem_cache.host_memory.available_host_memory_bytes", return_value=avail), mock.patch.object(
             base, "ranks_per_host", return_value=4
         ):
             self.assertEqual(tuple(base.host_memory_preflight([60 * GiB], owner, "cpu")), (60 * GiB, 100 * GiB))
             self.assertEqual(tuple(base.host_memory_preflight([60 * GiB], other, "cpu")), (0, 0))
+
+    def test_stand_in_allocators_keep_the_per_rank_path(self):
+        # A mock or another allocator that happens to answer any attribute
+        # must not be taken for a shared one.
+        avail = base.HICACHE_HOST_MEMORY_RESERVE_BYTES + 100 * GiB
+        with mock.patch.object(base, "available_host_memory_bytes", return_value=avail), mock.patch.object(
+            base, "ranks_per_host", return_value=4
+        ):
+            stand_in = mock.MagicMock(spec=common.HostTensorAllocator)
+            stand_in.supports_hugetlb.return_value = False
+            result = base.host_memory_preflight([10 * GiB], stand_in, "cpu")
+        self.assertEqual(tuple(result), (10 * GiB, 25 * GiB))
+        self.assertIsNone(shk.shared_host_kv_state(mock.MagicMock()))
 
     def test_flag_off_preflight_still_divides_by_ranks(self):
         avail = base.HICACHE_HOST_MEMORY_RESERVE_BYTES + 100 * GiB

@@ -49,6 +49,7 @@ from sglang.srt.mem_cache.hicache_key_scheme import (
 )
 from sglang.srt.mem_cache.kv.memory.views import KVLayoutView, MLAKVView
 from sglang.srt.mem_cache.l2_transfer import L2Transfer, L2TransferEngine
+from sglang.srt.mem_cache.pool_host.shared_host_kv import shared_host_kv_state
 from sglang.srt.mem_cache.utils import get_storage_hash_str
 from sglang.srt.runtime_context import get_memory, get_parallel
 from sglang.srt.utils import get_device_module
@@ -1132,10 +1133,11 @@ class HiCacheController:
 
         transfers = self._l2_transfers(host_indices, device_indices, pool_transfers)
         shared_host = None
-        if self.shared_host_kv is not None:
+        shared_host_kv = shared_host_kv_state(self)
+        if shared_host_kv is not None:
             # Only TP rank 0 copies into the shared host buffer; the others keep
             # their per-rank transfers and still queue this op's ack below.
-            transfers, shared_host = self.shared_host_kv.on_write_submit(
+            transfers, shared_host = shared_host_kv.on_write_submit(
                 transfers, op.host_indices
             )
         completion = self.l2_transfer_engine.submit_device_to_host(transfers)
@@ -1286,9 +1288,10 @@ class HiCacheController:
         transfers = self._l2_load_transfers(
             host_indices, device_indices, pool_transfers
         )
+        shared_host_kv = shared_host_kv_state(self)
         shared_host = (
-            self.shared_host_kv.on_load_submit(op.host_indices)
-            if self.shared_host_kv is not None
+            shared_host_kv.on_load_submit(op.host_indices)
+            if shared_host_kv is not None
             else None
         )
         completion = self.l2_transfer_engine.submit_host_to_device(

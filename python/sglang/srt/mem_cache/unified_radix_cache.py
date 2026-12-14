@@ -64,7 +64,10 @@ from sglang.srt.mem_cache.buffer_mode.storage_existence_cache import (
 )
 from sglang.srt.mem_cache.capacity import owner_rows_ready
 from sglang.srt.mem_cache.common import RetractionBackup
-from sglang.srt.mem_cache.pool_host.shared_host_kv import SharedHostKVState
+from sglang.srt.mem_cache.pool_host.shared_host_kv import (
+    SharedHostKVState,
+    shared_host_kv_state,
+)
 from sglang.srt.mem_cache.hicache_storage import (
     PoolHitPolicy,
     PoolName,
@@ -2958,8 +2961,7 @@ class UnifiedRadixCache(BasePrefixCache):
 
     def _shared_host_kv(self) -> Optional[SharedHostKVState]:
         """SharedHostKVState when SGLANG_HICACHE_SHARED_HOST_KV is on, else None."""
-        state = getattr(self.cache_controller, "shared_host_kv", None)
-        return state if isinstance(state, SharedHostKVState) else None
+        return shared_host_kv_state(self.cache_controller)
 
     def has_ongoing_prefetch(self, handle: CacheRequestHandle) -> bool:
         return handle in self.ongoing_prefetch

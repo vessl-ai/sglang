@@ -800,6 +800,13 @@ class SharedHostKVState:
         return True
 
 
+def shared_host_kv_state(controller: Any) -> Optional[SharedHostKVState]:
+    """The controller's SharedHostKVState, or None (flag off, or a stand-in
+    controller that does not carry one)."""
+    state = getattr(controller, "shared_host_kv", None)
+    return state if isinstance(state, SharedHostKVState) else None
+
+
 def attach_shared_host_kv(host_pool_group: Any, cache_controller: Any) -> None:
     """Build the shared-host state for a freshly built HiCache stack.
 
