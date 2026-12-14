@@ -31,18 +31,20 @@ pub mod test_support {
     pub use crate::api_server::http::pre_generate::test_support::*;
     pub use crate::utils::runtime::test_support::*;
 }
+pub use message::buffers::ExternalBuffer;
 pub use message::config::{
     DefaultSamplingParams, DisaggregationMode, Http2Config, MetricsConfig, MmFamily, MmResample,
     MmSpec, MmVideoSpec, ModelConfig, RequestLogConfig, RustServerServerArgs, ServerArgs,
 };
 pub use message::multimodal::{MediaHints, MmItem};
 pub use message::request::{
-    DispatchFinishTime, GenerateRequest, MediaAdmission, MmData, ProcessorFetch,
+    DispatchFinishTime, FlatTopLogprobs, GenerateRequest, MediaAdmission, MmCancellation, MmData,
+    ProcessorFetch,
 };
 pub use message::sampling::SamplingParams;
 pub use message::types::TokenIds;
 pub use multi_modality::encoded::{
-    MRope, MmEncodedEntry, MmEncodedItem, MmMetaValue, MmModality, MmTokenIds,
+    MRope, MmEncodedEntry, MmEncodedItem, MmMetaValue, MmModality, MmTokenIds, feature_digest,
 };
 pub use multi_modality::payload::{ResolvedMediaWork, resolve_media_work};
 pub use multi_modality::worker::{MediaError, MmProcessOutput, MmProcessor, MmRequestInfo};
@@ -59,6 +61,9 @@ use crate::message::config::RuntimeConfig;
 use crate::utils::startup::{advertise_listener_ports, grpc_listen_addr, listen_addr, value_error};
 use crate::utils::{logging, runtime, shm::ShmSegment};
 
+/// Data past which `push_decode_result_batch` builds its frame without the GIL.
+const DETACHED_FRAME_BYTES: usize = 1 << 20;
+
 /// One drained request handed to Python by [`Server::recv_requests`]: the
 /// msgpack scalar header plus every non-scalar payload as a named buffer --
 /// `input_ids`, `token_ids_logprob`, and for a multimodal request the
@@ -66,13 +71,14 @@ use crate::utils::{logging, runtime, shm::ShmSegment};
 /// msgpack sidecar) that `RustMmProcessor.wrap_encoded` or an external
 /// package's wrapper consumes. An inline buffer is a numpy array, shaped, that
 /// **owns** the Rust vector (no copy); a shm buffer is a [`ShmBuffer`] naming
-/// the segment to map. `frozen`: immutable snapshot, so field access never
-/// contends on a borrow.
+/// the segment to map; an external buffer is the object its processor's
+/// [`ExternalBuffer`] built. `frozen`: immutable snapshot, so field access
+/// never contends on a borrow.
 #[pyclass(frozen, get_all)]
 pub struct IngressRequest {
     header: Py<PyBytes>,
-    /// `(name, numpy array | ShmBuffer)` in producer order; empty for control
-    /// requests.
+    /// `(name, numpy array | ShmBuffer | external buffer)` in producer order;
+    /// empty for control requests.
     buffers: Vec<(String, Py<PyAny>)>,
 }
 
@@ -133,7 +139,8 @@ impl ShmBuffer {
 }
 
 /// Hand one buffer across: the inline vector becomes a numpy array owning it,
-/// viewed with the buffer's shape; the shm segment becomes its name.
+/// viewed with the buffer's shape; the shm segment becomes its name; an
+/// external buffer becomes the object its processor builds.
 fn buffer_to_py(py: Python<'_>, buffer: message::buffers::Buffer) -> PyResult<(String, Py<PyAny>)> {
     use message::buffers::{BufferData, BufferStore};
     use numpy::{IntoPyArray, PyArrayMethods};
@@ -164,6 +171,7 @@ fn buffer_to_py(py: Python<'_>, buffer: message::buffers::Buffer) -> PyResult<(S
         BufferStore::Shm { segment, dtype } => {
             Py::new(py, ShmBuffer::new(segment, dtype.numpy(), shape))?.into_any()
         }
+        BufferStore::External(external) => external.into_py(py)?,
     };
     Ok((buffer.name, value))
 }
@@ -328,10 +336,17 @@ impl Server {
         data_cols: Vec<PyBackedBytes>,
     ) -> bool {
         let cols: Vec<&[u8]> = data_cols.iter().map(|d| d.as_ref()).collect();
-        self.push_frame(
-            py,
-            crate::message::response::frame_decode_batch_cols(header, &cols),
-        )
+        let frame = || crate::message::response::frame_decode_batch_cols(header, &cols);
+        // A frame of prompt logprobs can carry hundreds of MiB, whose copy
+        // would hold the scheduler's GIL. A decode step's small frame is copied
+        // in place: releasing the GIL would make the scheduler wait to take it
+        // back on every step.
+        let frame = if cols.iter().map(|c| c.len()).sum::<usize>() > DETACHED_FRAME_BYTES {
+            py.detach(frame)
+        } else {
+            frame()
+        };
+        self.push_frame(py, frame)
     }
 
     /// Push a control-request result. Blocks for backpressure; `False` only on

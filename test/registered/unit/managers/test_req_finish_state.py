@@ -6,8 +6,8 @@ from pathlib import Path
 from unittest.mock import patch
 
 from sglang.srt.managers import schedule_batch
+from sglang.srt.managers.req import Req
 from sglang.srt.managers.req_types import FINISH_ABORT, FINISH_LENGTH
-from sglang.srt.managers.schedule_batch import Req
 from sglang.srt.sampling.sampling_params import SamplingParams
 from sglang.test import field_writes
 from sglang.test.ci.ci_register import register_cpu_ci
@@ -29,6 +29,7 @@ _OWNER_SCOPES = {
     "Req._check_token_based_finish",
     "Req._check_str_based_finish",
     "Req._check_vocab_boundary_finish",
+    "Req._check_repetition_finish",
     "Req._cap_finished_len_at_max_new_tokens",
 }
 
@@ -87,7 +88,7 @@ class TestReqFinishMethods(CustomTestCase):
             routed_experts_start_len=-1,
         )
         req.logprob_start_len = 2
-        with patch("sglang.srt.managers.schedule_batch.get_parallel") as parallel:
+        with patch("sglang.srt.managers.req.get_parallel") as parallel:
             parallel().tp_rank = 0
             req.set_finish_with_abort("rejected at intake")
         self.assertEqual(list(req.origin_input_ids), [0])

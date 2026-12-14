@@ -6,14 +6,15 @@ distinct branch of `_check_repetition_finish` / `_has_repeating_pattern`."""
 import unittest
 from array import array
 
+from sglang.srt.managers.req import Req, apply_repetition_detection_gate
 from sglang.srt.managers.req_types import (
     FINISH_LENGTH,
     FINISH_MATCHED_TOKEN,
     FINISH_REPETITION,
 )
-from sglang.srt.managers.schedule_batch import Req, apply_repetition_detection_gate
 from sglang.srt.sampling.sampling_params import SamplingParams
 from sglang.test.ci.ci_register import register_cpu_ci
+from sglang.test.test_utils import published_topology
 
 register_cpu_ci(est_time=5, suite="base-a-test-cpu")
 
@@ -213,11 +214,6 @@ class TestRepetitionDetectionValidation(unittest.TestCase):
         self.assertIsNone(sp.repetition_detection)
 
 
-class _FakeServerArgs:
-    def __init__(self, enable_repetition_detection: bool):
-        self.enable_repetition_detection = enable_repetition_detection
-
-
 class TestApplyRepetitionDetectionGate(unittest.TestCase):
     """Regression for the request-intake gate (ServerArgs.enable_repetition_detection):
     flag off must null the field before it ever reaches a Req; flag on must
@@ -237,19 +233,22 @@ class TestApplyRepetitionDetectionGate(unittest.TestCase):
     def test_flag_off_nulls_repetition_detection(self):
         sp = self._normalized_sp()
         self.assertIsNotNone(sp.repetition_detection)
-        apply_repetition_detection_gate(_FakeServerArgs(False), sp)
+        with published_topology(enable_repetition_detection=False):
+            apply_repetition_detection_gate(sp)
         self.assertIsNone(sp.repetition_detection)
 
     def test_flag_on_preserves_repetition_detection(self):
         sp = self._normalized_sp()
         expected = dict(sp.repetition_detection)
-        apply_repetition_detection_gate(_FakeServerArgs(True), sp)
+        with published_topology(enable_repetition_detection=True):
+            apply_repetition_detection_gate(sp)
         self.assertEqual(sp.repetition_detection, expected)
 
     def test_flag_off_is_noop_when_field_already_none(self):
         sp = self._normalized_sp()
         sp.repetition_detection = None
-        apply_repetition_detection_gate(_FakeServerArgs(False), sp)
+        with published_topology(enable_repetition_detection=False):
+            apply_repetition_detection_gate(sp)
         self.assertIsNone(sp.repetition_detection)
 
 

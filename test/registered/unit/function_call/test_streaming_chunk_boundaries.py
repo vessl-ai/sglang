@@ -190,7 +190,7 @@ def _dsml(block: str, invoke: str = "invoke", parameter: str = "parameter"):
     )
 
 
-# thinkingmachines/Inkling-Small
+# thinkingmachines/Inkling-Small; inkling2 parses the same format.
 _INKLING = Sample(
     calls=tuple(
         f"<|message_model|>{name}<|content_invoke_tool_json|>"
@@ -352,6 +352,7 @@ SAMPLES = {
         special_tokens=_ARG_TAGS + ("<tool_calls>", "</tool_calls>", "<tool_sep>"),
     ),
     "inkling": _INKLING,
+    "inkling2": _INKLING,
     # Detokenized with spaces_between_special_tokens, the server default.
     "interns1": Sample(
         calls=_json_calls(
@@ -517,6 +518,19 @@ SAMPLES = {
     "qwen3_coder": _QWEN3_CODER,
     "spark25": Sample(calls=_GLM47.calls),
     # stepfun-ai/step3
+    "solar_open2": Sample(
+        calls=_calls(
+            "<|tool_call:start|>{name}\n{args}<|tool_call:end|>",
+            arg="<|tool_arg:start|>{k}<|tool_arg:value|>{v}<|tool_arg:end|>",
+        ),
+        special_tokens=(
+            "<|tool_call:start|>",
+            "<|tool_call:end|>",
+            "<|tool_arg:start|>",
+            "<|tool_arg:value|>",
+            "<|tool_arg:end|>",
+        ),
+    ),
     "step3": Sample(
         calls=_calls(
             "<｜tool_call_begin｜>\nfunction<｜tool_sep｜>"
@@ -528,6 +542,7 @@ SAMPLES = {
         suffix="\n<｜tool_calls_end｜>",
     ),
     "step3p5": _QWEN3_CODER,
+    "step5": _QWEN3_CODER,
     # arcee-ai/Trinity-Mini
     "trinity": Sample(calls=_HERMES.calls, separator="\n"),
     # XingChen-AGI/Xing4.0-29B-A4B
@@ -539,6 +554,9 @@ SAMPLES = {
         special_tokens=("<tool_call>", "</tool_call>"),
     ),
 }
+
+# GigaChat4 inherits the GCML tool-call format from GigaChat3.5.
+SAMPLES["gigachat4"] = SAMPLES["gigachat35"]
 
 # Parsers that cannot be driven from a fixed sample, with the reason.
 NOT_COVERED = {
@@ -556,7 +574,6 @@ _SECTION_END_DROPS_CALLS = "section end discards buffered calls"
 # (parser, mode) pairs that fail on main. Remove an entry when its fix lands.
 KNOWN_FAILURES = {
     ("hermes", "both_calls_in_one_chunk"): "`</tool_call>` leaks into content",
-    ("interns1", "one_token_per_chunk"): "drops a split start marker of call 2",
     ("mistral", "one_call_per_chunk"): _LATER_CALLS_TO_CONTENT,
     ("mistral", "both_calls_in_one_chunk"): _LATER_CALLS_TO_CONTENT,
     ("mistral", "one_token_per_chunk"): _LATER_CALLS_TO_CONTENT,
