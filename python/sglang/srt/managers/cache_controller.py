@@ -41,6 +41,7 @@ if TYPE_CHECKING:
 from sglang.srt.layers.dp_attention import (
     is_dp_attention_enabled,
 )
+from sglang.srt.mem_cache import l2_digest
 from sglang.srt.mem_cache.hicache_key_scheme import (
     UnifiedKVPlan,
     namespace_digest,
@@ -1111,6 +1112,7 @@ class HiCacheController:
             return
 
         op = CacheOperation.merge_ops(self.write_queue)
+        digest_plan = l2_digest.plan_backup(self, self.write_queue)
         host_indices, device_indices, pool_transfers = self._move_write_operation(op)
         self.write_queue.clear()
 
@@ -1131,6 +1133,7 @@ class HiCacheController:
                 completion.finish_event, transfers, writes=False
             )
 
+        completion = l2_digest.finish_backup(self, digest_plan, completion)
         self.ack_write_queue.append(
             HiCacheAck(
                 start_event=completion.start_event,
@@ -1256,6 +1259,7 @@ class HiCacheController:
         producer_id = self.layer_done_counter.update_producer()
         op = CacheOperation.merge_ops(self.load_queue)
         host_indices, device_indices, pool_transfers = self._move_op_indices(op)
+        digest_plan = l2_digest.plan_load(self, self.load_queue)
         self.load_queue.clear()
         producer_event = self.layer_done_counter.events[producer_id]
         producer_event.start_event.record()
@@ -1285,6 +1289,7 @@ class HiCacheController:
             # The submitted copy now orders moves of the rows it loads into.
             self.kv_storage.end_load_reservations()
 
+        completion = l2_digest.finish_load(self, digest_plan, completion)
         self.ack_load_queue.append(
             HiCacheAck(
                 start_event=completion.start_event,
