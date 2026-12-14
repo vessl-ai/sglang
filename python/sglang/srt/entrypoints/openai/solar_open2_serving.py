@@ -4,11 +4,9 @@ and the glue-before-flush order of rule 4 sit at the call sites.
 
 1. ``validate_request`` -- ``reasoning_effort`` must name a tier, in the
    request field (typed upstream) and in ``chat_template_kwargs`` (untyped):
-   anything else would silently pre-close the think block and skip the FSM
-   budget.
-2. ``normalize_reasoning_effort`` -- hands the requested effort and the tools
-   flag to the scheduler-side FSM through ``custom_params`` (budget table in
-   ``solar_open2_fsm``), then lower-cases the effort and folds xhigh/max to
+   anything else would silently pre-close the think block.
+2. ``normalize_reasoning_effort`` -- records the requested effort and the
+   tools flag in ``custom_params``, then lower-cases the effort and folds xhigh/max to
    "high" for the chat template, which opens thinking only for medium/high
    with an exact, case-sensitive test.
 3. ``injects_single_call_stop`` -- ``tool_choice="auto"`` with
@@ -37,13 +35,17 @@ from sglang.srt.function_call.solar_open2_detector import (
     TOOL_CALL_END,
     TOOL_CALL_START,
 )
-from sglang.srt.sampling.solar_open2_fsm import EFFORT_PARAM, TOOLS_PARAM
 
 logger = logging.getLogger(__name__)
 
+# custom_params keys recording the requested reasoning effort (before the
+# template fold) and whether a tool call could be answered at all.
+EFFORT_PARAM = "solar_reasoning_effort"
+TOOLS_PARAM = "solar_tools_available"
+
 PARSER_NAME = "solar_open2"
 # The template opens thinking only for medium/high; an effort above high would
-# otherwise silently disable reasoning (the FSM still budgets the requested one).
+# otherwise silently disable reasoning.
 EFFORT_FOLD = ("xhigh", "max")
 EFFORT_TIERS = get_args(ReasoningEffortTier)
 
@@ -51,7 +53,7 @@ EFFORT_TIERS = get_args(ReasoningEffortTier)
 def is_solar_cell(
     reasoning_parser: Optional[str], tool_call_parser: Optional[str]
 ) -> bool:
-    """Either Solar parser marks a Solar cell (the FSM reads custom_params)."""
+    """Either Solar parser marks a Solar cell."""
     return PARSER_NAME in (reasoning_parser, tool_call_parser)
 
 
@@ -104,9 +106,7 @@ def normalize_reasoning_effort(
     request: ChatCompletionRequest, tools_available: bool
 ) -> None:
     """Rule 2. ``tools_available``: whether a tool call can be answered at all
-    (tools offered, tool_choice not "none", a parser configured); the FSM
-    forbids ``<|tool_call:start|>`` everywhere when it cannot (see
-    ``solar_open2_fsm.TOOLS_PARAM``)."""
+    (tools offered, tool_choice not "none", a parser configured)."""
     ctk = request.chat_template_kwargs
     requested = (
         request.reasoning_effort
@@ -114,7 +114,7 @@ def normalize_reasoning_effort(
         else (ctk or {}).get("reasoning_effort")
     )
     # custom_params rides SamplingParams to the Req. The entrypoint owns the
-    # effort key: a value a client put there itself is not a budget override.
+    # effort key: a value a client put there itself is not kept.
     custom = dict(request.custom_params or {})
     custom.pop(EFFORT_PARAM, None)
     if isinstance(requested, str) and requested.strip():
