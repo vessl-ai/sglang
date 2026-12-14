@@ -942,6 +942,17 @@ class Envs:
     SGLANG_CACHE_OBS = EnvBool(False)
     # Seconds between CACHEOBS summary lines (eviction histograms, counters).
     SGLANG_CACHE_OBS_SUMMARY_S = EnvFloat(60.0)
+    # L3 host probation: KV that an L3 prefetch put in the host pool leaves the
+    # host before other host KV (LRU among itself) until a later request loads
+    # it back to the GPU (the reading request's own load-back does not count).
+    # Off: unchanged.
+    SGLANG_HICACHE_L3_HOST_PROBATION = EnvBool(False)
+    # Cache-mode L3 prefetch staging cap as a fraction of the host pool, in
+    # (0, 0.5] (larger values count as 0.5): it replaces the fixed 0.5, and a
+    # prefetch starts only while the reserved spans plus its own stay within
+    # it (a prefetch with none ahead of it may exceed it alone). 0: off (0.5,
+    # checked before adding the new span).
+    SGLANG_HICACHE_STAGING_MAX_FRAC = EnvFloat(0.0)
     # File backend (L3) reads in a reader process per rank (a standard-library
     # script, storage/file/file_read_helper.py), so page-file reads do not
     # compete with the scheduler for the GIL. The helper reads one storage

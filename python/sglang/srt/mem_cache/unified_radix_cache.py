@@ -159,6 +159,13 @@ from sglang.srt.utils.rank_consensus_checker import rank_consensus
 T = TypeVar("T")
 
 
+def _probation_tag(rid) -> int:
+    """Nonzero tag naming a request in the L3 host probation marks; the same
+    on every rank (no per-process hash seed)."""
+    digest = zlib.crc32(str(rid).encode()) | (zlib.adler32(str(rid).encode()) << 32)
+    return (digest & ((1 << 63) - 1)) or 1
+
+
 def _c128_transfer_num_pages(transfers: Sequence[PoolTransfer], page_size: int) -> int:
     num_pages = 0
     for transfer in transfers:
@@ -231,6 +238,9 @@ class _OngoingPrefetch(NamedTuple):
 class UnifiedRadixCache(BasePrefixCache):
     # Unlimited-OCR v2 split-document KV reuse; None for every other model.
     uocr_doc_reuse: Optional[DocReuse] = None
+    # L3 host probation (SGLANG_HICACHE_L3_HOST_PROBATION), set by
+    # _init_env_knobs; off leaves host eviction in strategy order.
+    l3_host_probation: bool = False
     # Whether eviction walks every component in one joint LRU order; set from the
     # eviction policy at construction (a cache built piecemeal walks per component).
     evicts_by_joint_lru: bool = False
@@ -701,7 +711,19 @@ class UnifiedRadixCache(BasePrefixCache):
         if cc is None:
             return
         obs = get_cache_observer()
+        if envs.SGLANG_HICACHE_L3_HOST_PROBATION.get():
+            if self.host_memory_mode == "buffer_only":
+                logger.warning(
+                    "SGLANG_HICACHE_L3_HOST_PROBATION ignored in buffer-only host mode"
+                )
+            else:
+                self.l3_host_probation = True
+                logger.info(
+                    "HiCache L3 host probation: L3-read host KV is evicted first "
+                    "until another request loads it back"
+                )
         if obs.enabled:
+            obs.host_lock_fn = self._obs_host_locks
             anchor_pool = cc.mem_pool_host.anchor_entry.host_pool
             obs.attach_host_pool(anchor_pool.size, self.page_size)
             obs.prefetch_stats_fn = lambda: self._prefetch_outcome_stats
@@ -1973,9 +1995,87 @@ class UnifiedRadixCache(BasePrefixCache):
             # The tree never holds host values in buffer mode, and staging
             # is operation-owned (freed at each ack): nothing is evictable.
             return 0
+        obs = get_cache_observer()
+        probation_before = self._probation_evicted_tokens() if obs.enabled else 0
         result = self.tree_core.drive_host_eviction(component_type, num_tokens)
         self._apply_eviction_result(result)
+        if obs.enabled:
+            obs.on_host_evict_split(
+                result.tracker.get(BASE_COMPONENT_TYPE, 0),
+                self._probation_evicted_tokens() - probation_before,
+            )
         return result.tracker.get(component_type, 0)
+
+    # ---- L3 host probation (SGLANG_HICACHE_L3_HOST_PROBATION) ----
+
+    def _probation_evicted_tokens(self) -> int:
+        # Observation only: a tree core without the counter reads as 0.
+        try:
+            return int(self.tree_core.host_probation_evicted_tokens())
+        except Exception:
+            return 0
+
+    def _mark_l3_probation(
+        self, rid, inserted_host_node: Optional[NodeId], loaded_tokens: int
+    ) -> None:
+        """The host KV this prefetch just put in the tree (the last
+        `loaded_tokens` of the path to `inserted_host_node`) goes on
+        probation under the reading request's tag."""
+        if inserted_host_node is None or loaded_tokens <= 0:
+            return
+        marked = self.tree_core.set_host_probation_path(
+            inserted_host_node, loaded_tokens, _probation_tag(rid)
+        )
+        get_cache_observer().on_probation(marked=marked)
+
+    def _promote_l3_probation(self, node_id: NodeId, kv_tokens: int, req) -> None:
+        """A host hit loaded the last `kv_tokens` of the path to `node_id`
+        back to the GPU: nodes on probation from another request's read are
+        promoted (the reading request's own load-back is not a reuse)."""
+        keep = _probation_tag(req.rid) if req is not None else 0
+        promoted = self.tree_core.clear_host_probation_path(node_id, kv_tokens, keep)
+        get_cache_observer().on_probation(promoted=promoted)
+
+    def _obs_host_locks(self) -> dict:
+        """SGLANG_CACHE_OBS summary: host memory held per reason. For tree
+        host locks (prefetch anchors, L3 writes waiting for their ack, load-
+        backs in flight): lock count, distinct root-path tokens under them, and
+        the part of those not on the GPU (`host_only`). For prefetch staging:
+        allocated tokens, and those whose read finished and wait for the
+        request's admission (`staged_done`)."""
+        groups: dict[str, list] = {"pf_anchor": [], "backup": [], "load_back": []}
+        staging = staged_done = 0
+        for info in self.ongoing_prefetch.values():
+            if info.anchor_lock_params is not None:
+                groups["pf_anchor"].append(info.anchor_node_id)
+            if info.host_indices is not None:
+                n = len(info.host_indices)
+                staging += n
+                if getattr(info.operation, "io_end_time", None) is not None:
+                    staged_done += n
+        for entry in self.ongoing_backup.values():
+            groups["backup"].append(entry[0])
+        for entry in self.ongoing_load_back.values():
+            for receipt in entry if isinstance(entry, list) else (entry,):
+                groups["load_back"].append(receipt.node_id)
+        out: dict = {"staging": staging, "staged_done": staged_done}
+        for reason, node_ids in groups.items():
+            ids = list(dict.fromkeys(node_ids))
+            seen: dict = {}
+            if ids:
+                for path in self.tree_core.collect_path_info(ids):
+                    for info in path:
+                        seen[info.node_id] = info
+            out[reason] = {
+                "n": len(node_ids),
+                "tok": sum(i.path_end - i.path_start for i in seen.values()),
+                "host_only": sum(
+                    i.path_end - i.path_start
+                    for i in seen.values()
+                    if i.full_value_len is None
+                ),
+            }
+        return out
 
     # ---- Decode retraction ----
 
@@ -2526,6 +2626,8 @@ class UnifiedRadixCache(BasePrefixCache):
 
         # Commit the loaded KV back onto the node + apply its emitted actions.
         self._commit_load_back(node_id, device_indices, kv_xfer, comp_xfers)
+        if self.l3_host_probation and kv_tokens > 0:
+            self._promote_l3_probation(node_id, kv_tokens, req)
         self.name_loaded_window_rows_by_owner(aux_xfers)
 
         receipt = _OngoingLoadBack(
@@ -2795,7 +2897,16 @@ class UnifiedRadixCache(BasePrefixCache):
             # spend the re-issue budget the admission-time device-hit-loss
             # re-query needs once the device match evicts while queued.
             return
-        if not buffer_mode and self.cache_controller.prefetch_rate_limited():
+        cc = self.cache_controller
+        if not buffer_mode and (
+            cc.prefetch_rate_limited()
+            or (
+                getattr(cc, "staging_cap_strict", False) is True
+                and cc.prefetch_tokens_occupied > 0
+                and cc.prefetch_tokens_occupied + prefetch_length
+                > cc.prefetch_capacity_limit
+            )
+        ):
             self._count_prefetch_outcome("declined_rate_limited")
             # Paced: the limiter clears as transfers finish, not on the next pass.
             self.storage_prefetch_retries.poll_miss(req_id, storage_hit_end)
@@ -3298,6 +3409,12 @@ class UnifiedRadixCache(BasePrefixCache):
             )
             loaded_from_storage = 0
         else:
+            if self.l3_host_probation:
+                self._mark_l3_probation(
+                    request.rid,
+                    insert_result.inserted_host_node,
+                    completed_tokens - insert_result.prefix_len,
+                )
             commit_actions: list[CacheAction | ComponentAction] = []
             self.tree_core.commit_hicache_transfers(
                 last_host_node_id,
@@ -4854,6 +4971,15 @@ class UnifiedRadixCache(BasePrefixCache):
         if self.enable_storage:
             # After the drain: a prefetch it retired is not voted on.
             self._vote_prefetch_deadlines()
+            obs = get_cache_observer()
+            if obs.enabled and self.buffer_pipeline is None:
+                obs.sample_staging(
+                    sum(
+                        len(info.host_indices)
+                        for info in self.ongoing_prefetch.values()
+                        if info.host_indices is not None
+                    )
+                )
         if self.buffer_pipeline is not None:
             self.buffer_pipeline.flush_pending_writes()
         if self.enable_storage_metrics and self.storage_metrics_collector is not None:

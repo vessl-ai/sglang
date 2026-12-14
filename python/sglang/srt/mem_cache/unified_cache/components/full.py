@@ -251,11 +251,15 @@ class FullComponent(TreeComponent):
         self._evict_device_last_node = None
         self._host_eviction_heap = None
 
+    def _host_eviction_key(self, node: UnifiedTreeNode):
+        # Leaves on L3 host probation first; with none, the strategy alone.
+        return (node.host_probation == 0, self.session_ref_eviction_strategy(node))
+
     def on_host_leaf_added(self, node: UnifiedTreeNode) -> None:
         if self._host_eviction_heap is not None:
             heapq.heappush(
                 self._host_eviction_heap,
-                (self.session_ref_eviction_strategy(node), node),
+                (self._host_eviction_key(node), node),
             )
 
     def drive_host_eviction(
@@ -272,7 +276,7 @@ class FullComponent(TreeComponent):
             return
         if self._host_eviction_heap is None:
             self._host_eviction_heap = [
-                (self.session_ref_eviction_strategy(n), n)
+                (self._host_eviction_key(n), n)
                 for n in self.tree_core.evictable_host_leaves
             ]
             heapq.heapify(self._host_eviction_heap)

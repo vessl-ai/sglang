@@ -1001,6 +1001,24 @@ class RustUnifiedTreeCore(UnifiedTreeCoreInterface):
         )
         return self._fill_evict_result(binding_result, DriveHostEvictionResult())
 
+    # ==== L3 host probation (SGLANG_HICACHE_L3_HOST_PROBATION) ====
+
+    def set_host_probation_path(
+        self, node_id: NodeId, num_tokens: int, tag: int
+    ) -> int:
+        return self._binding.set_host_probation_path(node_id, num_tokens, tag)
+
+    def clear_host_probation_path(
+        self, node_id: NodeId, num_tokens: int, keep_tag: int
+    ) -> int:
+        return self._binding.clear_host_probation_path(node_id, num_tokens, keep_tag)
+
+    def host_probation_of(self, node_id: NodeId) -> int:
+        return self._binding.host_probation_of(node_id)
+
+    def host_probation_evicted_tokens(self) -> int:
+        return self._binding.host_probation_evicted_tokens()
+
     def evict_excess_path_states(
         self,
         tail_node_id: NodeId,

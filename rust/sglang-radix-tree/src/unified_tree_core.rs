@@ -29,6 +29,10 @@ use crate::unified_lru_list::{
 };
 use crate::unified_lru_list::{JointLRU, UnifiedLRUList};
 
+/// Full host eviction key: (not on L3 probation, strategy priority); lower
+/// evicts first.
+pub(crate) type HostEvictionKey = (bool, PriorityKey);
+
 // A 42-bit mask keeps digest multiplication by 1_000_003 within i64.
 const COEXIST_RECLAIM_DIGEST_MULTIPLIER: i64 = 1_000_003;
 const COEXIST_RECLAIM_DIGEST_MASK: i64 = (1 << 42) - 1;
@@ -645,7 +649,9 @@ pub struct UnifiedTreeCore<K: ChildKeyType> {
     /// Device-eviction candidates; the lowest priority is popped first.
     pub(crate) full_evict_device_heap: BinaryHeap<Reverse<(PriorityKey, NodeIdx_)>>,
     /// Kept across one Full device-eviction walk: no priority changes mid-walk.
-    pub(crate) full_evict_host_heap: Option<BinaryHeap<Reverse<(PriorityKey, NodeIdx_)>>>,
+    pub(crate) full_evict_host_heap: Option<BinaryHeap<Reverse<(HostEvictionKey, NodeIdx_)>>>,
+    /// Full host tokens freed from leaves still on L3 probation (observation).
+    host_probation_evicted_tokens: u64,
     /// Mamba states of the running state_cost walk; the lowest priority is popped first.
     pub(crate) mamba_cost_heap: BinaryHeap<Reverse<(CostPriority, NodeIdx_)>>,
     /// The state_cost watermark: the highest priority evicted so far.
@@ -1046,6 +1052,7 @@ impl<K: ChildKeyType> UnifiedTreeCore<K> {
             lru_lists: Self::new_lru_lists(),
             full_evict_device_heap: BinaryHeap::new(),
             full_evict_host_heap: None,
+            host_probation_evicted_tokens: 0,
             mamba_cost_heap: BinaryHeap::new(),
             mamba_cost_watermark: 0.0,
             eviction_strategy: get_eviction_strategy(
@@ -2467,6 +2474,7 @@ impl<K: ChildKeyType> UnifiedTreeCore<K> {
         let child_namespace = child.namespace.clone();
         let child_external_cache_stored = child.external_cache_stored;
         let child_rotation_base = child.rotation_base;
+        let child_host_probation = child.host_probation;
         let child_tlru_history_len = child.tlru_history_len;
         let (key_head, key_tail) = child.key.split_at(split_len);
         // key_head keeps the original key's first page, which keys the parent's child map.
@@ -2485,6 +2493,8 @@ impl<K: ChildKeyType> UnifiedTreeCore<K> {
         );
         self.arena.node_mut(new_node_id).external_cache_stored = child_external_cache_stored;
         self.arena.node_mut(new_node_id).rotation_base = child_rotation_base;
+        // Both halves came from the same read.
+        self.arena.node_mut(new_node_id).host_probation = child_host_probation;
         if self.tlru_bookkeeping {
             // Splitting preserves the suffix's depth and branch history.
             let prefix_len = self
@@ -2701,11 +2711,11 @@ impl<K: ChildKeyType> UnifiedTreeCore<K> {
         if is_evictable_host_leaf {
             if !self.evictable_host_leaves.contains(node_id) {
                 self.evictable_host_leaves.add(node_id);
-                if let Some(heap) = self.full_evict_host_heap.as_mut() {
-                    let key = self
-                        .eviction_strategy
-                        .get_priority(self.arena.node(node_id));
-                    heap.push(Reverse((key, node_id)));
+                if self.full_evict_host_heap.is_some() {
+                    let key = self.host_eviction_key_(node_id);
+                    if let Some(heap) = self.full_evict_host_heap.as_mut() {
+                        heap.push(Reverse((key, node_id)));
+                    }
                 }
             }
         } else {
@@ -3399,6 +3409,89 @@ impl<K: ChildKeyType> UnifiedTreeCore<K> {
     /// Atomically evict all components on a host leaf.
     ///
     /// All freed tokens are accumulated into *tracker*.
+    /// Full host eviction order: leaves on L3 probation first, then the
+    /// eviction strategy's priority. With no node on probation the order is
+    /// the strategy's alone.
+    pub(crate) fn host_eviction_key_(&self, node_id: NodeIdx_) -> HostEvictionKey {
+        let node = self.arena.node(node_id);
+        (
+            node.host_probation == 0,
+            self.eviction_strategy.get_priority(node),
+        )
+    }
+
+    /// Put the Full host copies the last `num_tokens` tokens of the root path
+    /// ending at `node_id` hold on L3 probation with `tag` (nonzero). Walks up
+    /// from `node_id`; nodes without a Full host value are skipped. Returns
+    /// the tokens marked.
+    pub fn set_host_probation_path(
+        &mut self,
+        node_id: NodeId,
+        num_tokens: usize,
+        tag: u64,
+    ) -> Result<usize, NodeAccessError> {
+        assert!(tag != 0, "set_host_probation_path: the tag must be nonzero");
+        let mut cur = self.arena.resolve(node_id)?;
+        let mut covered = 0;
+        let mut marked = 0;
+        while covered < num_tokens {
+            let node = self.arena.node(cur);
+            if node.is_root() {
+                break;
+            }
+            let len = node.key.atom_len();
+            let parent = node.parent();
+            if node.has_host_value(FULL) {
+                self.arena.node_mut(cur).host_probation = tag;
+                marked += len;
+            }
+            covered += len;
+            cur = parent;
+        }
+        Ok(marked)
+    }
+
+    /// A load-back of the last `num_tokens` tokens of the root path ending at
+    /// `node_id`: clear the L3 probation of those nodes unless it carries
+    /// `keep_tag` (the reading request's own load-back is not a reuse; 0
+    /// keeps none). Returns the tokens promoted.
+    pub fn clear_host_probation_path(
+        &mut self,
+        node_id: NodeId,
+        num_tokens: usize,
+        keep_tag: u64,
+    ) -> Result<usize, NodeAccessError> {
+        let mut cur = self.arena.resolve(node_id)?;
+        let mut covered = 0;
+        let mut promoted = 0;
+        while covered < num_tokens {
+            let node = self.arena.node(cur);
+            if node.is_root() {
+                break;
+            }
+            let len = node.key.atom_len();
+            let parent = node.parent();
+            let tag = node.host_probation;
+            if tag != 0 && tag != keep_tag {
+                self.arena.node_mut(cur).host_probation = 0;
+                promoted += len;
+            }
+            covered += len;
+            cur = parent;
+        }
+        Ok(promoted)
+    }
+
+    /// The node's L3 probation tag (0: not on probation).
+    pub fn host_probation_of(&self, node_id: NodeId) -> Result<u64, NodeAccessError> {
+        Ok(self.arena.node(self.arena.resolve(node_id)?).host_probation)
+    }
+
+    /// Full host tokens freed so far from leaves on L3 probation.
+    pub fn host_probation_evicted_tokens(&self) -> u64 {
+        self.host_probation_evicted_tokens
+    }
+
     pub fn evict_host_leaf_(
         &mut self,
         node_id: NodeIdx_,
@@ -3412,6 +3505,7 @@ impl<K: ChildKeyType> UnifiedTreeCore<K> {
             "node {node_id} is not an H-leaf"
         );
         self.record_remove_event_(node_id, StorageMedium::Cpu);
+        let on_probation = self.arena.node(node_id).host_probation != 0;
         for i in 0..self.components.len() {
             let component_type = self.components[i].component_type();
             let (_, host_freed) = self.evict_component_and_detach_lru_(
@@ -3423,6 +3517,9 @@ impl<K: ChildKeyType> UnifiedTreeCore<K> {
                 EvictLayer::All,
                 None,
             );
+            if on_probation && component_type == FULL {
+                self.host_probation_evicted_tokens += host_freed as u64;
+            }
             *tracker.entry(component_type).or_insert(0) += host_freed;
         }
         self.evictable_host_leaves.discard(node_id);

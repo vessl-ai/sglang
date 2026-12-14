@@ -165,6 +165,10 @@ class UnifiedTreeNode:
         # inserting request's host base, copied on split, read through
         # req.last_node at alloc time. None when sharding is off.
         self.rotation_base: Optional[int] = None
+        # Nonzero while the Full host copy came from an L3 read no later
+        # request has loaded back (SGLANG_HICACHE_L3_HOST_PROBATION): the
+        # reading request's tag. Host eviction takes such leaves first.
+        self.host_probation = 0
 
     def component(self, component_type: ComponentType) -> ComponentData:
         return self.component_data[component_type]
@@ -1656,6 +1660,8 @@ class UnifiedTreeCore(UnifiedTreeCoreInterface):
         # The rotation base is constant along a chain (position-page P keeps
         # owner (b + P) % N on both sides of the split).
         new_node.rotation_base = child.rotation_base
+        # Both halves came from the same L3 read.
+        new_node.host_probation = child.host_probation
 
         child.parent = new_node
         child.key = child.key[split_len:]
@@ -2346,6 +2352,7 @@ class UnifiedTreeCore(UnifiedTreeCoreInterface):
         assert self._is_host_leaf(node), f"node {node.id} is not an H-leaf"
 
         self.kv_events.record_remove(node, medium=StorageMedium.CPU)
+        on_probation = node.host_probation != 0
         for comp in self.components:
             _, hf = self._evict_component_and_detach_lru(
                 node,
@@ -2356,6 +2363,10 @@ class UnifiedTreeCore(UnifiedTreeCoreInterface):
                 host_frees=host_frees,
                 cache_actions=cache_actions,
             )
+            if on_probation and comp.component_type == BASE_COMPONENT_TYPE:
+                self._host_probation_evicted_tokens = (
+                    self.host_probation_evicted_tokens() + hf
+                )
             tracker[comp.component_type] += hf
         self.evictable_host_leaves.discard(node)
         self._remove_leaf_from_parent(node)
@@ -3090,6 +3101,50 @@ class UnifiedTreeCore(UnifiedTreeCoreInterface):
             )
         self._update_evictable_leaf_sets(node)
         return cache_actions
+
+    # ==== L3 host probation (SGLANG_HICACHE_L3_HOST_PROBATION) ====
+
+    def set_host_probation_path(
+        self, node_id: NodeId, num_tokens: int, tag: int
+    ) -> int:
+        """Put the Full host copies of the last ``num_tokens`` tokens of the
+        root path ending at ``node_id`` on L3 probation with ``tag``
+        (nonzero); nodes without a Full host value are skipped. Returns the
+        tokens marked."""
+        assert tag != 0
+        node = self.node_by_id(node_id)
+        covered = marked = 0
+        while covered < num_tokens and node is not None and node.parent is not None:
+            n = len(node.key)
+            if node.backuped:
+                node.host_probation = tag
+                marked += n
+            covered += n
+            node = node.parent
+        return marked
+
+    def clear_host_probation_path(
+        self, node_id: NodeId, num_tokens: int, keep_tag: int
+    ) -> int:
+        """A load-back of the last ``num_tokens`` tokens of the root path
+        ending at ``node_id``: clear their L3 probation unless it carries
+        ``keep_tag`` (0 keeps none). Returns the tokens promoted."""
+        node = self.node_by_id(node_id)
+        covered = promoted = 0
+        while covered < num_tokens and node is not None and node.parent is not None:
+            n = len(node.key)
+            if node.host_probation != 0 and node.host_probation != keep_tag:
+                node.host_probation = 0
+                promoted += n
+            covered += n
+            node = node.parent
+        return promoted
+
+    def host_probation_of(self, node_id: NodeId) -> int:
+        return self.node_by_id(node_id).host_probation
+
+    def host_probation_evicted_tokens(self) -> int:
+        return getattr(self, "_host_probation_evicted_tokens", 0)
 
     def finish_load_back(self, anchor_node_id: NodeId) -> None:
         """Finalize H->D load-back state along the anchor's root path.

@@ -371,6 +371,10 @@ def check_dcp_l3_extra_pool(entry: Any, anchor: Any) -> None:
 
 
 class HiCacheController:
+    # SGLANG_HICACHE_STAGING_MAX_FRAC: the cache-mode prefetch cap counts the
+    # new span too.
+    staging_cap_strict = False
+
     # Stamp each prefetch operation's IO start, first KV batch and IO end
     # (perf_counter) on the IO thread; set by the tree cache when a reader of
     # the stamps (SGLANG_CACHE_OBS or a prefetch deadline) is on. Off: no
@@ -787,9 +791,23 @@ class HiCacheController:
             else:
                 # Leave half the pool for write-back. Prefetch occupancy counts
                 # logical tokens, not physical rows on each DCP rank.
-                self.prefetch_capacity_limit = int(
-                    0.5 * self.mem_pool_host.logical_size
-                )
+                staging_frac = float(envs.SGLANG_HICACHE_STAGING_MAX_FRAC.get())
+                if staging_frac > 0:
+                    # A lower cap that also counts the new span.
+                    self.staging_cap_strict = True
+                    self.prefetch_capacity_limit = int(
+                        min(staging_frac, 0.5) * self.mem_pool_host.logical_size
+                    )
+                    logger.info(
+                        "HiCache prefetch staging cap: %d tokens (%.3f of the host "
+                        "pool, new span included)",
+                        self.prefetch_capacity_limit,
+                        min(staging_frac, 0.5),
+                    )
+                else:
+                    self.prefetch_capacity_limit = int(
+                        0.5 * self.mem_pool_host.logical_size
+                    )
             # tracking the number of tokens locked in prefetching, updated by the main scheduler thread
             self.prefetch_tokens_occupied = 0
 

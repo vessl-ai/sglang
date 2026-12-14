@@ -2235,6 +2235,41 @@ macro_rules! tree_core_methods {
                     .map_err(node_access_error)
             }
 
+            /// Put the last `num_tokens` tokens of a root path on L3 host probation.
+            fn set_host_probation_path(
+                &self,
+                py: Python<'_>,
+                node_id: NodeId,
+                num_tokens: usize,
+                tag: u64,
+            ) -> PyResult<usize> {
+                py.detach(|| self.core().set_host_probation_path(node_id, num_tokens, tag))
+                    .map_err(node_access_error)
+            }
+
+            /// Promote the last `num_tokens` tokens of a loaded root path off L3 host probation.
+            fn clear_host_probation_path(
+                &self,
+                py: Python<'_>,
+                node_id: NodeId,
+                num_tokens: usize,
+                keep_tag: u64,
+            ) -> PyResult<usize> {
+                py.detach(|| self.core().clear_host_probation_path(node_id, num_tokens, keep_tag))
+                    .map_err(node_access_error)
+            }
+
+            /// The node's L3 host probation tag (0: none).
+            fn host_probation_of(&self, py: Python<'_>, node_id: NodeId) -> PyResult<u64> {
+                py.detach(|| self.core().host_probation_of(node_id))
+                    .map_err(node_access_error)
+            }
+
+            /// Full host tokens freed so far from leaves on L3 host probation.
+            fn host_probation_evicted_tokens(&self, py: Python<'_>) -> u64 {
+                self.core_attached(py).host_probation_evicted_tokens()
+            }
+
             /// Build transfers for a node with no stored or pending external copy.
             fn build_external_linker_offload_transfers(
                 &self,
@@ -3535,6 +3570,41 @@ macro_rules! tree_core_binding {
             /// Clear the in-flight H->D marks on the anchor's root path at ack time.
             fn finish_load_back(&self, py: Python<'_>, anchor_node_id: NodeId) -> PyResult<()> {
                 catch_native_panic(|| self.inner.finish_load_back(py, anchor_node_id))
+            }
+
+            /// Put the last `num_tokens` tokens of a root path on L3 host probation.
+            fn set_host_probation_path(
+                &self,
+                py: Python<'_>,
+                node_id: NodeId,
+                num_tokens: usize,
+                tag: u64,
+            ) -> PyResult<usize> {
+                catch_native_panic(|| self.inner.set_host_probation_path(py, node_id, num_tokens, tag))
+            }
+
+            /// Promote the last `num_tokens` tokens of a loaded root path off L3 host probation.
+            fn clear_host_probation_path(
+                &self,
+                py: Python<'_>,
+                node_id: NodeId,
+                num_tokens: usize,
+                keep_tag: u64,
+            ) -> PyResult<usize> {
+                catch_native_panic(|| {
+                    self.inner
+                        .clear_host_probation_path(py, node_id, num_tokens, keep_tag)
+                })
+            }
+
+            /// The node's L3 host probation tag (0: none).
+            fn host_probation_of(&self, py: Python<'_>, node_id: NodeId) -> PyResult<u64> {
+                catch_native_panic(|| self.inner.host_probation_of(py, node_id))
+            }
+
+            /// Full host tokens freed so far from leaves on L3 host probation.
+            fn host_probation_evicted_tokens(&self, py: Python<'_>) -> PyResult<u64> {
+                catch_native_panic(|| Ok(self.inner.host_probation_evicted_tokens(py)))
             }
 
             /// Build transfers for a node with no stored or pending external copy.

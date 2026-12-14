@@ -263,15 +263,12 @@ impl<K: ChildKeyType> TreeComponent<K> for FullComponent {
             return;
         }
         if tree_core.full_evict_host_heap.is_none() {
-            let arena = &tree_core.arena;
-            let strategy = &tree_core.eviction_strategy;
-            tree_core.full_evict_host_heap = Some(
-                tree_core
-                    .evictable_host_leaves
-                    .iter()
-                    .map(|id| Reverse((strategy.get_priority(arena.node(id)), id)))
-                    .collect(),
-            );
+            let heap = tree_core
+                .evictable_host_leaves
+                .iter()
+                .map(|id| Reverse((tree_core.host_eviction_key_(id), id)))
+                .collect();
+            tree_core.full_evict_host_heap = Some(heap);
         }
         while tracker[&ct] < num_tokens {
             let Some(Reverse((_, x))) = tree_core

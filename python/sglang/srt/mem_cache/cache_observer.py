@@ -131,6 +131,13 @@ class CacheObserver:
         self.ev_idle = _Hist()
         self.ev_uses: dict[int, int] = defaultdict(int)
         self.counters: dict[str, int] = defaultdict(int)
+        # L3 host probation: host lock breakdown (a callable set by the tree
+        # cache) and the allocated prefetch staging, time-weighted: overall
+        # and since the last summary ([seconds, token-seconds, max]).
+        self.host_lock_fn = None
+        self._staging_last: Optional[tuple[float, int]] = None
+        self.staging = [0.0, 0.0, 0]
+        self.staging_win = [0.0, 0.0, 0]
         # rid -> its L3 prefetch outcome, until the request is released.
         self._pending_pf: "OrderedDict[str, dict]" = OrderedDict()
         self.prefetch_stats_fn = None
@@ -551,6 +558,65 @@ class CacheObserver:
             self._uses[pages] = 0
         self._maybe_summary()
 
+    @_never_raises
+    def on_host_evict_split(self, freed_tokens: int, probation_tokens: int) -> None:
+        """A host eviction drive freed `freed_tokens` Full host tokens, of
+        which `probation_tokens` were on L3 probation."""
+        probation_tokens = max(0, min(int(probation_tokens), int(freed_tokens)))
+        self.counters["host_evict_probation_tokens"] += probation_tokens
+        self.counters["host_evict_normal_tokens"] += int(freed_tokens) - probation_tokens
+
+    @_never_raises
+    def on_probation(self, marked: int = 0, promoted: int = 0) -> None:
+        if marked:
+            self.counters["probation_marked_tokens"] += int(marked)
+        if promoted:
+            self.counters["probation_promoted_tokens"] += int(promoted)
+
+    @_never_raises
+    def sample_staging(self, tokens: int) -> None:
+        """Allocated prefetch staging now (called once per scheduler tick);
+        the value holds until the next sample."""
+        now = time.perf_counter()
+        tokens = int(tokens)
+        if self._staging_last is not None:
+            t0, v0 = self._staging_last
+            dt = max(0.0, now - t0)
+            for acc in (self.staging, self.staging_win):
+                acc[0] += dt
+                acc[1] += dt * v0
+        for acc in (self.staging, self.staging_win):
+            acc[2] = max(acc[2], tokens)
+        self._staging_last = (now, tokens)
+
+    def _host_summary(self) -> dict:
+        """Allocated prefetch staging (time-weighted, overall and since the
+        last summary) and the host memory held per reason."""
+
+        def staging(acc):
+            return {
+                "s": round(acc[0], 3),
+                "mean": round(acc[1] / acc[0], 1) if acc[0] > 0 else None,
+                "max": acc[2],
+            }
+
+        out: dict = {
+            "staging": {
+                "all": staging(self.staging),
+                "win": staging(self.staging_win),
+                "now": (
+                    self._staging_last[1] if self._staging_last is not None else None
+                ),
+            }
+        }
+        if self.host_lock_fn is not None:
+            try:
+                out["host_lock"] = self.host_lock_fn()
+            except Exception:
+                self.counters["obs_errors"] += 1
+        self.staging_win = [0.0, 0.0, 0]
+        return out
+
     # ---- summary ----
 
     def _maybe_summary(self, force: bool = False) -> None:
@@ -570,6 +636,10 @@ class CacheObserver:
                 "host_loads_tokens": {str(k): v for k, v in sorted(self.ev_uses.items())},
             },
         }
+        try:
+            rec.update(self._host_summary())
+        except Exception:
+            self.counters["obs_errors"] += 1
         if self.prefetch_stats_fn is not None:
             try:
                 rec["prefetch"] = dict(self.prefetch_stats_fn())

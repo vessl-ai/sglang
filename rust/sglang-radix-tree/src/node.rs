@@ -210,6 +210,10 @@ pub struct Node<K: ChildKeyType> {
     pub tlru_history_len: usize,
     /// Eviction priority; the root uses `i64::MIN` and is never a leaf.
     pub priority: i64,
+    /// Nonzero while this node's Full host copy came from an L3 read that no
+    /// later request has loaded back (SGLANG_HICACHE_L3_HOST_PROBATION): the
+    /// tag of the request that read it. Host eviction takes such leaves first.
+    pub host_probation: u64,
     /// This node's external handle; minted once, never recycled.
     pub id: NodeId,
 }
@@ -433,6 +437,7 @@ impl<K: ChildKeyType> Node<K> {
             rotation_base: None,
             write_through_pending_id: None,
             write_back_queued: false,
+            host_probation: 0,
             load_back_pending_id: None,
             last_access_counter: 0,
             cost_stamp: f64::NAN,
@@ -463,6 +468,7 @@ impl<K: ChildKeyType> Node<K> {
             rotation_base: None,
             write_through_pending_id: None,
             write_back_queued: false,
+            host_probation: 0,
             load_back_pending_id: None,
             last_access_counter: 0,
             cost_stamp: f64::NAN,
