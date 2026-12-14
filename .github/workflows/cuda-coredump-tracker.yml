@@ -12,7 +12,7 @@ permissions:
 
 jobs:
   signal:
-    if: github.event.workflow_run.conclusion == 'failure'
+    if: github.repository == 'sgl-project/sglang' && github.event.workflow_run.conclusion == 'failure'
     runs-on: ubuntu-latest
     steps:
       - name: Signal coredumps to tracker issue
