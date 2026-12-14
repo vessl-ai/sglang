@@ -624,6 +624,22 @@ class TestAllocationDigest(unittest.TestCase):
             with self.assertRaises(shk.SharedHostKVError):
                 cache._sync_hicache_ready_counts()
 
+    def test_ready_count_sync_releases_writes_and_checks_loads(self):
+        state = _local_state(writer=True)
+        tokens = _pages_to_tokens([1, 2])
+        _, winfo = state.on_write_submit([], tokens)
+        lstate_info = state.on_load_submit(_pages_to_tokens([5]))
+        done = _FakeEvent()
+        write_ack = HiCacheAck(done, done, [1], shared_host=winfo)
+        load_ack = HiCacheAck(done, done, [2], shared_host=lstate_info)
+        cc = SimpleNamespace(ack_write_queue=[write_ack], ack_load_queue=[load_ack], shared_host_kv=state)
+        cache = _radix_stub(cc)
+        with mock.patch.object(UnifiedRadixCache, "_shm_count_exchange", return_value=None):
+            counts = cache._sync_hicache_ready_counts()
+        self.assertEqual(counts[:2], (1, 1))
+        self.assertEqual(state.gens[[1, 2]].tolist(), [2, 2])  # released before the reduce
+        self.assertEqual((state.released_writes, state.checked_loads, state.torn_reads), (1, 1, 0))
+
     def test_flag_off_sync_digest_unchanged(self):
         cc = SimpleNamespace(ack_write_queue=[], ack_load_queue=[], shared_host_kv=None)
         cache = _radix_stub(cc)
