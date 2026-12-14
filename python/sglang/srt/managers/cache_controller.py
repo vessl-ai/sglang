@@ -23,6 +23,7 @@ from typing import TYPE_CHECKING, Any, Callable, List, NamedTuple, Optional
 
 import torch
 
+from sglang.srt.environ import envs
 from sglang.srt.mem_cache.hicache_storage import (
     STORAGE_BATCH_SIZE,
     HiCacheStorageConfig,
@@ -1366,6 +1367,25 @@ class HiCacheController:
     def _generic_page_get(
         self, operation, hash_values, host_indices, extra_info=None
     ) -> int:
+        # SGLANG_HICACHE_FILE_READ_PROCESS: the file backend's reader process
+        # reads the batch and the backend copies it into the host pool whole.
+        # None means it is off or unusable; then read as below.
+        read_into_host = getattr(self.storage_backend, "read_pages_into_host", None)
+        if read_into_host is not None:
+            count = read_into_host(
+                hash_values,
+                self.storage_host_pool,
+                host_indices,
+                operation.is_terminated,
+                page_size=self.page_size,
+            )
+            if count is not None:
+                if count < len(hash_values) and not operation.is_terminated():
+                    logger.warning(
+                        f"Prefetch operation {operation.request_id} failed to "
+                        f"retrieve page {hash_values[count]}."
+                    )
+                return count
         dummy_page_dst = [
             self.storage_host_pool.get_dummy_flat_data_page() for _ in hash_values
         ]
@@ -1519,8 +1539,14 @@ class HiCacheController:
                 continue
             if self.prefetch_io_timing:
                 operation.io_start_time = time.perf_counter()
+            read_log = envs.SGLANG_HICACHE_FILE_READ_LOG.get()
+            if read_log:
+                read_start = time.monotonic()
+                read_before = self._storage_read_snapshot()
             try:
                 self._page_transfer(operation)
+                if read_log:
+                    self._log_storage_read(operation, read_start, read_before)
             except Exception:
                 # An exception escaping the transfer ends this worker; the
                 # tick's dead-worker check then fails the rank loudly.
@@ -1540,6 +1566,68 @@ class HiCacheController:
                         operation=operation,
                     )
                 )
+
+    def _storage_read_snapshot(self) -> Optional[tuple]:
+        stats = getattr(self.storage_backend, "read_stats", None)
+        return stats.snapshot() if stats is not None else None
+
+    def _log_storage_read(
+        self, operation: PrefetchOperation, read_start: float, read_before
+    ) -> None:
+        """SGLANG_HICACHE_FILE_READ_LOG: one line per prefetch on TP rank 0.
+        query_s: request to the agreed hit count; wait_s: from there to the IO
+        thread taking the operation; read_s: storage to host pool for all
+        pools. Files and bytes are this rank's reads (the read path runs on
+        this IO thread only, so the counter delta is this operation's)."""
+        try:
+            if getattr(self, "tp_rank", 0) != 0:
+                return
+            read_end = time.monotonic()
+            files = num_bytes = None
+            after = self._storage_read_snapshot()
+            if after is not None and read_before is not None:
+                files = after[0] - read_before[0]
+                num_bytes = after[1] - read_before[1]
+            read_s = read_end - read_start
+            query_done = getattr(operation, "hit_query_done_time", None)
+            proc = 0
+            proc_read_s = proc_copy_s = None
+            workers = None
+            if after is not None and read_before is not None:
+                proc = int(after[2] - read_before[2] > 0)
+                if proc:
+                    proc_read_s = f"{after[3] - read_before[3]:.3f}"
+                    proc_copy_s = f"{after[4] - read_before[4]:.3f}"
+                    process = getattr(self.storage_backend, "_read_process", None)
+                    workers = getattr(process, "threads", None)
+            logger.info(
+                "HiCache storage read req=%s pages=%d terminated=%s files=%s "
+                "bytes=%s read_s=%.3f GBps=%s query_s=%s wait_s=%s workers=%s "
+                "proc=%d proc_read_s=%s proc_copy_s=%s",
+                operation.request_id,
+                len(operation.hash_value),
+                operation.is_terminated(),
+                files,
+                num_bytes,
+                read_s,
+                (
+                    f"{num_bytes / read_s / 1e9:.3f}"
+                    if num_bytes is not None and read_s > 0
+                    else None
+                ),
+                (
+                    f"{query_done - operation.start_time:.3f}"
+                    if query_done is not None
+                    else None
+                ),
+                (f"{read_start - query_done:.3f}" if query_done is not None else None),
+                workers,
+                proc,
+                proc_read_s,
+                proc_copy_s,
+            )
+        except Exception as e:
+            logger.warning("HiCache storage read log failed: %r", e)
 
     def prefetch_rate_limited(self) -> bool:
         """
@@ -1656,6 +1744,8 @@ class HiCacheController:
             # at drain time whether to revoke (below threshold) or allocate.
             operation.hash_value = hash_value[: (storage_hit_count // self.page_size)]
             operation.storage_hit_count = storage_hit_count
+            if envs.SGLANG_HICACHE_FILE_READ_LOG.get():
+                operation.hit_query_done_time = time.monotonic()
             self.prefetch_hit_queue.put(operation)
 
     def _sync_prefetch_hit_query(self, operation, storage_hit_count: int) -> int:
