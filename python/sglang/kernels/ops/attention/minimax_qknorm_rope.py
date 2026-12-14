@@ -185,8 +185,8 @@ def minimax_qknorm_rope_grouped_fp8(
     """As :func:`minimax_qknorm_rope_grouped`, also emitting two groups as FP8.
 
     ``fp8_a`` / ``fp8_b`` are ``[T, head_count, head_dim]`` ``float8_e4m3fn``
-    buffers receiving groups ``group_a`` / ``group_b``, bit-equal to the in-place
-    BF16 result cast to FP8. The BF16 write-back is unchanged.
+    buffers receiving groups ``group_a`` / ``group_b``, bit-equal to the BF16
+    result cast to FP8. Those two groups are not written back to ``qkv``.
     """
     num_groups, weights, offsets, counts, slot_of = _pad_groups(groups)
     slot_a, slot_b = slot_of[group_a], slot_of[group_b]
