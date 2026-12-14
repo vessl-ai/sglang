@@ -1753,6 +1753,9 @@ class HybridCacheController(BaseHiCacheController):
         if len(hits) == 1:
             return storage_hit_count
         restorable = reduced[: len(hits)]
+        # Rank-agreed prefix lengths (pages) that end on a stored state, for
+        # the SGLANG_CACHE_OBS prefetch record (L3 KV vs restorable pages).
+        operation.restorable_pages = [i for i, ok in enumerate(restorable) if ok and i]
         return max(i for i, ok in enumerate(restorable) if ok) * self.page_size
 
     def _move_pool_indices(

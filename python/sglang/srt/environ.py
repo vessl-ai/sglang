@@ -937,6 +937,11 @@ class Envs:
     # gfx950: override --hicache-ratio for Mamba states in ratio mode; a cached KV
     # prefix cannot be reused after its host state is evicted.
     SGLANG_HICACHE_MAMBA_HOST_RATIO = EnvFloat(None)
+    # Per-request and per-eviction cache observation lines ("CACHEOBS {json}" in
+    # the engine log, attention-TP rank 0 only); off leaves every path as before.
+    SGLANG_CACHE_OBS = EnvBool(False)
+    # Seconds between CACHEOBS summary lines (eviction histograms, counters).
+    SGLANG_CACHE_OBS_SUMMARY_S = EnvFloat(60.0)
     SGLANG_HICACHE_FILE_BACKEND_STORAGE_DIR = EnvStr(None)
     # File-backend LRU eviction (opt-in; sizes accept SI/IEC suffixes, "0" disables).
     SGLANG_HICACHE_FILE_BACKEND_MAX_SIZE = EnvStr(None)

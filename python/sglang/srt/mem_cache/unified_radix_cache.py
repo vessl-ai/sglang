@@ -62,6 +62,7 @@ from sglang.srt.mem_cache.buffer_mode.storage_existence_cache import (
     StorageExistenceCache,
     default_belief_policy,
 )
+from sglang.srt.mem_cache.cache_observer import get_cache_observer
 from sglang.srt.mem_cache.capacity import owner_rows_ready
 from sglang.srt.mem_cache.common import RetractionBackup
 from sglang.srt.mem_cache.hicache_storage import (
@@ -662,6 +663,7 @@ class UnifiedRadixCache(BasePrefixCache):
                 )
         self.load_back_threshold = 10
         self.prefetch_stop_policy = get_memory().hicache_storage_prefetch_policy
+        self._init_env_knobs()
 
         # Runtime attach/detach of the L3 backend (startup, admin API, atexit).
         atexit.register(self.shutdown)
@@ -677,6 +679,19 @@ class UnifiedRadixCache(BasePrefixCache):
                 enable_storage_metrics=self._enable_metrics_flag,
                 extra_metric_labels=self.extra_metric_labels,
             )
+
+    def _init_env_knobs(self) -> None:
+        """Observation hooks and the cache's env-var switches; each is off
+        unless its env asks for it."""
+        cc = self.cache_controller
+        if cc is None:
+            return
+        obs = get_cache_observer()
+        if obs.enabled:
+            anchor_pool = cc.mem_pool_host.anchor_entry.host_pool
+            obs.attach_host_pool(anchor_pool.size, self.page_size)
+            obs.prefetch_stats_fn = lambda: self._prefetch_outcome_stats
+            cc.prefetch_io_timing = True
 
     def register_sidecar_pool(
         self, spec: SidecarPoolSpec, entry: Optional[PoolEntry] = None
@@ -2256,6 +2271,7 @@ class UnifiedRadixCache(BasePrefixCache):
             if host_indices is None:
                 return 0
             self.tree_core.commit_backup(node_id, host_indices, comp_xfers)
+            get_cache_observer().on_host_write(host_indices)
             lock_params = None
             if not write_back:
                 lock_params = self.inc_lock_ref(node_id).to_dec_params()
@@ -2471,6 +2487,8 @@ class UnifiedRadixCache(BasePrefixCache):
         )
 
         self.dec_lock_ref(node_id, ancestor_lock_params)
+        if device_indices is not None:
+            get_cache_observer().on_host_load(kv_xfer.host_indices)
         if device_indices is None:
             self.dec_host_lock_ref(node_id, host_anchor_params)
             return False
@@ -3215,6 +3233,9 @@ class UnifiedRadixCache(BasePrefixCache):
                 host_indices[: insert_result.prefix_len]
             )
             loaded_from_storage = completed_tokens - insert_result.prefix_len
+            get_cache_observer().on_host_write(
+                host_indices[insert_result.prefix_len : completed_tokens]
+            )
             # Cache mode has only completed L3 -> L2 here. Keep the usable
             # storage span unresolved until admission proves that L2 -> L1
             # load-back actually materialized it for this request.
@@ -3242,7 +3263,51 @@ class UnifiedRadixCache(BasePrefixCache):
             loaded_from_storage,
             self.cache_controller.prefetch_tokens_occupied,
         )
+        outcome = "dropped" if insert_result.host_insert_dropped else "success"
+        self._observe_prefetch(
+            operation,
+            outcome,
+            completed_tokens=completed_tokens,
+            loaded_tokens=loaded_from_storage,
+        )
         return
+
+    def _observe_prefetch(
+        self, operation, outcome: str, *, completed_tokens: int, loaded_tokens: int
+    ) -> None:
+        obs = get_cache_observer()
+        if not obs.enabled:
+            return
+        try:
+            info = self._prefetch_observation(
+                operation, outcome, completed_tokens, loaded_tokens
+            )
+        except Exception:
+            # Observation never fails a prefetch.
+            obs.counters["obs_errors"] += 1
+            return
+        obs.on_prefetch(operation.handle.rid, info)
+
+    def _prefetch_observation(
+        self, operation, outcome: str, completed_tokens: int, loaded_tokens: int
+    ) -> dict:
+        info = {
+            "outcome": outcome,
+            "requested": int(getattr(operation, "stats_requested_tokens", 0) or 0),
+            "hit": len(operation.hash_value) * self.page_size,
+            "completed": int(completed_tokens),
+            "loaded": int(loaded_tokens),
+            "wait_s": round(time.monotonic() - operation.start_time, 3),
+            "deadline": bool(operation.deadline_expired),
+        }
+        kv_pages = operation.query_pool_hit_pages.get(PoolName.KV)
+        restorable = getattr(operation, "restorable_pages", None)
+        if kv_pages is not None:
+            info["l3_kv_pages"] = int(kv_pages)
+            info["l3_restorable_pages"] = (
+                max(restorable) if restorable else len(operation.hash_value)
+            )
+        return info
 
     def _check_hybrid_prefetch_result(
         self,
@@ -3345,6 +3410,12 @@ class UnifiedRadixCache(BasePrefixCache):
             )
             self.prefetch_loaded_tokens_by_reqid[request] = 0
             self.prefetch_loaded_storage_start_by_reqid.pop(request, None)
+            self._observe_prefetch(
+                operation,
+                "discarded",
+                completed_tokens=completed_tokens,
+                loaded_tokens=0,
+            )
             logger.warning(
                 "HiCache hybrid prefetch discarded req=%s reason=%s completed=%d "
                 "requested=%d kv_beliefs_kept_pages=%s aux_pool_hit_pages=%s",
