@@ -942,6 +942,20 @@ class Envs:
     SGLANG_CACHE_OBS = EnvBool(False)
     # Seconds between CACHEOBS summary lines (eviction histograms, counters).
     SGLANG_CACHE_OBS_SUMMARY_S = EnvFloat(60.0)
+    # File backend (L3) reads in a reader process per rank (a standard-library
+    # script, storage/file/file_read_helper.py), so page-file reads do not
+    # compete with the scheduler for the GIL. The helper reads one storage
+    # call's page files on SGLANG_HICACHE_FILE_READ_WORKERS threads (8 when 0)
+    # into a memfd shared with the scheduler process, which copies them into
+    # the host pool. A helper that fails or does not answer within
+    # SGLANG_HICACHE_FILE_READ_PROCESS_TIMEOUT seconds is stopped with one
+    # warning and reads go back to the in-process path. Off: unchanged.
+    SGLANG_HICACHE_FILE_READ_PROCESS = EnvBool(False)
+    SGLANG_HICACHE_FILE_READ_WORKERS = EnvInt(0)
+    SGLANG_HICACHE_FILE_READ_PROCESS_TIMEOUT = EnvFloat(30.0)
+    # One log line per storage prefetch (TP rank 0): read time, files, bytes,
+    # and the reader process's read and copy time. Off: unchanged.
+    SGLANG_HICACHE_FILE_READ_LOG = EnvBool(False)
     SGLANG_HICACHE_FILE_BACKEND_STORAGE_DIR = EnvStr(None)
     # File-backend LRU eviction (opt-in; sizes accept SI/IEC suffixes, "0" disables).
     SGLANG_HICACHE_FILE_BACKEND_MAX_SIZE = EnvStr(None)
