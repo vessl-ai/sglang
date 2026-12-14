@@ -212,6 +212,9 @@ class HiCacheAck(NamedTuple):
     # Total bytes moved by the op across all pools, including draft piggyback
     # and sidecar transfers that the per-pool token counts exclude.
     num_bytes: int = 0
+    # SGLANG_HICACHE_SHARED_HOST_KV bookkeeping for this op's shared host
+    # pages (pool_host/shared_host_kv.py); None when the flag is off.
+    shared_host: Optional[Any] = None
 
 
 @dataclass
@@ -370,6 +373,10 @@ def check_dcp_l3_extra_pool(entry: Any, anchor: Any) -> None:
 
 
 class HiCacheController:
+    # SharedHostKVState when SGLANG_HICACHE_SHARED_HOST_KV shares the host KV
+    # buffer across TP ranks (set by the hybrid pool assembler); None = off.
+    shared_host_kv = None
+
     def __init__(
         self,
         token_to_kv_pool_allocator: BaseTokenToKVPoolAllocator,
@@ -1124,6 +1131,13 @@ class HiCacheController:
             )
 
         transfers = self._l2_transfers(host_indices, device_indices, pool_transfers)
+        shared_host = None
+        if self.shared_host_kv is not None:
+            # Only TP rank 0 copies into the shared host buffer; the others keep
+            # their per-rank transfers and still queue this op's ack below.
+            transfers, shared_host = self.shared_host_kv.on_write_submit(
+                transfers, op.host_indices
+            )
         completion = self.l2_transfer_engine.submit_device_to_host(transfers)
 
         if self.kv_storage is not None:
@@ -1140,6 +1154,7 @@ class HiCacheController:
                 timing_enabled=completion.timing_enabled,
                 num_tokens_by_pool=self._num_tokens_by_pool(op),
                 num_bytes=self._transfer_num_bytes(op),
+                shared_host=shared_host,
             )
         )
 
@@ -1271,6 +1286,11 @@ class HiCacheController:
         transfers = self._l2_load_transfers(
             host_indices, device_indices, pool_transfers
         )
+        shared_host = (
+            self.shared_host_kv.on_load_submit(op.host_indices)
+            if self.shared_host_kv is not None
+            else None
+        )
         completion = self.l2_transfer_engine.submit_host_to_device(
             transfers,
             start_event=producer_event.start_event,
@@ -1294,6 +1314,7 @@ class HiCacheController:
                 timing_enabled=completion.timing_enabled,
                 num_tokens_by_pool=self._num_tokens_by_pool(op),
                 num_bytes=self._transfer_num_bytes(op),
+                shared_host=shared_host,
             )
         )
         return producer_id

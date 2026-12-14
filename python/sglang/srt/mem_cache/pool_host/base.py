@@ -291,6 +291,16 @@ def host_memory_preflight(
     aggregate stack-level checks whose constituent pools bill themselves at
     construction.
     """
+    shared_host_kv_owner = getattr(allocator, "shared_host_kv_owner", None)
+    if shared_host_kv_owner is not None:
+        # One buffer for the whole TP group (SGLANG_HICACHE_SHARED_HOST_KV):
+        # its owner charges it once against the host, the other ranks nothing.
+        from sglang.srt.mem_cache.pool_host.shared_host_kv import (
+            shared_host_kv_preflight,
+        )
+
+        return shared_host_kv_preflight(mapping_lengths, owner=shared_host_kv_owner)
+
     available = _host_memory_budget.get()
     if available is not None:
         plain_rem, pool_rem = available
@@ -411,6 +421,9 @@ class HostKVCache(abc.ABC):
     dcp_size = 1
     dcp_rank = 0
     shared_allocation_domain = None
+    # Running digest of this allocator's alloc/free results, folded only once
+    # enable_alloc_digest() ran (SGLANG_HICACHE_SHARED_HOST_KV); None = off.
+    alloc_digest: Optional[int] = None
     stores_page_envelope = False
     # Names this pool's page byte format in storage keys when it has one of its
     # own, so pages persisted in another format miss instead of loading.
@@ -798,8 +811,22 @@ class HostKVCache(abc.ABC):
         )
         return False
 
+    def enable_alloc_digest(self) -> None:
+        """Fold every later alloc/free result into ``alloc_digest``."""
+        with self.lock:
+            self.alloc_digest = 0
+
+    def _fold_alloc_digest(self, op: int, indices: Optional[torch.Tensor]) -> None:
+        from sglang.srt.mem_cache.pool_host.shared_host_kv import fold_alloc_digest
+
+        self.alloc_digest = fold_alloc_digest(self.alloc_digest, op, indices)
+
     @synchronized
     def clear(self):
+        if self.alloc_digest is not None:
+            from sglang.srt.mem_cache.pool_host.shared_host_kv import _OP_CLEAR
+
+            self._fold_alloc_digest(_OP_CLEAR, None)
         # Initialize memory states and tracking structures.
         self.mem_state = torch.zeros(
             (self.logical_size,), dtype=torch.uint8, device=self.device
@@ -871,6 +898,10 @@ class HostKVCache(abc.ABC):
             f"{select_index[self.slot_used[select_index]].tolist()}."
         )
         self.slot_used[select_index] = True
+        if self.alloc_digest is not None:
+            from sglang.srt.mem_cache.pool_host.shared_host_kv import _OP_ALLOC
+
+            self._fold_alloc_digest(_OP_ALLOC, select_index)
 
         return select_index
 
@@ -885,6 +916,10 @@ class HostKVCache(abc.ABC):
             f"{indices_cpu[~self.slot_used[indices_cpu]].tolist()}."
         )
         self.slot_used[indices_cpu] = False
+        if self.alloc_digest is not None:
+            from sglang.srt.mem_cache.pool_host.shared_host_kv import _OP_FREE
+
+            self._fold_alloc_digest(_OP_FREE, indices_cpu)
         self.release_slots.append(indices_cpu)
         self.num_release_slots += len(indices_cpu)
         return len(indices)

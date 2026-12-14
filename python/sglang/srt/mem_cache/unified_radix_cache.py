@@ -64,6 +64,7 @@ from sglang.srt.mem_cache.buffer_mode.storage_existence_cache import (
 )
 from sglang.srt.mem_cache.capacity import owner_rows_ready
 from sglang.srt.mem_cache.common import RetractionBackup
+from sglang.srt.mem_cache.pool_host.shared_host_kv import SharedHostKVState
 from sglang.srt.mem_cache.hicache_storage import (
     PoolHitPolicy,
     PoolName,
@@ -2948,7 +2949,17 @@ class UnifiedRadixCache(BasePrefixCache):
                 f"{handle.rid}\0{handle.attempt_id}" for handle in self.ongoing_prefetch
             )
             digest = digest * 1000003 + zlib.crc32(live.encode()) + 1
+        shared_host_kv = self._shared_host_kv()
+        if shared_host_kv is not None:
+            # The ranks share one host KV buffer, so their host allocators must
+            # also have handed out the same slots in the same order.
+            digest = shared_host_kv.combine_digest(digest)
         return digest
+
+    def _shared_host_kv(self) -> Optional[SharedHostKVState]:
+        """SharedHostKVState when SGLANG_HICACHE_SHARED_HOST_KV is on, else None."""
+        state = getattr(self.cache_controller, "shared_host_kv", None)
+        return state if isinstance(state, SharedHostKVState) else None
 
     def has_ongoing_prefetch(self, handle: CacheRequestHandle) -> bool:
         return handle in self.ongoing_prefetch
@@ -4272,6 +4283,13 @@ class UnifiedRadixCache(BasePrefixCache):
         else:
             write_acks = self._count_ready_acks(cc.ack_write_queue)
             load_acks = self._count_ready_acks(cc.ack_load_queue)
+            shared_host_kv = self._shared_host_kv()
+            if shared_host_kv is not None:
+                # Before the counts leave this rank: mark the writer's finished
+                # backups complete, check this rank's finished loads.
+                shared_host_kv.on_ready_counts(
+                    cc.ack_write_queue, write_acks, cc.ack_load_queue, load_acks
+                )
             storage_queue_sizes = (
                 (
                     cc.prefetch_hit_queue.qsize(),
@@ -4294,6 +4312,14 @@ class UnifiedRadixCache(BasePrefixCache):
             # takes the gloo reduce below.
             if len(values) <= exchange.width:
                 rows = exchange.allgather(values)
+                shared_host_kv = self._shared_host_kv()
+                if shared_host_kv is not None and not all(
+                    row[-2:] == rows[0][-2:] for row in rows
+                ):
+                    shared_host_kv.raise_digest_mismatch(
+                        "per-rank sync digests "
+                        + str([(row[-1] << 32) | row[-2] for row in rows])
+                    )
                 assert all(row[-2:] == rows[0][-2:] for row in rows), (
                     "write_back duplicate-reclaim victims or live storage "
                     "prefetches diverged across TP ranks"
@@ -4317,6 +4343,14 @@ class UnifiedRadixCache(BasePrefixCache):
             self._all_reduce(ready_counts, torch.distributed.ReduceOp.MIN)
 
         count_values = list(map(int, ready_counts.tolist()))
+        shared_host_kv = self._shared_host_kv()
+        if shared_host_kv is not None and not (
+            digest == count_values[-2] and digest == -count_values[-1]
+        ):
+            shared_host_kv.raise_digest_mismatch(
+                f"local sync digest {digest}, min {count_values[-2]}, "
+                f"max {-count_values[-1]}"
+            )
         assert digest == count_values[-2] and digest == -count_values[-1], (
             "write_back duplicate-reclaim victims or live storage prefetches "
             "diverged across PP/TP ranks"
@@ -4374,6 +4408,11 @@ class UnifiedRadixCache(BasePrefixCache):
             finish_count = 0
             if self.pp_rank == 0:
                 finish_count = self._count_ready_acks(cc.ack_write_queue)
+                shared_host_kv = self._shared_host_kv()
+                if shared_host_kv is not None:
+                    shared_host_kv.on_ready_counts(
+                        cc.ack_write_queue, finish_count, (), 0
+                    )
             finish_count_tensor = torch.tensor(
                 finish_count, dtype=torch.int, device="cpu"
             )
@@ -4415,6 +4454,11 @@ class UnifiedRadixCache(BasePrefixCache):
             finish_count = 0
             if self.pp_rank == 0:
                 finish_count = self._count_ready_acks(cc.ack_load_queue)
+                shared_host_kv = self._shared_host_kv()
+                if shared_host_kv is not None:
+                    shared_host_kv.on_ready_counts(
+                        (), 0, cc.ack_load_queue, finish_count
+                    )
             # Piggybacked TP check: [digest, -digest] MIN-reduces to [min, -max],
             # equal iff reclaim victim order matched on every rank.
             digest = self.tree_core.write_back_duplicate_reclaim_digest

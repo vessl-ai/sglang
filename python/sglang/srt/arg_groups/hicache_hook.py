@@ -20,10 +20,15 @@ def handle_hicache(server_args: Any):
     2) Storage <-> layout compatibility (may rewrite layout).
     """
     cfg = resolving_view(server_args)
+    from sglang.srt.mem_cache.pool_host.shared_host_kv import (
+        validate_shared_host_kv_server_args,
+    )
     from sglang.srt.mem_cache.unified_cache.linker_config import (
         UnifiedCacheLinkerConfig,
         parse_linker_load_options,
     )
+
+    validate_shared_host_kv_server_args(cfg)
 
     config = cfg.unified_cache_external_linker_config
     _, _, backend_config = parse_linker_load_options(config)

@@ -965,6 +965,17 @@ class Envs:
     SGLANG_HUGEPAGE_MODE = EnvStr("")
     # >0: prefault host pools with a private THP mapping using this many threads; 0 disables.
     SGLANG_HICACHE_HOST_PARALLEL_ALLOC_THREADS = EnvInt(0)
+    # The TP ranks of one server keep a single shared host buffer (memfd) for
+    # the rank-replicated MLA KV and DSA index-K host pools instead of one copy
+    # each. TP rank 0 alone writes backups; every rank loads from the shared
+    # buffer. Off by default; refuses to start when its conditions do not hold.
+    SGLANG_HICACHE_SHARED_HOST_KV = EnvBool(False)
+    # Interleave the shared buffer's pages across NUMA nodes before prefault.
+    SGLANG_HICACHE_SHARED_HOST_KV_INTERLEAVE = EnvBool(True)
+    # Raise instead of counting and logging a torn read of a shared host page.
+    SGLANG_HICACHE_SHARED_HOST_KV_STRICT = EnvBool(False)
+    # Seconds between the shared host KV counter log lines; 0 disables them.
+    SGLANG_HICACHE_SHARED_HOST_KV_LOG_INTERVAL_S = EnvFloat(60.0)
     SGLANG_TEST_HICACHE_BACKEND_RANDOM_DELAY = EnvFloat(None)
     SGLANG_TEST_HICACHE_BACKEND_RANDOM_FAILURE = EnvFloat(None)
 

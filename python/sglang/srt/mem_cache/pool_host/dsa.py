@@ -227,6 +227,17 @@ class DSAIndexerPoolHost(HostKVCache):
         return self._device_to_host_layer[layer_id]
 
     def init_kv_buffer(self):
+        if hasattr(self.allocator, "layout_tag"):
+            # Shared host KV: the ranks compare this before mapping one buffer.
+            self.allocator.layout_tag = (
+                "indexer",
+                type(self).__name__,
+                self.layout,
+                self.page_size,
+                self.layer_num,
+                self.indexer_page_num,
+                self.indexer_page_stride_size,
+            )
         alloc_func = ALLOC_MEMORY_FUNCS[self._buffer_device.type]
         self.index_k_device_ptrs = torch.tensor(
             [x.data_ptr() for x in self.packed_device_index_buffers],

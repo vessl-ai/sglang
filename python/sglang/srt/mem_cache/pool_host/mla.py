@@ -468,6 +468,18 @@ class MLATokenToKVPoolHost(HiSparseHostPoolMixin, HostKVCache):
         self.token_stride_size = self.kv_cache_dim * self.dtype.itemsize
         self.layout_dim = self.token_stride_size * self.layer_num
 
+        if hasattr(self.allocator, "layout_tag"):
+            # Shared host KV: the ranks compare this before mapping one buffer.
+            self.allocator.layout_tag = (
+                self.pool_label,
+                type(self).__name__,
+                self.layout,
+                self.page_size,
+                self.layer_num,
+                self.size,
+                self.kv_cache_dim,
+                str(self.dtype),
+            )
         alloc_func = ALLOC_MEMORY_FUNCS[self._transfer_device.type]
         buffer = alloc_func(
             dims,
