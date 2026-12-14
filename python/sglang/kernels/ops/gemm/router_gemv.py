@@ -356,8 +356,8 @@ def router_gemm_bf16x3_ksplit(
     hi/mid/lo split (split_fp32_to_bf16x3), on BF16 tensor cores.
 
     Tensor cores accumulate a long K chain with less than FP32 accuracy, so K runs
-    as split_k independent slices summed in FP32; 8 slices of K = 6144 match the
-    max error of an FP32 cuBLAS GEMM.
+    as split_k independent slices summed in FP32. Measured on B300 for K = 6144:
+    8 slices land within 4x the max error of an FP32 cuBLAS GEMM, 16 within 2x.
     """
     m, k = x.shape
     n3 = w_bf16x3.shape[0]
