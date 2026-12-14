@@ -391,7 +391,27 @@ def _t_real_pools(rank, world, group):
     assert torch.equal(kv.kv_buffer, expected), "KV host bytes differ"
     assert bool((index.index_k_with_scale_buffer == 7).all()), "index-K host bytes differ"
     assert int(state.gens[3]) == 11, "generation words are not shared"
-    return {"seen": seen, "private_refused": private_refused, "registered": registered, "kv_bytes": kv_bytes}
+    return {
+        "seen": seen,
+        "private_refused": private_refused,
+        "registered": registered,
+        "kv_bytes": kv_bytes,
+        "kv_budget": kv.allocator.budget_checks,
+        "index_budget": index.allocator.budget_checks,
+    }
+
+
+def _t_budget_refused(rank, world, group):
+    """The owner's charge does not fit: every rank stops at the rendezvous."""
+    avail = base.HICACHE_HOST_MEMORY_RESERVE_BYTES + 4096
+    with mock.patch.object(common, "_cuda_host_register"), mock.patch(
+        "sglang.srt.mem_cache.host_memory.available_host_memory_bytes", return_value=avail
+    ):
+        try:
+            _real_mla_pool(allocator_type=shk.SHARED_HOST_KV_ALLOCATOR, tokens=32)
+        except shk.SharedHostKVError as error:
+            return ("raised", str(error))
+    return ("no error", "")
 
 
 def _t_digest_sync(rank, world, group, divergent_rank):
@@ -467,6 +487,7 @@ _SCENARIOS = [
     ("mismatch_size", _t_layout_mismatch, (3, "size")),
     ("mismatch_owner", _t_layout_mismatch, (0, "owner")),
     ("real_pools", _t_real_pools, ()),
+    ("budget_refused", _t_budget_refused, ()),
     ("digest_same", _t_digest_sync, (-1,)),
     ("digest_divergent", _t_digest_sync, (2,)),
     ("gens_normal", _t_generations, ("normal", False)),
@@ -510,6 +531,12 @@ class TestSharedBufferAcrossRanks(unittest.TestCase):
         owner = values[0]["pid"]
         self.assertTrue(all(v["owner_pid"] == owner for v in values.values()))
 
+    def test_owner_budget_refusal_stops_every_rank(self):
+        values = _assert_all_ok(self, _scenario("budget_refused"))
+        for rank, (outcome, message) in values.items():
+            self.assertEqual(outcome, "raised", f"rank {rank} did not stop")
+        self.assertIn("Not enough host memory for the shared host KV buffer", values[0][1])
+
     def test_layout_mismatch_stops_every_rank(self):
         for mode, bad_rank in (("fingerprint", 2), ("size", 3), ("owner", 0)):
             with self.subTest(mode=mode):
@@ -523,13 +550,14 @@ class TestSharedBufferAcrossRanks(unittest.TestCase):
         values = _assert_all_ok(self, _scenario("real_pools"))
         for rank, value in values.items():
             shared = [r for name, r in value["seen"] if name == "SharedHostKVTensorAllocator"]
-            self.assertEqual(len(shared), 2, value["seen"])
-            kv_alloc, kv_avail = shared[0]
+            # No rank can fail the per-pool check before the rendezvous.
+            self.assertEqual(shared, [(0, 0), (0, 0)], value["seen"])
             if rank == 0:
-                self.assertEqual(kv_alloc, value["kv_bytes"])
-                self.assertEqual(kv_avail, 2 * value["kv_bytes"])  # not divided by 4
+                # Charged once against the whole host, not a quarter share.
+                self.assertEqual(value["kv_budget"], [(value["kv_bytes"], 2 * value["kv_bytes"])])
+                self.assertEqual(len(value["index_budget"]), 1)
             else:
-                self.assertEqual((kv_alloc, kv_avail), (0, 0))
+                self.assertEqual((value["kv_budget"], value["index_budget"]), ([], []))
             self.assertTrue(value["private_refused"], "per-rank pool was not held to its share")
             self.assertEqual(value["registered"], 2)  # each rank pins its own mapping
 
@@ -729,7 +757,7 @@ class TestTornReads(unittest.TestCase):
 
 
 class TestBudgetAndConditions(unittest.TestCase):
-    def test_owner_books_host_wide_and_others_book_nothing(self):
+    def test_shared_pools_report_nothing_and_the_owner_charges_once(self):
         owner = object.__new__(shk.SharedHostKVTensorAllocator)
         owner.shared_host_kv_owner = True
         other = object.__new__(shk.SharedHostKVTensorAllocator)
@@ -738,8 +766,11 @@ class TestBudgetAndConditions(unittest.TestCase):
         with mock.patch("sglang.srt.mem_cache.host_memory.available_host_memory_bytes", return_value=avail), mock.patch.object(
             base, "ranks_per_host", return_value=4
         ):
-            self.assertEqual(tuple(base.host_memory_preflight([60 * GiB], owner, "cpu")), (60 * GiB, 100 * GiB))
+            self.assertEqual(tuple(base.host_memory_preflight([60 * GiB], owner, "cpu")), (0, 0))
             self.assertEqual(tuple(base.host_memory_preflight([60 * GiB], other, "cpu")), (0, 0))
+            self.assertEqual(shk.owner_budget_check(60 * GiB), 100 * GiB)  # not 25 GiB
+            with self.assertRaisesRegex(shk.SharedHostKVError, "Not enough host memory"):
+                shk.owner_budget_check(101 * GiB)
 
     def test_stand_in_allocators_keep_the_per_rank_path(self):
         # A mock or another allocator that happens to answer any attribute

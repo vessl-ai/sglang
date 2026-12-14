@@ -334,6 +334,7 @@ def rendezvous_memfd(
     name: str,
     group: Optional[SharingGroup] = None,
     interleave: bool = False,
+    owner_precheck=None,
 ) -> SharedMapping:
     """Create (group rank 0) or attach (the others) one shared memfd mapping.
 
@@ -349,6 +350,8 @@ def rendezvous_memfd(
     if group.is_owner:
         fd = None
         try:
+            if owner_precheck is not None:
+                owner_precheck(alloc_bytes)
             fd = os.memfd_create(name, getattr(os, "MFD_CLOEXEC", 1))
             os.ftruncate(fd, alloc_bytes)
             mm = mmap.mmap(fd, alloc_bytes, flags=mmap.MAP_SHARED, prot=_PROT_RW)
@@ -470,6 +473,11 @@ class SharedHostKVTensorAllocator(HostTensorAllocator):
         # Set by the pool before allocate(); it joins the layout fingerprint.
         self.layout_tag: tuple = ()
         self.mappings: list[SharedMapping] = []
+        # (bytes, available bytes) of each budget charge this rank made.
+        self.budget_checks: list[tuple[int, int]] = []
+
+    def _budget_check(self, nbytes: int) -> None:
+        self.budget_checks.append((nbytes, owner_budget_check(nbytes)))
 
     @property
     def is_owner(self) -> bool:
@@ -492,6 +500,7 @@ class SharedHostKVTensorAllocator(HostTensorAllocator):
             name=f"sglang_shared_host_kv_{label}",
             group=self.group,
             interleave=bool(envs.SGLANG_HICACHE_SHARED_HOST_KV_INTERLEAVE.get()),
+            owner_precheck=self._budget_check,
         )
         self.mappings.append(mapping)
         logger.info(
@@ -515,24 +524,36 @@ def is_shared_host_pool(pool: Any) -> bool:
 
 
 def shared_host_kv_preflight(mapping_lengths: Iterable[int], *, owner: bool):
-    """(allocation_bytes, available_bytes) for a shared pool's budget check.
+    """What ``host_memory_preflight`` reports for a shared pool: nothing.
 
-    The owner charges the whole buffer once against the host's available
-    memory (not divided by the local rank count); the other ranks charge 0.
+    No rank may fail before the rendezvous, or its peers would wait in the
+    broadcast until the gloo timeout. The owner charges the whole buffer once
+    against the host inside the rendezvous (``owner_budget_check``) and every
+    rank stops together when it does not fit; the other ranks charge 0.
     """
-    from sglang.srt.mem_cache.host_memory import available_host_memory_bytes
-    from sglang.srt.mem_cache.pool_host.base import (
-        HICACHE_HOST_MEMORY_RESERVE_BYTES,
-        HostMemoryPreflight,
-    )
+    from sglang.srt.mem_cache.pool_host.base import HostMemoryPreflight
 
-    if not owner:
-        return HostMemoryPreflight(0, 0)
+    return HostMemoryPreflight(0, 0)
+
+
+def owner_budget_check(nbytes: int) -> int:
+    """Charge the shared buffer once against the host's available memory (not
+    divided by the local rank count); returns the available bytes."""
+    from sglang.srt.mem_cache.host_memory import available_host_memory_bytes
+    from sglang.srt.mem_cache.pool_host.base import HICACHE_HOST_MEMORY_RESERVE_BYTES
+
     available = (
         available_host_memory_bytes(allow_cgroup_fallback=True)
         - HICACHE_HOST_MEMORY_RESERVE_BYTES
     )
-    return HostMemoryPreflight(sum(mapping_lengths), available)
+    if nbytes > available:
+        raise SharedHostKVError(
+            f"Not enough host memory for the shared host KV buffer: requesting "
+            f"{nbytes / 1e9:.2f} GB (charged once for the whole TP group) but only "
+            f"{available / 1e9:.2f} GB free. Please reduce the size of the "
+            "hierarchical cache."
+        )
+    return available
 
 
 # ---------------------------------------------------------------------------
