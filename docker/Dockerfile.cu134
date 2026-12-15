@@ -23,6 +23,9 @@ ARG SGL_NCCL_VERSION=2.31.2
 # MSA has no versioned release yet; pin a commit with the multi-head q8kv4 indexer,
 # strided cache views, and the SGLang monokernel plugin.
 ARG MSA_COMMIT=1e7bf76f26a5f53cfc2d4d297e1ec2e40955e431
+# Applied on top of MSA_COMMIT (empty for none): MiniMax-AI/MSA#21, faster Q8KV4 prefill
+# attention (K1 pipeline, TMA-ring combine). Drop once MSA_COMMIT contains it.
+ARG MSA_CHERRY_PICK=59f79ac702732348acbf74757a1b39eb586f8c44
 
 ARG CUDA_VERSION=13.4.1
 # AWS EFA userspace (libfabric, aws-ofi-nccl), see scripts/install_efa.sh.
@@ -1011,6 +1014,7 @@ RUN --mount=type=bind,from=mega_source,source=/src,target=/tmp/mega-src \
 # Its MSA-v1 monokernel plugin (integrations/sglang) serves --enable-nvidia-megakernel, inert
 # unless a server passes the flag; commits that predate the plugin skip it.
 ARG MSA_COMMIT
+ARG MSA_CHERRY_PICK
 RUN --mount=type=cache,target=/root/.cache/pip \
     set -eu; \
     if [ -z "${MSA_COMMIT}" ]; then \
@@ -1021,6 +1025,11 @@ RUN --mount=type=cache,target=/root/.cache/pip \
         git -C /sgl-workspace/minimax-msa remote add origin https://github.com/MiniMax-AI/MSA.git; \
         git -C /sgl-workspace/minimax-msa fetch --depth 1 origin "${MSA_COMMIT}"; \
         git -C /sgl-workspace/minimax-msa checkout --detach FETCH_HEAD; \
+        if [ -n "${MSA_CHERRY_PICK}" ]; then \
+            git -C /sgl-workspace/minimax-msa fetch --depth 2 origin "${MSA_CHERRY_PICK}"; \
+            git -C /sgl-workspace/minimax-msa -c user.name=sglang -c user.email=sglang@localhost \
+                cherry-pick "${MSA_CHERRY_PICK}"; \
+        fi; \
         git -C /sgl-workspace/minimax-msa submodule update --init --recursive; \
         python3 -m pip install --no-deps -e /sgl-workspace/minimax-msa; \
         test -f /sgl-workspace/minimax-msa/third_party/cutlass/include/cutlass/cutlass.h; \
