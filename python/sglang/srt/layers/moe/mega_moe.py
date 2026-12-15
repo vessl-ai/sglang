@@ -17,6 +17,7 @@ from __future__ import annotations
 
 import functools
 import logging
+import os
 from contextlib import contextmanager, nullcontext
 from typing import TYPE_CHECKING, NamedTuple, Optional
 
@@ -54,6 +55,11 @@ _is_hip = is_hip()
 def _use_amd_flydsl_mega_moe(a2a_backend: MoeA2ABackend) -> bool:
     # DeepGEMM MegaMoE has no ROCm kernels: megamoe on ROCm is aiter MegaMoEv2.
     return _is_hip and a2a_backend.is_megamoe()
+
+
+@functools.cache
+def mega_moe_uses_fp8_combine() -> bool:
+    return int(os.environ.get("DG_USE_FP8_COMBINE", "0") or 0) != 0
 
 
 def _mega_moe_mma_type(experts) -> str:
@@ -572,6 +578,7 @@ def run_mega_routed_experts(
     routing_in_buffer: bool = False,
     buf: Optional[SymmBuffer] = None,
     eplb_load_row: Optional[torch.Tensor] = None,
+    combine_epilogue=None,
 ) -> torch.Tensor:
     # Rows are this rank's tokens; the returned rows are fully combined.
     import deep_gemm
@@ -613,6 +620,9 @@ def run_mega_routed_experts(
         topk_weights_in = hidden_states.new_empty((0, top_k), dtype=torch.float32)
 
     if _device_sm == 90:
+        assert combine_epilogue is None, (
+            "SM90 MegaMoE does not support combine_epilogue"
+        )
         return run_sm90_mega_routed(
             experts,
             hidden_states,
@@ -715,12 +725,20 @@ def run_mega_routed_experts(
         mega_kwargs["global_num_tokens"] = global_num_tokens
     if eplb_load_row is not None:
         mega_kwargs["cumulative_local_expert_recv_stats"] = eplb_load_row
+    use_epilogue = combine_epilogue is not None and num_tokens > 0
+    if use_epilogue:
+        mega_kwargs["combine_epilogue"] = combine_epilogue
+    output_dtype = (
+        torch.float8_e4m3fn
+        if use_epilogue and getattr(combine_epilogue, "y_sf", None) is not None
+        else torch.bfloat16
+    )
 
     # Allocate at least one row so y has a non-null CUDA data_ptr;
     # the DeepGEMM tvm-ffi binding rejects nullptr in convert_to_torch_tensor().
     y = torch.empty(
         (max(num_tokens, 1), hidden_size),
-        dtype=torch.bfloat16,
+        dtype=output_dtype,
         device=hidden_states.device,
     )
     with _configure_mega_moe_deep_gemm_num_sms(deep_gemm):
