@@ -54,6 +54,10 @@ KDA_FOLD_GLUON_BV = int(os.environ.get("SGLANG_HC_KDA_FOLD_GLUON_BV", "64"))
 KDA_FOLD_GLUON_WARPS = int(os.environ.get("SGLANG_HC_KDA_FOLD_GLUON_WARPS", "4"))
 # Steps whose normalised k / exp(gk) / v / beta are staged in smem at once.
 KDA_FOLD_GLUON_CHUNK = 8
+# Triton 3.9 renamed shared_memory_descriptor._reinterpret to reinterpret.
+_SMEM_REINTERPRET_PUBLIC = gl.constexpr(
+    hasattr(gl.shared_memory_descriptor, "reinterpret")
+)
 
 
 @gluon.jit
@@ -200,10 +204,16 @@ def kda_replayssm_fold_gluon_kernel(
     s_g = gl.allocate_shared_memory(gl.float32, [CHUNK, K], SMEM2)
     s_v = gl.allocate_shared_memory(gl.float32, [CHUNK, BV], SMEM2)
     s_b = gl.allocate_shared_memory(gl.float32, [CHUNK, BV], SMEM2)
-    r_k = s_k._reinterpret(gl.float32, [CHUNK, K], SMEM1)
-    r_g = s_g._reinterpret(gl.float32, [CHUNK, K], SMEM1)
-    r_v = s_v._reinterpret(gl.float32, [CHUNK, BV], SMEM1)
-    r_b = s_b._reinterpret(gl.float32, [CHUNK, BV], SMEM1)
+    if _SMEM_REINTERPRET_PUBLIC:
+        r_k = s_k.reinterpret(gl.float32, [CHUNK, K], SMEM1)
+        r_g = s_g.reinterpret(gl.float32, [CHUNK, K], SMEM1)
+        r_v = s_v.reinterpret(gl.float32, [CHUNK, BV], SMEM1)
+        r_b = s_b.reinterpret(gl.float32, [CHUNK, BV], SMEM1)
+    else:
+        r_k = s_k._reinterpret(gl.float32, [CHUNK, K], SMEM1)
+        r_g = s_g._reinterpret(gl.float32, [CHUNK, K], SMEM1)
+        r_v = s_v._reinterpret(gl.float32, [CHUNK, BV], SMEM1)
+        r_b = s_b._reinterpret(gl.float32, [CHUNK, BV], SMEM1)
 
     t_n = gl.arange(0, CHUNK, layout=gl.SliceLayout(1, LN))
     o_kn = gl.arange(0, K, layout=gl.SliceLayout(0, LN))
