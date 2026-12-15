@@ -14,9 +14,13 @@ limitations under the License.
 """
 
 
+import heapq
 import logging
 import threading
 import time
+from collections import deque
+from concurrent.futures import ThreadPoolExecutor
+from contextlib import nullcontext
 from dataclasses import dataclass
 from queue import Empty, Queue
 from typing import TYPE_CHECKING, Any, Callable, List, NamedTuple, Optional
@@ -334,6 +338,47 @@ HICACHE_WRITE_STAGING_POOL_FRACTION = 0.2
 # not a queue.
 STORAGE_STOP_JOIN_S = 60.0
 
+# Stepped prefetch IO (SGLANG_HICACHE_PREFETCH_IO_CONCURRENCY > 1 or order
+# "edf"): while operations are pending, the sync thread waits this long for
+# one of this rank's IO acks before its next rank-agreed step, so a rank with
+# nothing new joins its peers' step within this bound.
+PREFETCH_SYNC_STEP_WAIT_S = 0.01
+# SGLANG_HICACHE_PREFETCH_IO_ORDER values; the index is the value the ranks
+# agree on (_agree_prefetch_io_knobs).
+PREFETCH_IO_ORDERS = ("fifo", "edf")
+
+
+class _SteppedPrefetch:
+    """One prefetch operation of the stepped IO, from the step in which every
+    rank has received it until the step that agrees it is complete."""
+
+    __slots__ = (
+        "seq",
+        "operation",
+        "kv_tokens",
+        "pool_hits",
+        "done",
+        "dispatched",
+        "holds_slot",
+        "terminated",
+        "published_tokens",
+        "order_key",
+    )
+
+    def __init__(self, seq: int, operation: PrefetchOperation):
+        self.seq = seq
+        self.operation = operation
+        # This rank's progress, folded from its IO worker's acks.
+        self.kv_tokens = 0
+        self.pool_hits: Optional[dict] = None
+        self.done = False
+        # Rank-agreed state.
+        self.dispatched = False
+        self.holds_slot = False
+        self.terminated = False
+        self.published_tokens = 0
+        self.order_key: Optional[tuple] = None
+
 
 class PrefetchOperation(StorageOperation):
     def __init__(
@@ -413,6 +458,14 @@ def check_dcp_l3_extra_pool(entry: Any, anchor: Any) -> None:
 class HiCacheController:
     # Default for controllers built without __init__ (unit tests read backup_skip).
     storage_backend = None
+    # SGLANG_HICACHE_PREFETCH_IO_CONCURRENCY / _ORDER / STATE_OVERLAP, read
+    # when the storage workers start; the defaults are the serial FIFO worker.
+    prefetch_io_concurrency = 1
+    prefetch_io_order = "fifo"
+    prefetch_state_overlap = False
+    # Set by the tree cache: seconds its timeout policy lets a prefetch of
+    # this many requested pages wait (orders the "edf" IO).
+    prefetch_wait_budget_fn: Optional[Callable[[int], float]] = None
 
     def __init__(
         self,
@@ -603,6 +656,7 @@ class HiCacheController:
         """Create and start the four storage workers; their queues must exist.
         The IO worker starts before the sync thread, which reads its handle."""
         self._storage_worker_failures = {}
+        self._read_prefetch_io_knobs()
         self.prefetch_thread = self._start_storage_worker(
             "hicache-prefetch", self.prefetch_thread_func
         )
@@ -615,6 +669,53 @@ class HiCacheController:
         self.backup_thread = self._start_storage_worker(
             "hicache-backup", self.backup_thread_func
         )
+
+    def _read_prefetch_io_knobs(self) -> None:
+        concurrency = envs.SGLANG_HICACHE_PREFETCH_IO_CONCURRENCY.get()
+        order = envs.SGLANG_HICACHE_PREFETCH_IO_ORDER.get()
+        if concurrency < 1:
+            raise ValueError(
+                f"SGLANG_HICACHE_PREFETCH_IO_CONCURRENCY must be >= 1, got {concurrency}"
+            )
+        if order not in PREFETCH_IO_ORDERS:
+            raise ValueError(
+                f"SGLANG_HICACHE_PREFETCH_IO_ORDER must be fifo or edf, got {order!r}"
+            )
+        overlap = envs.SGLANG_HICACHE_PREFETCH_STATE_OVERLAP.get()
+        # Both run reads on the backend at once (the overlap a state read
+        # beside each KV read, also with concurrency 1). The storage threads
+        # start only with a backend attached, so it is known here (attach,
+        # reset).
+        wanted = []
+        if concurrency > 1:
+            wanted.append(f"SGLANG_HICACHE_PREFETCH_IO_CONCURRENCY={concurrency}")
+        if overlap:
+            wanted.append("SGLANG_HICACHE_PREFETCH_STATE_OVERLAP=1")
+        if wanted and not getattr(
+            self.storage_backend, "supports_concurrent_reads", False
+        ):
+            raise ValueError(
+                f"{' and '.join(wanted)} need a storage backend whose reads may "
+                f"run at once, but {type(self.storage_backend).__name__} does not "
+                "declare supports_concurrent_reads; use concurrency 1 and no "
+                "state overlap with this backend"
+            )
+        self.prefetch_io_concurrency = concurrency
+        self.prefetch_io_order = order
+        self.prefetch_state_overlap = overlap
+        # Stepped IO: operations the sync thread dispatched to the IO worker.
+        self._prefetch_dispatch_queue: Queue[Optional[PrefetchOperation]] = Queue()
+        self._prefetch_io_depths: dict[str, int] = {}
+
+    def _prefetch_io_stepped(self) -> bool:
+        """Whether prefetch IO runs in rank-agreed steps (_prefetch_sync_steps)
+        instead of the serial FIFO worker."""
+        return self.prefetch_io_concurrency > 1 or self.prefetch_io_order != "fifo"
+
+    def prefetch_io_depths(self) -> dict[str, int]:
+        """Stepped IO only: operations reading now and operations waiting for
+        a slot, as of the sync thread's last step (CACHEOBS summary)."""
+        return dict(getattr(self, "_prefetch_io_depths", {}))
 
     def _start_storage_worker(self, name: str, target: Callable[[], None]):
         thread = threading.Thread(
@@ -1528,20 +1629,21 @@ class HiCacheController:
                 # Get one batch token, and update the completed_tokens if succeed
                 extra_info = HiCacheStorageExtraInfo(prefix_keys=prefix_keys)
 
-                try:
-                    hit_pages = self._page_transfer_kv_batch(
-                        operation,
-                        batch_hashes,
-                        batch_host_indices,
-                        extra_info,
-                        kv_derived_transfers,
-                    )
-                except Exception:
-                    logger.exception(
-                        "HiCache prefetch transfer failed for request %s",
-                        operation.request_id,
-                    )
-                    hit_pages = 0
+                with self._prefetch_batch_lease():
+                    try:
+                        hit_pages = self._page_transfer_kv_batch(
+                            operation,
+                            batch_hashes,
+                            batch_host_indices,
+                            extra_info,
+                            kv_derived_transfers,
+                        )
+                    except Exception:
+                        logger.exception(
+                            "HiCache prefetch transfer failed for request %s",
+                            operation.request_id,
+                        )
+                        hit_pages = 0
                 # Check termination
                 if hit_pages != len(batch_hashes):
                     all_success = False
@@ -1555,6 +1657,11 @@ class HiCacheController:
             )
             self.prefetch_sync_queue.put(ack)
         return completed_pages
+
+    def _prefetch_batch_lease(self):
+        """Held around each storage batch of a prefetch read; the hybrid
+        controller's host layout lease when it leases per batch."""
+        return nullcontext()
 
     def _page_transfer_kv_batch(
         self,
@@ -1612,6 +1719,8 @@ class HiCacheController:
         """
         Auxiliary function conducting IO operations for prefetching.
         """
+        if self._prefetch_io_stepped():
+            return self._prefetch_io_pool_func()
         # After the stop event the queued operations are still taken, and the
         # worker waits for any producer still alive, so every rank publishes the
         # acks of the same lockstep-dispatched operations (_page_transfer issues
@@ -1623,31 +1732,74 @@ class HiCacheController:
                 continue
             if operation is None:
                 continue
-            read_log = envs.SGLANG_HICACHE_FILE_READ_LOG.get()
+            self._run_prefetch_io(operation)
+
+    def _run_prefetch_io(self, operation: PrefetchOperation) -> None:
+        """One operation's transfer, then its completion ack."""
+        read_log = envs.SGLANG_HICACHE_FILE_READ_LOG.get()
+        if read_log:
+            read_start = time.monotonic()
+            read_before = self._storage_read_snapshot()
+        try:
+            self._page_transfer(operation)
             if read_log:
-                read_start = time.monotonic()
-                read_before = self._storage_read_snapshot()
-            try:
-                self._page_transfer(operation)
-                if read_log:
-                    self._log_storage_read(operation, read_start, read_before)
-            except Exception:
-                # An exception escaping the transfer ends this worker; the
-                # tick's dead-worker check then fails the rank loudly.
-                logger.error(
-                    "HiCache prefetch transfer failed for request %s; the "
-                    "prefetch IO worker exits",
-                    operation.request_id,
+                self._log_storage_read(operation, read_start, read_before)
+        except Exception:
+            # An exception escaping the transfer ends this worker; the
+            # tick's dead-worker check then fails the rank loudly.
+            logger.error(
+                "HiCache prefetch transfer failed for request %s; the "
+                "prefetch IO worker exits",
+                operation.request_id,
+            )
+            raise
+        finally:
+            self.prefetch_sync_queue.put(
+                PrefetchAck(
+                    rid=operation.request_id,
+                    completed_req=True,
+                    operation=operation,
                 )
-                raise
-            finally:
-                self.prefetch_sync_queue.put(
-                    PrefetchAck(
-                        rid=operation.request_id,
-                        completed_req=True,
-                        operation=operation,
-                    )
-                )
+            )
+
+    def _prefetch_io_worker_init(self) -> None:
+        """Run once on each stepped-IO worker thread (trace attribution)."""
+
+    def _prefetch_io_pool_func(self) -> None:
+        """Stepped IO: run the operations the sync thread dispatches on up to
+        SGLANG_HICACHE_PREFETCH_IO_CONCURRENCY threads. Ends on the sync
+        thread's None, which it sends once every operation is agreed complete,
+        or when stopping finds the sync thread gone."""
+        futures = set()
+        with ThreadPoolExecutor(
+            max_workers=self.prefetch_io_concurrency,
+            thread_name_prefix="hicache-prefetch-io",
+            initializer=self._prefetch_io_worker_init,
+        ) as pool:
+            while True:
+                for future in [f for f in futures if f.done()]:
+                    futures.discard(future)
+                    # A transfer exception ends this worker, as in the serial path.
+                    future.result()
+                try:
+                    operation = self._prefetch_dispatch_queue.get(timeout=1)
+                except Empty:
+                    sync = self.prefetch_sync_thread
+                    if self.storage_stop_event.is_set() and (
+                        sync is None or not sync.is_alive()
+                    ):
+                        break
+                    continue
+                if operation is None:
+                    break
+                if operation.is_terminated():
+                    # Cut: the transfer reads nothing, so do not queue it
+                    # behind the reads in flight.
+                    self._run_prefetch_io(operation)
+                else:
+                    futures.add(pool.submit(self._run_prefetch_io, operation))
+        for future in futures:
+            future.result()
 
     def _storage_read_snapshot(self) -> Optional[tuple]:
         stats = getattr(self.storage_backend, "read_stats", None)
@@ -1659,8 +1811,10 @@ class HiCacheController:
         """SGLANG_HICACHE_FILE_READ_LOG: one line per prefetch on TP rank 0.
         query_s: request to the agreed hit count; wait_s: from there to the IO
         thread taking the operation; read_s: storage to host pool for all
-        pools. Files and bytes are this rank's reads (the read path runs on
-        this IO thread only, so the counter delta is this operation's)."""
+        pools. Files and bytes are this rank's reads on this IO thread
+        (FileReadStats counts per thread), so the delta is this operation's
+        also when several operations read at once; state pools read beside
+        the KV (SGLANG_HICACHE_PREFETCH_STATE_OVERLAP) are not in it."""
         try:
             # The storage rank: the attention-TP rank under DP attention.
             if self.storage_config.tp_rank != 0:
@@ -1945,15 +2099,317 @@ class HiCacheController:
 
     def prefetch_sync_thread_func(self):
         """Synchronize prefetch results across all PP and TP ranks."""
+        self._agree_prefetch_io_knobs()
+        if self._prefetch_io_stepped():
+            return self._prefetch_sync_steps()
         while self._sync_thread_should_run():
             try:
                 ack = self.prefetch_sync_queue.get(block=True, timeout=1)
                 if ack is None:
                     continue
                 self._reduce_prefetch_ack(ack)
-                self.ack_prefetch_queue.put(ack)
+                self._publish_prefetch_ack(ack)
             except Empty:
                 continue
+
+    def _agree_prefetch_io_knobs(self) -> None:
+        """Fail unless every rank runs the same prefetch IO settings. They
+        decide the mode (serial or stepped) and so the size and dtype of every
+        later collective on prefetch_completion_sync_groups: a serial rank and
+        a stepped one would pair different collectives (a gloo error or a
+        hang), and stepped ranks with different settings dispatch differently.
+        This is the sync thread's first collective on those groups, which no
+        other thread uses, so every rank pairs it with this one. Each knob and
+        its negation go into one MIN, which gives the MIN and the MAX."""
+        names = (
+            "SGLANG_HICACHE_PREFETCH_IO_CONCURRENCY",
+            "SGLANG_HICACHE_PREFETCH_IO_ORDER",
+            "SGLANG_HICACHE_PREFETCH_STATE_OVERLAP",
+        )
+        knobs = [
+            int(self.prefetch_io_concurrency),
+            PREFETCH_IO_ORDERS.index(self.prefetch_io_order),
+            int(self.prefetch_state_overlap),
+        ]
+        packed = torch.tensor(knobs + [-value for value in knobs], dtype=torch.int64)
+        self._all_reduce(
+            packed,
+            torch.distributed.ReduceOp.MIN,
+            self.prefetch_completion_sync_groups,
+        )
+        reduced = packed.tolist()
+        lows, highs = reduced[: len(knobs)], [-value for value in reduced[len(knobs) :]]
+        if lows == highs:
+            return
+        shown = (str, PREFETCH_IO_ORDERS.__getitem__, lambda v: str(bool(v)))
+        differ = [
+            f"{name}: this rank {show(mine)}, ranks range {show(low)}..{show(high)}"
+            for name, show, mine, low, high in zip(names, shown, knobs, lows, highs)
+            if low != high
+        ]
+        raise RuntimeError(
+            "HiCache prefetch IO settings differ across ranks ("
+            + "; ".join(differ)
+            + "). Every rank needs the same values."
+        )
+
+    def _publish_prefetch_ack(self, ack: PrefetchAck) -> None:
+        """Hand a rank-agreed ack to the scheduler thread."""
+        self.ack_prefetch_queue.put(ack)
+
+    def _prefetch_pool_names(self) -> List[str]:
+        """The sidecar pools a sidecar ack's hits are reduced over (none here)."""
+        return []
+
+    def _prefetch_sync_steps(self) -> None:
+        """Stepped prefetch IO: up to SGLANG_HICACHE_PREFETCH_IO_CONCURRENCY
+        operations read at once, started in SGLANG_HICACHE_PREFETCH_IO_ORDER.
+
+        Operations arrive in prefetch_buffer in the same order on every rank,
+        so an arrival index names the same operation everywhere. Each step is
+        one MIN collective whose shape depends only on rank-agreed state: the
+        number of operations this rank has received, then one row per agreed,
+        unfinished operation in arrival order with this rank's progress (folded
+        from its IO workers' acks, which interleave across operations) and the
+        inputs of the order key. The MIN of the cumulative KV tokens and of
+        completion is what the serial path's per-ack MIN gives. The agreed
+        acks are published in row order, so every rank's scheduler drains the
+        same sequence. Operations are dispatched after the step from agreed
+        values only (a slot frees when its operation is agreed complete), so
+        every rank reads the same operations in the same order. Progress
+        depends on that: an operation one rank never dispatched never
+        completes there, so each row also carries its dispatched flag, and a
+        step whose ranks disagree on it raises instead of waiting forever."""
+        arrived: deque = deque()  # received here, not yet agreed
+        pending: dict[int, _SteppedPrefetch] = {}  # agreed, by arrival index
+        by_op: dict[int, _SteppedPrefetch] = {}  # the same, by id(operation)
+        state = {"received": 0, "agreed": 0}
+        while True:
+            io_thread = self.prefetch_io_aux_thread
+            if self.storage_stop_event.is_set() and (
+                io_thread is None or not io_thread.is_alive()
+            ):
+                # The IO worker runs until this loop sends None, so it is gone
+                # only after an exception (_run_storage_worker records it), and
+                # nothing runs the pending operations. Stop here, as the serial
+                # loop does once its IO worker is gone, so _stop_storage_threads
+                # reports that failure instead of a join timeout.
+                break
+            self._take_prefetch_arrivals(arrived, state)
+            self._fold_prefetch_acks(by_op, block_s=0)
+            if not pending and state["agreed"] == state["received"]:
+                # Idle. Producer first, as in _io_thread_should_run.
+                if (
+                    self.storage_stop_event.is_set()
+                    and not self._prefetch_producers_alive()
+                    and self.prefetch_buffer.empty()
+                ):
+                    break
+                try:
+                    operation = self.prefetch_buffer.get(timeout=1)
+                except Empty:
+                    continue
+                if operation is not None:
+                    arrived.append(operation)
+                    state["received"] += 1
+                continue
+            in_flight = self._prefetch_sync_step(arrived, pending, by_op, state)
+            # With operations in flight, pace the next step on this rank's next
+            # ack; otherwise step at once (a peer that is behind holds the
+            # collective until it catches up).
+            self._fold_prefetch_acks(
+                by_op, block_s=PREFETCH_SYNC_STEP_WAIT_S if in_flight else 0
+            )
+        self._prefetch_dispatch_queue.put(None)
+
+    def _take_prefetch_arrivals(self, arrived: deque, state: dict) -> None:
+        while True:
+            try:
+                operation = self.prefetch_buffer.get_nowait()
+            except Empty:
+                return
+            if operation is not None:
+                arrived.append(operation)
+                state["received"] += 1
+
+    def _fold_prefetch_acks(self, by_op: dict, block_s: float) -> None:
+        """Fold this rank's IO acks into its per-operation progress; wait up to
+        block_s for the first one."""
+        while True:
+            try:
+                if block_s > 0:
+                    ack = self.prefetch_sync_queue.get(timeout=block_s)
+                    block_s = 0
+                else:
+                    ack = self.prefetch_sync_queue.get_nowait()
+            except Empty:
+                return
+            if ack is None:
+                continue
+            entry = by_op.get(id(ack.operation))
+            if entry is None:
+                raise RuntimeError(
+                    f"HiCache prefetch ack for request {ack.rid} that is not in flight"
+                )
+            if ack.completed_tokens is not None:
+                entry.kv_tokens = ack.completed_tokens
+            if ack.pool_hits is not None:
+                entry.pool_hits = ack.pool_hits
+            if ack.completed_req:
+                entry.done = True
+
+    def _edf_order_key(self, submit_ms: int, pages: int, seq: int) -> tuple:
+        budget_fn = self.prefetch_wait_budget_fn
+        if budget_fn is not None:
+            budget_s = budget_fn(pages)
+        else:
+            # The tree cache's defaults: 1 s + 0.25 s per 1024 tokens.
+            budget_s = 1.0 + pages * self.page_size / 1024 * 0.25
+        return (submit_ms + int(budget_s * 1000), seq)
+
+    def _prefetch_sync_step(
+        self,
+        arrived: deque,
+        pending: dict[int, _SteppedPrefetch],
+        by_op: dict[int, _SteppedPrefetch],
+        state: dict,
+    ) -> int:
+        """One rank-agreed step; returns how many dispatched operations are
+        not yet agreed complete."""
+        names = self._prefetch_pool_names()
+        rows = list(pending.values())
+        values = [state["received"]]
+        for entry in rows:
+            operation = entry.operation
+            hits = entry.pool_hits or {}
+            values += [
+                # Dispatched and its negation: MIN of both gives MIN and MAX.
+                int(entry.dispatched),
+                -int(entry.dispatched),
+                entry.kv_tokens,
+                int(entry.done),
+                int(entry.pool_hits is not None),
+                int(operation.is_terminated()),
+                int(operation.start_time * 1000),
+                len(operation.token_ids) // self.page_size,
+                *(hits.get(name, 0) for name in names),
+            ]
+        packed = torch.tensor(values, dtype=torch.int64)
+        self._all_reduce(
+            packed,
+            torch.distributed.ReduceOp.MIN,
+            self.prefetch_completion_sync_groups,
+        )
+        reduced = packed.tolist()
+        width = 8 + len(names)
+        row_values = [
+            reduced[1 + i * width : 1 + (i + 1) * width] for i in range(len(rows))
+        ]
+        self._check_prefetch_dispatch_agreed(rows, row_values)
+        for entry, row in zip(rows, row_values):
+            (
+                _,
+                _,
+                kv_tokens,
+                done,
+                has_pool_hits,
+                terminated,
+                submit_ms,
+                pages,
+                *hits,
+            ) = row
+            operation = entry.operation
+            entry.terminated = bool(terminated)
+            if entry.order_key is None:
+                entry.order_key = self._edf_order_key(submit_ms, pages, entry.seq)
+            # A progress ack only when the agreed count grew. So an operation
+            # that reads 0 tokens gets only its completion ack here, where the
+            # serial path also sends completed_tokens=0 acks; the consumers
+            # treat both the same, as an operation's completed_tokens starts
+            # at 0.
+            if kv_tokens > entry.published_tokens:
+                entry.published_tokens = kv_tokens
+                self._publish_prefetch_ack(
+                    PrefetchAck(
+                        rid=operation.request_id,
+                        operation=operation,
+                        completed_tokens=kv_tokens,
+                    )
+                )
+            if not done:
+                continue
+            if has_pool_hits:
+                pool_hits = dict(entry.pool_hits)
+                pool_hits.update(zip(names, hits))
+                self._publish_prefetch_ack(
+                    PrefetchAck(
+                        rid=operation.request_id,
+                        operation=operation,
+                        pool_hits=pool_hits,
+                    )
+                )
+            self._publish_prefetch_ack(
+                PrefetchAck(
+                    rid=operation.request_id, operation=operation, completed_req=True
+                )
+            )
+            del pending[entry.seq]
+            del by_op[id(operation)]
+
+        # Operations every rank has now received join the next step's rows.
+        for seq in range(state["agreed"], reduced[0]):
+            entry = _SteppedPrefetch(seq, arrived.popleft())
+            if self.prefetch_io_order == "fifo":
+                entry.order_key = (seq,)
+            pending[seq] = entry
+            by_op[id(entry.operation)] = entry
+        state["agreed"] = reduced[0]
+
+        # Dispatch from agreed values only: an EDF key exists from the first
+        # step that reduced the operation's row. An operation every rank has
+        # seen cut (deadline, abort) reads nothing, so it needs no slot.
+        running = sum(entry.holds_slot for entry in pending.values())
+        ready = []
+        for entry in pending.values():
+            if entry.dispatched or entry.order_key is None:
+                continue
+            if entry.terminated:
+                entry.dispatched = True
+                self._prefetch_dispatch_queue.put(entry.operation)
+            else:
+                ready.append(entry)
+        free = max(0, self.prefetch_io_concurrency - running)
+        for entry in heapq.nsmallest(free, ready, key=lambda e: e.order_key):
+            entry.dispatched = entry.holds_slot = True
+            self._prefetch_dispatch_queue.put(entry.operation)
+            running += 1
+        dispatched = sum(entry.dispatched for entry in pending.values())
+        self._prefetch_io_depths = {
+            "io_inflight": running,
+            "io_queued": len(pending) - dispatched + len(arrived),
+        }
+        return dispatched
+
+    @staticmethod
+    def _check_prefetch_dispatch_agreed(
+        rows: List[_SteppedPrefetch], row_values: List[list]
+    ) -> None:
+        """Fail if the ranks dispatched different operations. Dispatch is
+        decided from agreed values only, so it matches on every rank unless
+        the ranks differ in something else (their IO concurrency, for one).
+        The collectives would still pair the same operations, but an operation
+        some rank never dispatched never completes there, so the MIN of its
+        completion stays 0 and every rank would wait for it forever. Every
+        rank sees the same reduced values, so all of them raise at this step."""
+        for entry, row in zip(rows, row_values):
+            min_dispatched, neg_max_dispatched = row[0], row[1]
+            if min_dispatched != -neg_max_dispatched:
+                raise RuntimeError(
+                    "HiCache stepped prefetch IO: the ranks disagree on whether "
+                    f"operation {entry.seq} (request {entry.operation.request_id}) "
+                    f"was dispatched (this rank: {entry.dispatched}); check that "
+                    "every rank has the same SGLANG_HICACHE_PREFETCH_IO_* settings"
+                )
 
     def _reduce_prefetch_ack(self, ack: PrefetchAck) -> None:
         """Synchronize all ranks to agree on a PrefetchAck."""

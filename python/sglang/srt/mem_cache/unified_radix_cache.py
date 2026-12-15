@@ -732,12 +732,19 @@ class UnifiedRadixCache(BasePrefixCache):
         cc = self.cache_controller
         if cc is None:
             return
+        # The "edf" prefetch IO order ranks operations by this timeout budget.
+        cc.prefetch_wait_budget_fn = lambda pages: (
+            self.prefetch_timeout_base + pages * self.prefetch_timeout_per_page
+        )
         if obs.enabled:
             anchor_pool = cc.mem_pool_host.anchor_entry.host_pool
             # Host indices live in the logical space (page-interleaved and
             # DCP pools widen it past .size).
             obs.attach_host_pool(anchor_pool.logical_size, self.page_size)
-            obs.prefetch_stats_fn = lambda: self._prefetch_outcome_stats
+            obs.prefetch_stats_fn = lambda: {
+                **self._prefetch_outcome_stats,
+                **getattr(cc, "prefetch_io_depths", dict)(),
+            }
 
     def register_sidecar_pool(
         self, spec: SidecarPoolSpec, entry: Optional[PoolEntry] = None
