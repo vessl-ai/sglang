@@ -61,6 +61,7 @@ from sglang.srt.mem_cache.base_prefix_cache import (
     CacheRequestHandle,
     TreeLock,
 )
+from sglang.srt.mem_cache.cache_observer import get_cache_observer
 from sglang.srt.mem_cache.common import RetractionBackup, match_kv_cache
 from sglang.srt.multimodal.cache.digest import structured_digest
 from sglang.srt.observability.metrics_collector import SchedulerMetricsCollector
@@ -1165,6 +1166,7 @@ class Req(ReqDllmMixin):
                 max_prefix_len=key_limit,
             )
             self.mamba_branching_seqlen = match_result.mamba_branching_seqlen
+            get_cache_observer().on_match(self, match_result)
             if match_result.cache_protected_len is None:
                 self.kv.protect_prefix(self.prefix_len)
 

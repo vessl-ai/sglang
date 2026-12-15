@@ -80,6 +80,7 @@ from sglang.srt.mem_cache.allocation import (
 from sglang.srt.mem_cache.allocation_sizing import decode_alloc_targets
 from sglang.srt.mem_cache.allocator import BaseTokenToKVPoolAllocator
 from sglang.srt.mem_cache.base_prefix_cache import BasePrefixCache
+from sglang.srt.mem_cache.cache_observer import get_cache_observer
 from sglang.srt.mem_cache.capacity import capacity_decision
 from sglang.srt.mem_cache.common import evict_from_tree_cache
 from sglang.srt.mem_cache.kv.advance import TrackingAdvance
@@ -961,6 +962,7 @@ class ScheduleBatch(ScheduleBatchDisaggregationDecodeMixin):
                         host_hit_is_storage=req.host_hit_is_storage,
                     )
                     req._cache_breakdown_computed = True
+                    get_cache_observer().on_admit(req)
 
                 req.already_computed = seq_len
             req.is_retracted = False
