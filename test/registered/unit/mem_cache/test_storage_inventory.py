@@ -312,7 +312,8 @@ class TestKvEventMetadataPlumbing(CustomTestCase):
         ctrl.prefetch_hits_sync_groups = []
         ctrl.mem_pool_host = SimpleNamespace(entry_map={PoolName.KV: None})
         ctrl._host_pool_schemas = []
-        peer = torch.tensor([peer_pages * 2, peer_pages])
+        # The vote, the KV pool's pages, the cut slot (1: the peer cut nothing).
+        peer = torch.tensor([peer_pages * 2, peer_pages, 1])
         ctrl._all_reduce = lambda values, *_: values.copy_(torch.minimum(values, peer))
         handed_on = []
 

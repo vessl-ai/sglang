@@ -1674,10 +1674,9 @@ class HybridCacheController(BaseHiCacheController):
                         hash_value, storage_hit_count = self._storage_hit_query(
                             operation
                         )
-                        storage_hit_count = min(
-                            storage_hit_count,
-                            self.mem_pool_host.available_size(pool=PoolName.KV),
-                        )
+                        host_free = self.mem_pool_host.available_size(pool=PoolName.KV)
+                        cut = storage_hit_count > host_free
+                        storage_hit_count = min(storage_hit_count, host_free)
                         storage_hit_count -= storage_hit_count % self.page_size
                         operation.storage_hit_count = storage_hit_count
                         if (
@@ -1685,7 +1684,13 @@ class HybridCacheController(BaseHiCacheController):
                             or storage_hit_count < self.prefetch_threshold
                             or not self._allocate_pp_prefetch_buffers(ticket, operation)
                         ):
+                            # Below the threshold or no host space: a cut too.
+                            cut = cut or storage_hit_count > 0
                             storage_hit_count = 0
+                        # SGLANG_CACHE_OBS: a vote cut here before the reduce
+                        # looks like a missing state in the prefetch record;
+                        # the reduce tells every rank that some rank cut.
+                        operation.obs_host_capped = cut
                 except Exception:
                     logger.exception(
                         "PP HiCache query or allocation failed for req=%s.", rid
@@ -1833,8 +1838,13 @@ class HybridCacheController(BaseHiCacheController):
             hits = [storage_hit_count]
         pools = self._host_pool_schema(self.prefetch_hits_sync_groups)
         local = operation.query_pool_hit_pages
+        # One more slot, sent whatever SGLANG_CACHE_OBS says so the shape
+        # never depends on a per-rank env: 0 when this rank cut its vote
+        # before the reduce (PP only), else 1, so the MIN says whether any
+        # rank did.
+        cut_slot = 0 if getattr(operation, "obs_host_capped", False) else 1
         packed = torch.tensor(
-            hits + [local.get(pool, _NO_POOL_VERDICT) for pool in pools],
+            hits + [local.get(pool, _NO_POOL_VERDICT) for pool in pools] + [cut_slot],
             dtype=torch.int,
         )
         self._all_reduce(
@@ -1843,6 +1853,7 @@ class HybridCacheController(BaseHiCacheController):
             self.prefetch_hits_sync_groups,
         )
         reduced = packed.tolist()
+        operation.obs_host_capped = reduced.pop() == 0
         storage_hit_count = int(reduced[0])
         if storage_hit_count == 0:
             # A miss is never sent to the transfer worker, so finish its span here.
@@ -1857,6 +1868,9 @@ class HybridCacheController(BaseHiCacheController):
             agreed_pages = max(i for i, ok in enumerate(restorable) if ok)
             self._lease_agreed_prefix(operation=operation, pages=agreed_pages)
             storage_hit_count = agreed_pages * self.page_size
+        # The rank-agreed restorable prefix (pages) before host allocation,
+        # for the SGLANG_CACHE_OBS prefetch record (L3 KV vs restorable pages).
+        operation.obs_agreed_pages = storage_hit_count // self.page_size
         # After the reduce and outside the query's guard, so a failed build
         # never turns this hit into a miss on any rank.
         _build_kv_event_metadata(operation, storage_hit_count // self.page_size)

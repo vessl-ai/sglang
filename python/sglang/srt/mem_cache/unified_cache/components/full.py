@@ -12,6 +12,7 @@ from sglang.srt.mem_cache.base_prefix_cache import (
     MatchPrefixParams,
     MatchResult,
 )
+from sglang.srt.mem_cache.cache_observer import get_cache_observer
 from sglang.srt.mem_cache.hicache_storage import (
     PoolName,
     PoolTransfer,
@@ -523,6 +524,7 @@ class FullComponent(TreeComponent):
     def free_host_values(self, host_values: list[torch.Tensor]) -> None:
         if self._full_kv_pool_host is None:
             return
+        get_cache_observer().on_host_kv_free(host_values)
         for host_value in host_values:
             self.cache.host_pool_group.free(host_value, pool=PoolName.KV)
 

@@ -984,6 +984,18 @@ class Envs:
     # gfx950: override --hicache-ratio for Mamba states in ratio mode; a cached KV
     # prefix cannot be reused after its host state is evicted.
     SGLANG_HICACHE_MAMBA_HOST_RATIO = EnvFloat(None)
+    # Per-request lines and periodic summary lines with cumulative host-eviction
+    # histograms ("CACHEOBS {json}" in the engine log, from the scheduler I/O
+    # rank of each attention-DP group,
+    # tagged with its DP rank; mem_cache/cache_observer.py). The prompt-tail
+    # classes read GLM chat tokens. Off, every observation hook returns at
+    # once; the prefetch hit reduce always carries one extra slot
+    # (hybrid_cache_controller._sync_prefetch_hit_query).
+    SGLANG_CACHE_OBS = EnvBool(False)
+    # Minimum seconds between CACHEOBS summary lines (cumulative eviction
+    # histograms and counters; written only when a request finishes or host KV
+    # is freed).
+    SGLANG_CACHE_OBS_SUMMARY_S = EnvFloat(60.0)
     SGLANG_HICACHE_FILE_BACKEND_STORAGE_DIR = EnvStr(None)
     # File-backend LRU eviction (opt-in; sizes accept SI/IEC suffixes, "0" disables).
     SGLANG_HICACHE_FILE_BACKEND_MAX_SIZE = EnvStr(None)
