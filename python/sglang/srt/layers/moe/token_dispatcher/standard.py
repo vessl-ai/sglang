@@ -1,5 +1,6 @@
 from __future__ import annotations
 
+import os
 from typing import TYPE_CHECKING, NamedTuple, Optional, Tuple
 
 import torch
@@ -66,6 +67,9 @@ class StandardDispatchOutput(NamedTuple):
     # either a (q, scale) pair (per-token-group-128 fp8, q rows padded to a
     # multiple of 4) or an ``Mxfp8RoutedInputPreQuant``.
     hidden_states_pre_quant: Optional[Tuple] = None
+    # SGLANG_HC_MOE_GLUE: set when topk_ids stay global; this rank's experts are
+    # [local_expert_start, local_expert_start + num_local_experts).
+    local_expert_start: Optional[int] = None
 
     @property
     def format(self) -> DispatchOutputFormat:
@@ -73,6 +77,8 @@ class StandardDispatchOutput(NamedTuple):
 
 
 assert isinstance(StandardDispatchOutput, DispatchOutput)
+
+_HC_MOE_GLUE = os.environ.get("SGLANG_HC_MOE_GLUE", "0") == "1"
 
 
 class StandardCombineInput(NamedTuple):
@@ -149,6 +155,22 @@ class StandardDispatcher(BaseDispatcher):
         self.moe_ep_rank = get_parallel().moe_ep_rank
         self.local_expert_mapping = None
         self.expert_mask_gpu = None
+        # The DeepGEMM runner maps a contiguous local expert range itself
+        # (expert_start), so the torch map-to-local kernels can be skipped.
+        self.hc_local_expert_start = (
+            self.moe_ep_rank * self.num_local_routed_experts
+            if (
+                _HC_MOE_GLUE
+                and self.moe_ep_size > 1
+                and backend is not None
+                and backend.is_deep_gemm()
+                and self.num_local_shared_experts == 0
+                and not _MASK_DP_PAD_MOE
+                and torch.cuda.is_available()
+                and torch.cuda.get_device_capability()[0] == 10
+            )
+            else None
+        )
 
     def dispatch(
         self, hidden_states: torch.Tensor, topk_output: TopKOutput
@@ -259,6 +281,14 @@ class StandardDispatcher(BaseDispatcher):
                     .to(torch.int32)
                     .to(device="cuda")
                 )
+            elif self.hc_local_expert_start is not None:
+                if TopKOutputChecker.format_is_standard(topk_output):
+                    return StandardDispatchOutput(
+                        hidden_states=hidden_states,
+                        hidden_states_scale=hidden_states_scale,
+                        topk_output=topk_output,
+                        local_expert_start=self.hc_local_expert_start,
+                    )
             elif not self.use_aiter_moe_runner:
                 if TopKOutputChecker.format_is_standard(topk_output):
                     topk_ids_local = _map_topk_ids_to_local_experts(

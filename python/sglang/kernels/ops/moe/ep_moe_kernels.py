@@ -8,6 +8,9 @@ import triton
 from sglang.srt.environ import envs
 from sglang.srt.utils import ceil_div, is_cuda, is_musa
 
+# Fuse the masked DeepGEMM dispatch index into the FP8 quant + scatter kernel.
+_HC_MOE_GLUE = os.environ.get("SGLANG_HC_MOE_GLUE", "0") == "1"
+
 _is_cuda = is_cuda()
 _is_musa = is_musa()
 
@@ -1965,16 +1968,6 @@ def moe_ep_deepgemm_preprocess(
         m_max = min(m_max, max(m_cap, 256))
     expected_m = (topk_ids.numel() - 1) // num_local_experts + 1
 
-    masked_m, src2dst = fused_moe_dispatch_index(
-        topk_ids, num_local_experts, m_max, expert_start=expert_start
-    )
-
-    gateup_input = torch.empty(
-        (num_local_experts, m_max, hidden_states.size(1)),
-        device=hidden_states.device,
-        dtype=output_dtype,
-    )
-
     if block_shape is None:
         block_shape = [128, 128]
     assert len(block_shape) == 2
@@ -1984,7 +1977,49 @@ def moe_ep_deepgemm_preprocess(
     # scale afterward can change the represented activation by up to 2x.
     from sglang.srt.layers import deep_gemm_wrapper
 
-    if is_fp8 and (use_mxfp8 or deep_gemm_wrapper.DEEPGEMM_SCALE_UE8M0):
+    fuse_dispatch = (
+        _HC_MOE_GLUE
+        and is_fp8
+        and (use_mxfp8 or deep_gemm_wrapper.DEEPGEMM_SCALE_UE8M0)
+        and topk_ids.dim() == 2
+        and topk_ids.dtype == torch.int32
+        and topk_ids.is_contiguous()
+        and hidden_states.is_contiguous()
+    )
+    if not fuse_dispatch:
+        masked_m, src2dst = fused_moe_dispatch_index(
+            topk_ids, num_local_experts, m_max, expert_start=expert_start
+        )
+
+    gateup_input = torch.empty(
+        (num_local_experts, m_max, hidden_states.size(1)),
+        device=hidden_states.device,
+        dtype=output_dtype,
+    )
+
+    if fuse_dispatch:
+        from sglang.kernels.ops.moe.minimax_quant_ue8m0 import (
+            dispatch_quant_fp8_ue8m0_scatter,
+        )
+
+        num_groups = hidden_states.size(1) // block_k
+        gateup_input_scale = torch.empty(
+            (gateup_input.size(0), num_groups // 4, m_max),
+            device=hidden_states.device,
+            dtype=torch.int32,
+        )
+        masked_m, src2dst = dispatch_quant_fp8_ue8m0_scatter(
+            hidden_states,
+            topk_ids,
+            num_local_experts,
+            expert_start,
+            m_max,
+            gateup_input,
+            gateup_input_scale,
+            group_size=block_k,
+        )
+        gateup_input_scale = gateup_input_scale.transpose(1, 2)
+    elif is_fp8 and (use_mxfp8 or deep_gemm_wrapper.DEEPGEMM_SCALE_UE8M0):
         from sglang.kernels.ops.moe.minimax_quant_ue8m0 import (
             per_token_quant_fp8_ue8m0_scatter,
         )

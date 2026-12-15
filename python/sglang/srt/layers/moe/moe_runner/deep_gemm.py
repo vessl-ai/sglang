@@ -1027,6 +1027,10 @@ def pre_permute_standard_to_deep_gemm(
         dispatch_output.topk_output,
     )
     topk_weights, topk_ids, _ = topk_output
+    # SGLANG_HC_MOE_GLUE: the dispatcher left the ids global.
+    dispatch_expert_start = getattr(dispatch_output, "local_expert_start", None)
+    if dispatch_expert_start is not None:
+        expert_start = dispatch_expert_start
     # SM120's DeepGEMM grouped GEMM consumes standard-layout activations only.
     # Feeding it the shared masked/swizzled layout does not raise -- it silently
     # returns wrong results (GSM8K 0.96 -> 0.06, measured on 4x RTX 6000D), so

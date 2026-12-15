@@ -172,6 +172,10 @@ class IndexerKPool(MultiPlatformOp):
         self.index_kpool = config.index_kpool
         self.index_kpool_always_select_tail = config.index_kpool_always_select_tail
         self.index_kpool_compress = config.index_kpool_compress
+        # INF-1136/1141 port: attention DP pads decode rows for the MLP sync; the KPool write must skip them
+        self.trim_decode_padding = envs.SGLANG_ENABLE_KPOOL_DECODE_UNPAD.get()
+        if self.trim_decode_padding:
+            logger.info("KPool decode padding exclusion enabled")
 
         assert (
             self.index_kpool > 1
@@ -360,6 +364,14 @@ class IndexerKPool(MultiPlatformOp):
         if batch == 0:
             return
 
+        seq_lens = metadata.get_seqlens_int32()
+        # Eager draft plans attention before MLP sync pads the projections.
+        if self.trim_decode_padding and seq_lens.shape[0] < batch:
+            assert seq_lens.shape[0] == forward_batch._original_batch_size
+            batch = seq_lens.shape[0]
+            key = key[:batch]
+            gate_score = gate_score[:batch]
+
         pool = get_token_to_kv_pool()
         if hasattr(pool, "invalidate_index_buffer_for_layer"):
             pool.invalidate_index_buffer_for_layer(layer_id)
@@ -372,7 +384,7 @@ class IndexerKPool(MultiPlatformOp):
             block_tables=metadata.get_page_table_64(),
             req_pool_indices=forward_batch.req_pool_indices[:batch],
             positions=positions[:batch],
-            seq_lens=metadata.get_seqlens_int32()[:batch],
+            seq_lens=seq_lens[:batch],
             out_cache_loc=forward_batch.out_cache_loc[:batch],
             round_scale=self.scale_fmt is not None,
         )
