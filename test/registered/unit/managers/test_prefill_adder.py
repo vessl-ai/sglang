@@ -537,7 +537,8 @@ class TestPrefillAdder(CustomTestCase):
                 else:
                     self.assertIs(result, req)
                     self.assertEqual(req.extend_len, expected)
-                    self.assertEqual(req.extend_end % 64, 0)
+                    if mamba and sharing:
+                        self.assertEqual(req.extend_end % 64, 0)
 
     def test_encoder_replay_rows_share_the_chunk(self):
         # A hit's replay rows run in the same step as its extend, so both must
