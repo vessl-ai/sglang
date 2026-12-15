@@ -9,6 +9,9 @@ its owner still reads, and one after it publishes the writes.
 
 from __future__ import annotations
 
+import logging
+import threading
+import time
 from typing import Optional
 
 import torch
@@ -21,12 +24,39 @@ from sglang.kernels.ops.communication.shard_q_push import (
 )
 
 
+logger = logging.getLogger(__name__)
+
+_MiB = 1 << 20
+
+
 class ShardQExchange:
     def __init__(self, group: dist.ProcessGroup) -> None:
         self.group = group
         self.world = dist.get_world_size(group)
         self.rank = dist.get_rank(group)
         self._buffers: dict[str, tuple[torch.Tensor, object, torch.Tensor]] = {}
+        self._reserved = False
+
+    def reserve(
+        self, max_rows: int, *, q_row_bytes: int, out_row_bytes: int, device
+    ) -> None:
+        """Take both buffers at the size a batch of ``max_rows`` rows can need
+        (one rank receiving every row), so serving never grows them: a growth
+        holds the old and the new buffer at once, and the driver allocation
+        fails when the free GPU memory is small. Collective."""
+        self._reserved = True
+        self._buffer("q", max_rows * self.world * q_row_bytes, device)
+        self._buffer("out", max_rows * out_row_bytes, device)
+        logger.info(
+            "hillclimb ShardQ preallocated q=%d MiB out=%d MiB max_rows=%d world=%d "
+            "rank=%d free=%.2f GiB",
+            self._buffers["q"][0].numel() // _MiB,
+            self._buffers["out"][0].numel() // _MiB,
+            max_rows,
+            self.world,
+            self.rank,
+            torch.cuda.mem_get_info(device)[0] / (1 << 30),
+        )
 
     def _buffer(self, name: str, nbytes: int, device: torch.device):
         """Symmetric byte buffer ``name`` of at least ``nbytes``, with its
@@ -34,6 +64,14 @@ class ShardQExchange:
         entry = self._buffers.get(name)
         if entry is None or entry[0].numel() < nbytes:
             if entry is not None:
+                if self._reserved:
+                    logger.warning(
+                        "hillclimb ShardQ grew %s buffer %d -> %d MiB beyond the "
+                        "preallocated size",
+                        name,
+                        entry[0].numel() // _MiB,
+                        -(-nbytes // _MiB),
+                    )
                 entry[1].barrier(channel=0)
                 torch.cuda.current_stream().synchronize()
             storage = symm_mem.empty(nbytes, dtype=torch.uint8, device=device)
@@ -82,6 +120,27 @@ class ShardQExchange:
         push_cols_to_peers(out.view(count, self.world, heads, dim), ptrs, row0=row0)
         handle.barrier(channel=0)
         return storage[: rows * row_bytes].view(out.dtype).view(rows, heads, dim)
+
+
+def log_gpu_memory(interval_s: float, device) -> None:
+    """Log this process's allocator reserve and the driver's free memory every
+    ``interval_s`` seconds, to see whether the caching allocator holds the
+    memory a ShardQ buffer growth would need."""
+
+    def loop() -> None:
+        while True:
+            free, total = torch.cuda.mem_get_info(device)
+            logger.info(
+                "hillclimb gpu memory reserved=%.2f GiB allocated=%.2f GiB "
+                "driver_free=%.2f GiB total=%.2f GiB",
+                torch.cuda.memory_reserved(device) / (1 << 30),
+                torch.cuda.memory_allocated(device) / (1 << 30),
+                free / (1 << 30),
+                total / (1 << 30),
+            )
+            time.sleep(interval_s)
+
+    threading.Thread(target=loop, name="hc-gpu-memory-log", daemon=True).start()
 
 
 _exchanges: dict[tuple[int, str], Optional[ShardQExchange]] = {}

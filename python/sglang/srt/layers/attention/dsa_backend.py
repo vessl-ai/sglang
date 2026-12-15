@@ -127,7 +127,10 @@ from sglang.srt.layers.attention.trtllm_mla_backend import (
     make_persistent_multi_ctas_kv_counter_buffer,
     trtllm_padded_heads,
 )
-from sglang.srt.layers.communication.shard_q_exchange import get_shard_q_exchange
+from sglang.srt.layers.communication.shard_q_exchange import (
+    get_shard_q_exchange,
+    log_gpu_memory,
+)
 from sglang.srt.layers.cp.base import get_cp_strategy
 from sglang.srt.layers.cp.utils import (
     cp_live_store_rows,
@@ -153,11 +156,13 @@ from sglang.srt.utils import (
     is_xpu,
     print_warning_once,
 )
-from sglang.srt.utils.common import get_bool_env_var
+from sglang.srt.utils.common import get_bool_env_var, get_int_env_var
 from sglang.srt.utils.log_utils import print_info_once
 from sglang.srt.utils.torch_memory_saver_adapter import TorchMemorySaverAdapter
 
 _HC_KV_PLAN = get_bool_env_var("MAGMA_HC_KIMI_DCP_KV")
+_HC_SHARDQ_PREALLOC = get_bool_env_var("MAGMA_HC_SHARDQ_PREALLOC")
+_HC_SHARDQ_MEMLOG_SECS = get_int_env_var("MAGMA_HC_SHARDQ_MEMLOG_SECS")
 
 _IS_GFX95 = is_gfx95_supported()
 if _IS_GFX95 or _HC_KV_PLAN:
@@ -1072,6 +1077,21 @@ class DeepseekSparseAttnBackend(
                 ),
                 width=_padded_sparse_top_k(self.dsa_index_topk),
             )
+            if _HC_SHARDQ_PREALLOC and not model_runner.is_draft_worker:
+                exchange = get_shard_q_exchange(self._shard_q_group()[0])
+                if exchange is not None:
+                    # q is [rows, H, 576] FP8 E4M3, out is [rows, H, 512] bf16.
+                    exchange.reserve(
+                        _prims_ts_prefill_max_rows(
+                            model_runner.model_config.context_len
+                        ),
+                        q_row_bytes=self.local_num_q_heads
+                        * (self.kv_lora_rank + self.qk_rope_head_dim),
+                        out_row_bytes=self.local_num_q_heads * self.kv_lora_rank * 2,
+                        device=self.device,
+                    )
+            if _HC_SHARDQ_MEMLOG_SECS > 0 and self._shard_q_group()[1] == 0:
+                log_gpu_memory(_HC_SHARDQ_MEMLOG_SECS, self.device)
         self._trtllm_q_pad_graph: Optional[torch.Tensor] = None
         self.flashmla_kv_num_q_heads_prefill = _flashmla_kv_padded_heads(
             self.local_num_q_heads
