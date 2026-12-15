@@ -35,6 +35,10 @@ does each rank map the whole buffer. ``owner`` has TP rank 0 fault the whole
 buffer (every page on rank 0's node). ``interleave`` mbinds the buffer over the
 NUMA nodes of the group's CPU bindings, which needs CAP_SYS_NICE; when the
 kernel refuses it the group falls back to ``ranks``.
+
+Only the ``file`` storage backend (or none) is allowed with the flag: the
+proof that late L3 reads cannot land in a reused shared page covers its
+synchronous read path only.
 """
 
 from __future__ import annotations
@@ -69,6 +73,8 @@ PLACEMENTS = (PLACEMENT_RANKS, PLACEMENT_OWNER, PLACEMENT_INTERLEAVE)
 # The unit of the per-rank prefault; also the shmem huge page size, so a
 # transparent huge page never straddles two ranks' chunks.
 PLACEMENT_CHUNK_BYTES = 2 << 20
+# Storage backends whose L3 reads are proven safe with a shared host buffer.
+SHARED_HOST_KV_STORAGE_BACKENDS = ("file",)
 
 _PROT_RW = mmap.PROT_READ | mmap.PROT_WRITE
 _MAP_POPULATE = getattr(mmap, "MAP_POPULATE", 0x08000)
@@ -101,6 +107,29 @@ def parse_placement(value: Optional[str]) -> str:
 
 def shared_host_kv_placement() -> str:
     return parse_placement(envs.SGLANG_HICACHE_SHARED_HOST_KV_PLACEMENT.get())
+
+
+def shared_host_kv_storage_problem(storage_backend: Optional[str]) -> Optional[str]:
+    """Why ``storage_backend`` may not run with a shared host buffer, or None."""
+    if storage_backend is None or storage_backend in SHARED_HOST_KV_STORAGE_BACKENDS:
+        return None
+    return (
+        f"--hicache-storage-backend is {storage_backend!r}; only the 'file' backend "
+        "is verified with a shared host buffer"
+    )
+
+
+def check_shared_host_kv_storage_backend(controller: Any, storage_backend: str) -> None:
+    """Refuse a storage backend attach (at start-up or at run time) that the
+    shared host buffer does not support."""
+    if not (shared_host_kv_enabled() or shared_host_kv_state(controller) is not None):
+        return
+    problem = shared_host_kv_storage_problem(storage_backend)
+    if problem is not None:
+        raise ValueError(
+            f"{SHARED_HOST_KV_ENV}=1 cannot attach this storage backend: {problem}. "
+            f"Use --hicache-storage-backend file, or unset {SHARED_HOST_KV_ENV}."
+        )
 
 
 # ---------------------------------------------------------------------------
@@ -190,6 +219,11 @@ def validate_shared_host_kv_server_args(cfg: Any) -> None:
         problems.append(
             f"--hicache-host-memory-mode is {cfg.hicache_host_memory_mode!r}, not 'cache'"
         )
+    storage_problem = shared_host_kv_storage_problem(
+        getattr(cfg, "hicache_storage_backend", None)
+    )
+    if storage_problem is not None:
+        problems.append(storage_problem)
     try:
         shared_host_kv_placement()
     except ValueError as error:
