@@ -947,6 +947,46 @@ class HiCacheStorageFailureInjector(HiCacheStorage):
         self._backend.close()
 
 
+class FileReadStats:
+    """Page files and bytes the file backend has read (successful reads
+    only), and for the reader process its calls, read time and the copy
+    time into the host pool (SGLANG_HICACHE_FILE_READ_LOG)."""
+
+    def __init__(self):
+        self._lock = threading.Lock()
+        self.files = 0
+        self.bytes = 0
+        self.process_calls = 0
+        self.process_read_s = 0.0
+        self.process_copy_s = 0.0
+
+    def add(self, num_bytes: int) -> None:
+        with self._lock:
+            self.files += 1
+            self.bytes += num_bytes
+
+    def add_process_call(
+        self, files: int, num_bytes: int, read_s: float, copy_s: float
+    ) -> None:
+        with self._lock:
+            self.files += files
+            self.bytes += num_bytes
+            self.process_calls += 1
+            self.process_read_s += read_s
+            self.process_copy_s += copy_s
+
+    def snapshot(self) -> tuple:
+        """(files, bytes, process calls, process read s, process copy s)."""
+        with self._lock:
+            return (
+                self.files,
+                self.bytes,
+                self.process_calls,
+                self.process_read_s,
+                self.process_copy_s,
+            )
+
+
 class HiCacheFile(HiCacheStorage):
     def _init_config_suffix(self, storage_config: HiCacheStorageConfig) -> None:
         """Derive the per-deployment key suffix from the storage config."""
@@ -1099,6 +1139,33 @@ class HiCacheFile(HiCacheStorage):
             ),
         )
 
+        # SGLANG_HICACHE_FILE_READ_PROCESS: page-file reads in a reader
+        # process per rank (storage/file/read_process.py).
+        self._read_process = None
+        self._host_page_info: dict = {}
+        if envs.SGLANG_HICACHE_FILE_READ_PROCESS.get():
+            if self._unified_suffixes is not None:
+                logger.warning(
+                    "SGLANG_HICACHE_FILE_READ_PROCESS does not cover unified "
+                    "file storage keys; reading in process."
+                )
+            else:
+                from sglang.srt.mem_cache.storage.file.read_process import (
+                    FileReadProcess,
+                )
+
+                process = FileReadProcess(
+                    threads=max(0, envs.SGLANG_HICACHE_FILE_READ_WORKERS.get()) or 8,
+                    timeout_s=envs.SGLANG_HICACHE_FILE_READ_PROCESS_TIMEOUT.get(),
+                    name=f"tp{tp_rank}",
+                )
+                if process.start():
+                    self._read_process = process
+        # SGLANG_HICACHE_FILE_READ_LOG: count what the reads read.
+        self.read_stats = (
+            FileReadStats() if envs.SGLANG_HICACHE_FILE_READ_LOG.get() else None
+        )
+
     def _validate_unified_page_bytes(self, page_bytes: int) -> None:
         if self._unified_chunk_spans is not None:
             expected = sum(length for _, length in self._unified_chunk_spans)
@@ -1199,6 +1266,9 @@ class HiCacheFile(HiCacheStorage):
                 buf = memoryview(target_location.view(torch.uint8).contiguous().numpy())
                 if f.readinto(buf) != expected:
                     raise IOError(f"Short read for {suffixed}")
+            read_stats = getattr(self, "read_stats", None)
+            if read_stats is not None:
+                read_stats.add(expected)
             self._evictor.touch(suffixed, tensor_path)
             if self.metadata_cache is not None:
                 self.metadata_cache.add(suffixed)
@@ -1215,12 +1285,274 @@ class HiCacheFile(HiCacheStorage):
         target_locations: List[torch.Tensor],
         target_sizes: Optional[Any] = None,
     ) -> List[torch.Tensor | None]:
+        targets = target_locations or [None] * len(keys)
+        if self._process_usable() and self._distinct_targets(targets):
+            out = self._batch_get_process(keys, targets)
+            if out is not None:
+                return out
         return [
             self.get(key, target_location)
-            for key, target_location in zip(
-                keys, target_locations or [None] * len(keys)
-            )
+            for key, target_location in zip(keys, targets)
         ]
+
+    # ---- SGLANG_HICACHE_FILE_READ_PROCESS ----
+
+    def _process_usable(self) -> bool:
+        process = getattr(self, "_read_process", None)
+        return process is not None and not process.broken
+
+    @staticmethod
+    def _distinct_targets(targets: list) -> bool:
+        """True when no two targets share memory, so the process path's
+        copies cannot overlap; otherwise batch_get reads them one by one,
+        which leaves the last read in a shared target, as before."""
+        if any(t is None for t in targets):
+            return False
+        ptrs = [t.data_ptr() for t in targets]
+        return len(set(ptrs)) == len(ptrs)
+
+    def close(self) -> None:
+        process = getattr(self, "_read_process", None)
+        if process is not None:
+            process.close()
+            self._read_process = None
+
+    def _process_read(self, storage_keys: List[str], sizes: List[int], consume):
+        """Read the keys' page files in the reader process, do the
+        bookkeeping _get_file does per page (evictor touch, metadata cache,
+        the failed-fetch warning), then return (consume(result),). consume
+        copies out of the shared staging buffer and runs under the reader's
+        lock, so no other read can overwrite staging meanwhile. None when the
+        process is unusable (the caller then reads in process). A missing
+        file, a file of another size, a short read or another OS error counts
+        as a missing page, as in _get_file."""
+        process = self._read_process
+        if process is None or process.broken:
+            return None
+        suffixed = [self._get_suffixed_key(key) for key in storage_keys]
+        paths = [os.path.join(self.file_path, f"{name}.bin") for name in suffixed]
+
+        def bookkeep_and_consume(result):
+            self._process_bookkeeping(sizes, suffixed, paths, result)
+            t0 = time.perf_counter()
+            out = consume(result)
+            if self.read_stats is not None:
+                self.read_stats.add_process_call(
+                    result.read_files,
+                    result.read_bytes,
+                    result.read_s,
+                    time.perf_counter() - t0,
+                )
+            return out
+
+        return process.read(list(zip(paths, sizes)), bookkeep_and_consume)
+
+    def _process_bookkeeping(self, sizes, suffixed, paths, result) -> None:
+        from sglang.srt.mem_cache.storage.file.read_process import STATUS_READ
+
+        evict_on = getattr(self._evictor, "_eviction_enabled", True)
+        read_files = read_bytes = 0
+        for i, status in enumerate(result.status):
+            if status == STATUS_READ:
+                read_files += 1
+                read_bytes += sizes[i]
+                if evict_on:
+                    self._evictor.touch(suffixed[i], paths[i])
+                if self.metadata_cache is not None:
+                    self.metadata_cache.add(suffixed[i])
+                continue
+            if self.metadata_cache is not None:
+                self.metadata_cache.remove(suffixed[i])
+            error = result.errors.get(i)
+            if error is None:
+                logger.warning(
+                    f"Failed to fetch {suffixed[i]} from HiCacheFile storage."
+                )
+            else:
+                logger.warning(
+                    "Failed to fetch %s from HiCacheFile storage (reader process: %s).",
+                    suffixed[i],
+                    error,
+                )
+        result.read_files = read_files
+        result.read_bytes = read_bytes
+
+    def _host_page(self, host_pool):
+        """(host_pool, page bytes, page dtype, linear view or None), cached.
+        The linear view is a (slots, page bytes) uint8 tensor over the pool's
+        memory such that the page at host index k * page_size is row k; it
+        exists when get_data_page(flat=True) is a contiguous view of one
+        storage with pages one page apart. The file bytes of a page are
+        get_data_page(flat=True)'s bytes (that is what _write_page stores),
+        so copying them into the page's row is exactly
+        set_from_flat_data_page. Other layouts copy page by page, and so does
+        a pool on a shared backing (pool_host/unified.py), whose logical pages
+        move between physical rows when its two sides are compacted, so a
+        mapping probed once cannot be cached."""
+        info = self._host_page_info.get(id(host_pool))
+        if info is not None and info[0] is host_pool:
+            return info
+        dummy = host_pool.get_dummy_flat_data_page()
+        page_bytes = dummy.numel() * dummy.element_size()
+        view = None
+        try:
+            if getattr(host_pool, "_shared_backing", None) is not None:
+                raise ValueError("pages move with the shared backing")
+            ps = getattr(host_pool, "page_size", 1) or 1
+            p0 = host_pool.get_data_page(0, flat=True)
+            p1 = host_pool.get_data_page(ps, flat=True)
+            storage = p0.untyped_storage()
+            if (
+                p0.is_contiguous()
+                and p1.is_contiguous()
+                and p0.numel() * p0.element_size() == page_bytes
+                and p1.untyped_storage().data_ptr() == storage.data_ptr()
+                and p1.data_ptr() - p0.data_ptr() == page_bytes
+            ):
+                base = p0.data_ptr() - storage.data_ptr()
+                slots = (storage.nbytes() - base) // page_bytes
+                last = getattr(host_pool, "size", 0) // ps - 1
+                if last <= 0 or (
+                    last < slots
+                    and host_pool.get_data_page(last * ps, flat=True).data_ptr()
+                    == p0.data_ptr() + last * page_bytes
+                ):
+                    view = torch.empty(0, dtype=torch.uint8, device=p0.device).set_(
+                        storage, base, (slots, page_bytes), (page_bytes, 1)
+                    )
+        except Exception:
+            view = None
+        info = (host_pool, page_bytes, dummy.dtype, view)
+        self._host_page_info[id(host_pool)] = info
+        return info
+
+    def _copy_into_host(
+        self, host_pool, result, first_tokens: torch.Tensor, rows: List[int]
+    ) -> None:
+        """Copy the staged pages ``rows`` (indices into the read) into the host
+        pool at ``first_tokens[row]``: one index_copy_ for a linear pool."""
+        if not rows:
+            return
+        _, page_bytes, dtype, view = self._host_page(host_pool)
+        ps = getattr(host_pool, "page_size", 1) or 1
+        n = len(result.status)
+        staged = result.staging[: n * page_bytes].view(n, page_bytes)
+        if view is not None:
+            sel = torch.tensor(rows, dtype=torch.long)
+            firsts = first_tokens.index_select(0, sel).to(torch.long)
+            slots = firsts // ps
+            if bool((firsts % ps == 0).all()) and int(slots.max()) < view.shape[0]:
+                src = staged if len(rows) == n else staged.index_select(0, sel)
+                view.index_copy_(0, slots.to(view.device), src)
+                return
+        for row in rows:
+            host_pool.set_from_flat_data_page(
+                int(first_tokens[row]), staged[row].view(dtype)
+            )
+
+    def read_pages_into_host(
+        self,
+        keys: List[str],
+        host_pool,
+        host_indices: torch.Tensor,
+        is_terminated,
+        page_size: Optional[int] = None,
+    ) -> Optional[int]:
+        """KV pages through the reader process, copied straight into the host
+        pool at host_indices[i * page_size]. Returns how many leading pages
+        were copied (as the controller's page loop does: up to the first
+        missing page, none once terminated), or None when the reader process
+        is off or unusable."""
+        from sglang.srt.mem_cache.storage.file.read_process import STATUS_READ
+
+        if not keys or not self._process_usable():
+            return None
+        _, page_bytes, _, _ = self._host_page(host_pool)
+        span = page_size or l3_page_span(host_pool)
+
+        def copy(result) -> int:
+            lead = next(
+                (i for i, status in enumerate(result.status) if status != STATUS_READ),
+                len(keys),
+            )
+            if is_terminated():
+                lead = 0
+            first_tokens = host_indices.reshape(-1, span)[:, 0]
+            self._copy_into_host(host_pool, result, first_tokens, list(range(lead)))
+            return lead
+
+        out = self._process_read(keys, [page_bytes] * len(keys), copy)
+        return out[0] if out is not None else None
+
+    def _batch_get_process(self, keys, targets) -> Optional[list]:
+        """batch_get through the reader process into the given targets."""
+        from sglang.srt.mem_cache.storage.file.read_process import STATUS_READ
+
+        sizes = [t.numel() * t.element_size() for t in targets]
+
+        def copy(result) -> list:
+            pages = []
+            for i, target in enumerate(targets):
+                if result.status[i] != STATUS_READ:
+                    pages.append(None)
+                    continue
+                offset = result.offsets[i]
+                target.view(torch.uint8).reshape(-1).copy_(
+                    result.staging[offset : offset + sizes[i]]
+                )
+                pages.append(target)
+            return pages
+
+        out = self._process_read(keys, sizes, copy)
+        return out[0] if out is not None else None
+
+    def _batch_read_v2_process(
+        self, transfers: List[PoolTransfer]
+    ) -> dict[str, List[bool]]:
+        """batch_get_v2 through the reader process. Same per-page results as
+        _batch_io_v2 with _read_page: every key is read, each page read is
+        copied to its host offset, a missing page is False (and the rest are
+        still copied)."""
+        from sglang.srt.mem_cache.storage.file.read_process import STATUS_READ
+
+        results: dict[str, List[bool]] = {}
+        for transfer in transfers:
+            host_pool = self.registered_pools[transfer.name]
+            keys = transfer.keys or []
+            span = l3_page_span(host_pool)
+            host_indices = transfer.host_indices
+            if host_indices is None or host_indices.numel() != len(keys) * span:
+                logger.error(
+                    "%s indices length mismatch for %s: expected %s, got %s",
+                    "_read_page",
+                    transfer.name,
+                    len(keys) * span,
+                    host_indices.numel() if host_indices is not None else 0,
+                )
+                results[transfer.name] = [False] * len(keys)
+                continue
+            if not keys:
+                results[transfer.name] = []
+                continue
+            _, page_bytes, _, _ = self._host_page(host_pool)
+            storage_keys = [self._log_key(transfer.name, key) for key in keys]
+
+            def copy(result, host_pool=host_pool, host_indices=host_indices, span=span):
+                ok = [status == STATUS_READ for status in result.status]
+                self._copy_into_host(
+                    host_pool,
+                    result,
+                    host_indices.reshape(-1, span)[:, 0],
+                    [i for i, read in enumerate(ok) if read],
+                )
+                return ok
+
+            out = self._process_read(storage_keys, [page_bytes] * len(keys), copy)
+            if out is None:  # process unusable: this pool in process
+                results.update(self._batch_io_v2([transfer], self._read_page))
+                continue
+            results[transfer.name] = out[0]
+        return results
 
     def set(
         self,
@@ -1465,6 +1797,8 @@ class HiCacheFile(HiCacheStorage):
         transfers: List[PoolTransfer],
         extra_info: Optional[HiCacheStorageExtraInfo] = None,
     ) -> dict[str, List[bool]]:
+        if self._process_usable():
+            return self._batch_read_v2_process(transfers)
         return self._batch_io_v2(transfers, self._read_page)
 
     def batch_set_v2(
