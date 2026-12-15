@@ -8,9 +8,12 @@ import torch.nn.functional as F
 
 from sglang.kernels.ops.gemm.router_gemv import (
     router_gemm_bf16x3_cublas,
+    router_gemm_bf16x3_ksplit,
     router_gemv,
     router_gemv_supported,
+    sum_bf16x3_partials,
 )
+from sglang.kernels.ops.gemm.tiny_gemm import tiny_gemm_bf16
 from sglang.kernels.ops.quantization.bf16x3_split import split_fp32_to_bf16x3
 from sglang.test.ci.ci_register import register_cuda_ci
 
@@ -68,6 +71,29 @@ def test_bf16x3_router_gemm_matches_fp64(m):
     assert _max_error(router_gemm_bf16x3_cublas(x, w), x, w) < 1e-4
     # A BF16 read of the FP32 gate misses the same bound.
     assert _max_error(F.linear(x.float(), w.bfloat16().float()), x, w) > 1e-4
+
+
+# MiniMax-M3 router shape: 128 experts over a 6144 hidden size.
+@pytest.mark.parametrize("m", [24, 41, 4096])
+def test_minimax_bf16x3_paths_match_fp32_sgemm(m):
+    generator = torch.Generator(device="cuda").manual_seed(m)
+    x = torch.randn(m, 6144, device="cuda", generator=generator).bfloat16()
+    w = 0.02 * torch.randn(128, 6144, device="cuda", generator=generator)
+    w3 = split_fp32_to_bf16x3(w)
+    if m <= 40:
+        out = sum_bf16x3_partials(
+            tiny_gemm_bf16(x, w3, out_dtype=torch.float32).unsqueeze(0)
+        )
+    else:
+        out = router_gemm_bf16x3_ksplit(x, w3, split_k=8)
+    allow_tf32 = torch.backends.cuda.matmul.allow_tf32
+    torch.backends.cuda.matmul.allow_tf32 = False
+    try:
+        sgemm_error = _max_error(x.float() @ w.t(), x, w)
+    finally:
+        torch.backends.cuda.matmul.allow_tf32 = allow_tf32
+    # Measured on B300: 1.1-3.6x SGEMM's max error over 41-4096 rows at 8 slices.
+    assert _max_error(out, x, w) <= 4 * sgemm_error
 
 
 if __name__ == "__main__":

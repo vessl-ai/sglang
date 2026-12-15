@@ -157,9 +157,38 @@ else:
 
 # Import-time CUDA kernels would block processor imports on CPU CI.
 if _is_cuda:
+    from sglang.kernels.ops.gemm.router_gemv import (
+        router_gemm_bf16x3_ksplit,
+        sum_bf16x3_partials,
+    )
     from sglang.kernels.ops.gemm.tiny_gemm import tiny_gemm_bf16
+    from sglang.kernels.ops.quantization.bf16x3_split import split_fp32_to_bf16x3
 else:
-    tiny_gemm_bf16 = None
+    tiny_gemm_bf16 = split_fp32_to_bf16x3 = None
+    router_gemm_bf16x3_ksplit = sum_bf16x3_partials = None
+
+# Row cut-offs and K slices of fp32_router_logits, measured on B300 for the
+# 128 x 6144 gate.
+_FP32_ROUTER_SIMT_MAX_ROWS = 16
+_FP32_ROUTER_TINY_MMA_MAX_ROWS = 40
+_FP32_ROUTER_K_SLICES = 8
+
+
+def fp32_router_logits(
+    x: torch.Tensor, w: torch.Tensor, w_bf16x3: torch.Tensor
+) -> torch.Tensor:
+    """FP32 logits of [M, K] bf16 x against the [N, K] fp32 gate w, given w split
+    into [3N, K] bf16 hi/mid/lo blocks (hi + mid + lo == w)."""
+    m = x.shape[0]
+    if m <= _FP32_ROUTER_SIMT_MAX_ROWS:
+        # CUDA-core dot products in FP32.
+        return tiny_gemm_bf16(x, w, out_dtype=torch.float32)
+    if m <= _FP32_ROUTER_TINY_MMA_MAX_ROWS:
+        # Splits K over warps and clusters, so each tensor-core chain is short.
+        partials = tiny_gemm_bf16(x, w_bf16x3, out_dtype=torch.float32)
+        return sum_bf16x3_partials(partials.unsqueeze(0))
+    return router_gemm_bf16x3_ksplit(x, w_bf16x3, split_k=_FP32_ROUTER_K_SLICES)
+
 
 _FP8_KV_DTYPES = (
     torch.float8_e4m3fn,
@@ -502,6 +531,21 @@ class MiniMaxM3MoE(nn.Module):
             hidden_size=config.hidden_size,
             weight_dtype=self.gate.weight.dtype,
         )
+        # FP32 gate on CUDA: a BF16 hi/mid/lo copy for fp32_router_logits, rewritten
+        # in place whenever the gate loads (CUDA graphs keep its address).
+        if not self.bf16_router_gemm and _is_cuda:
+            self.register_buffer(
+                "gate_bf16x3",
+                torch.empty(
+                    3 * config.num_local_experts,
+                    config.hidden_size,
+                    dtype=torch.bfloat16,
+                ),
+                persistent=False,
+            )
+            self.gate.weight.weight_loader = self._load_fp32_gate
+        else:
+            self.gate_bf16x3 = None
 
         self.layer_id = layer_id
         self.trtllm_decode_with_mega_moe = (
@@ -536,6 +580,11 @@ class MiniMaxM3MoE(nn.Module):
             and get_moe_runner_backend().is_flashinfer_trtllm_routed()
             and self.experts.supports_deferred_finalize
         )
+
+    def _load_fp32_gate(self, param: nn.Parameter, loaded_weight: torch.Tensor) -> None:
+        assert param.size() == loaded_weight.size()
+        param.data.copy_(loaded_weight)
+        split_fp32_to_bf16x3(param.data, out=self.gate_bf16x3)
 
     @staticmethod
     def ebias_weight_loader(param: nn.Parameter, loaded_weight: torch.Tensor) -> None:
@@ -881,6 +930,8 @@ class MiniMaxM3MoE(nn.Module):
             return torch.mm(
                 hidden_states, self.gate.weight.t(), out_dtype=torch.float32
             )
+        if self.gate_bf16x3 is not None and hidden_states.dtype == torch.bfloat16:
+            return fp32_router_logits(hidden_states, self.gate.weight, self.gate_bf16x3)
         router_logits, _ = self.gate(hidden_states.to(torch.float32))
         return router_logits
 
