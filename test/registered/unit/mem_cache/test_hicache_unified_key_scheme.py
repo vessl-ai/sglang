@@ -294,6 +294,7 @@ class TestControllerUnifiedKeys(CustomTestCase):
         controller = self._controller(mla=True)
         controller.mem_pool_device = controller.mem_pool_host.anchor_entry.device_pool
         controller.mem_pool_host.layout = "page_unified"
+        controller.storage_host_pool.layout = "page_unified"
         controller.storage_host_pool.storage_format_tag = None
         controller.enable_storage_metrics = False
         parallel = SimpleNamespace(
@@ -445,7 +446,7 @@ class TestFileBackendUnifiedKeys(CustomTestCase):
         config = self._config(["ukv1-abc_L0-80_H1"])
         config.attn_cp_rank = 3
         config.attn_cp_size = 4
-        HiCacheFile._init_config_suffix(backend, config)
+        HiCacheFile._init_config_suffix(backend, config, include_format_tags=True)
         self.assertEqual(backend.config_suffix, "_ukv1-abc_L0-80_H1")
         self.assertEqual(backend.tp_config_suffix, backend.config_suffix)
 
@@ -497,7 +498,9 @@ class TestFileBackendUnifiedKeys(CustomTestCase):
         """Coordinates alone cannot identify a chunk's position in a page."""
         backend = HiCacheFile.__new__(HiCacheFile)
         with self.assertRaises(ValueError):
-            HiCacheFile._init_config_suffix(backend, self._config(["a", "b"]))
+            HiCacheFile._init_config_suffix(
+                backend, self._config(["a", "b"]), include_format_tags=True
+            )
 
 
 if __name__ == "__main__":
