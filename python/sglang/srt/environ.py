@@ -970,8 +970,13 @@ class Envs:
     # each. TP rank 0 alone writes backups; every rank loads from the shared
     # buffer. Off by default; refuses to start when its conditions do not hold.
     SGLANG_HICACHE_SHARED_HOST_KV = EnvBool(False)
-    # Interleave the shared buffer's pages across NUMA nodes before prefault.
-    SGLANG_HICACHE_SHARED_HOST_KV_INTERLEAVE = EnvBool(True)
+    # Where the shared buffer's pages are placed (first touch decides for shmem):
+    #   ranks: every rank prefaults its own 2 MiB chunks (chunk i to group rank
+    #          i % world) under its GPU's NUMA CPU binding; needs no capability.
+    #   owner: TP rank 0 prefaults the whole buffer (all pages on its node).
+    #   interleave: mbind(MPOL_INTERLEAVE) over the NUMA nodes of the group's
+    #          CPU bindings (needs CAP_SYS_NICE); falls back to ranks if refused.
+    SGLANG_HICACHE_SHARED_HOST_KV_PLACEMENT = EnvStr("ranks")
     # Raise instead of counting and logging a torn read of a shared host page.
     SGLANG_HICACHE_SHARED_HOST_KV_STRICT = EnvBool(False)
     # Seconds between the shared host KV counter log lines; 0 disables them.

@@ -23,6 +23,18 @@ through ``/proc/<pid>/fd/<fd>``. The rest of HiCache keeps running per rank:
   ``SGLANG_HICACHE_SHARED_HOST_KV_STRICT=1`` it raises.
 
 Per-rank pools (the Mamba/KDA state pool, which is TP-sharded) are untouched.
+
+Page placement (``SGLANG_HICACHE_SHARED_HOST_KV_PLACEMENT``). A shmem page lands
+on the NUMA node of the task that first touches it, unless an mbind policy is
+set. Without a shared buffer every rank first-touches its own pool on its GPU's
+node (sglang binds each scheduler's CPUs to that node with numactl). ``ranks``
+(the default) keeps that balance: TP rank 0 only creates and sizes the memfd,
+then every rank write-faults its own 2 MiB chunks (chunk i belongs to group
+rank i % world) from its scheduler thread, a barrier follows, and only then
+does each rank map the whole buffer. ``owner`` has TP rank 0 fault the whole
+buffer (every page on rank 0's node). ``interleave`` mbinds the buffer over the
+NUMA nodes of the group's CPU bindings, which needs CAP_SYS_NICE; when the
+kernel refuses it the group falls back to ``ranks``.
 """
 
 from __future__ import annotations
@@ -49,6 +61,14 @@ logger = logging.getLogger(__name__)
 
 SHARED_HOST_KV_ALLOCATOR = "shared_host_kv"
 SHARED_HOST_KV_ENV = "SGLANG_HICACHE_SHARED_HOST_KV"
+SHARED_HOST_KV_PLACEMENT_ENV = "SGLANG_HICACHE_SHARED_HOST_KV_PLACEMENT"
+PLACEMENT_RANKS = "ranks"
+PLACEMENT_OWNER = "owner"
+PLACEMENT_INTERLEAVE = "interleave"
+PLACEMENTS = (PLACEMENT_RANKS, PLACEMENT_OWNER, PLACEMENT_INTERLEAVE)
+# The unit of the per-rank prefault; also the shmem huge page size, so a
+# transparent huge page never straddles two ranks' chunks.
+PLACEMENT_CHUNK_BYTES = 2 << 20
 
 _PROT_RW = mmap.PROT_READ | mmap.PROT_WRITE
 _MAP_POPULATE = getattr(mmap, "MAP_POPULATE", 0x08000)
@@ -66,6 +86,21 @@ class SharedHostKVError(RuntimeError):
 
 def shared_host_kv_enabled() -> bool:
     return bool(envs.SGLANG_HICACHE_SHARED_HOST_KV.get())
+
+
+def parse_placement(value: Optional[str]) -> str:
+    """One of PLACEMENTS (case and surrounding spaces ignored); raises otherwise."""
+    text = (value or "").strip().lower()
+    if text not in PLACEMENTS:
+        raise ValueError(
+            f"{SHARED_HOST_KV_PLACEMENT_ENV} is {value!r}; expected one of "
+            + ", ".join(PLACEMENTS)
+        )
+    return text
+
+
+def shared_host_kv_placement() -> str:
+    return parse_placement(envs.SGLANG_HICACHE_SHARED_HOST_KV_PLACEMENT.get())
 
 
 # ---------------------------------------------------------------------------
@@ -155,6 +190,10 @@ def validate_shared_host_kv_server_args(cfg: Any) -> None:
         problems.append(
             f"--hicache-host-memory-mode is {cfg.hicache_host_memory_mode!r}, not 'cache'"
         )
+    try:
+        shared_host_kv_placement()
+    except ValueError as error:
+        problems.append(str(error))
     if problems:
         raise ValueError(
             f"{SHARED_HOST_KV_ENV}=1 cannot be used with this configuration: "
@@ -230,37 +269,138 @@ def _host_identity() -> tuple[str, int]:
     return boot_id, os.stat("/proc/self/ns/pid").st_ino
 
 
-def _online_numa_nodes() -> list[int]:
-    try:
-        with open("/sys/devices/system/node/online") as f:
-            spec = f.read().strip()
-    except OSError:
-        return [0]
-    nodes = []
-    for part in spec.split(","):
+def _parse_id_list(spec: str) -> list[int]:
+    """'0-3,8,10-11' -> [0, 1, 2, 3, 8, 10, 11] (sysfs cpulist / nodelist)."""
+    ids = []
+    for part in spec.strip().split(","):
         if not part:
             continue
         lo, _, hi = part.partition("-")
-        nodes.extend(range(int(lo), int(hi or lo) + 1))
-    return nodes or [0]
+        ids.extend(range(int(lo), int(hi or lo) + 1))
+    return ids
+
+
+def _online_numa_nodes() -> list[int]:
+    try:
+        with open("/sys/devices/system/node/online") as f:
+            return _parse_id_list(f.read()) or [0]
+    except OSError:
+        return [0]
+
+
+def cpu_numa_nodes(cpus: Optional[set] = None) -> list[int]:
+    """NUMA nodes of ``cpus`` (default: the CPUs this thread may run on, i.e.
+    the scheduler's numactl binding to its GPU's node)."""
+    cpus = os.sched_getaffinity(0) if cpus is None else set(cpus)
+    nodes = []
+    for node in _online_numa_nodes():
+        try:
+            with open(f"/sys/devices/system/node/node{node}/cpulist") as f:
+                node_cpus = set(_parse_id_list(f.read()))
+        except OSError:
+            continue
+        if node_cpus & cpus:
+            nodes.append(node)
+    return nodes
+
+
+def own_chunk_ranges(
+    nbytes: int, rank: int, world: int, chunk: int = PLACEMENT_CHUNK_BYTES
+) -> list[tuple[int, int]]:
+    """(offset, length) of the chunks group rank ``rank`` first-touches under
+    the ``ranks`` placement: chunk i belongs to rank i % world.
+
+    Round robin rather than one contiguous range per rank: the host allocator
+    hands out the lowest free slots first, so contiguous ranges would put all
+    early traffic on rank 0's node.
+    """
+    return [
+        (offset, min(chunk, nbytes - offset))
+        for offset in range(rank * chunk, nbytes, world * chunk)
+    ]
+
+
+def prefault_ranges(mm: mmap.mmap, ranges: Sequence[tuple[int, int]]) -> None:
+    """Write-fault the pages of ``ranges`` in this thread.
+
+    The first touch allocates each shmem page, and with no mbind policy it
+    lands on this thread's NUMA node. Writing makes the touch an allocating,
+    writable fault, the same kind cudaHostRegister and the D2H copies need.
+    """
+    use_madvise = True
+    base_address = None
+    for offset, length in ranges:
+        if use_madvise:
+            try:
+                mm.madvise(_MADV_POPULATE_WRITE, offset, length)
+                continue
+            except (OSError, ValueError, AttributeError):
+                # Kernels without MADV_POPULATE_WRITE (< 5.14): write zeros.
+                use_madvise = False
+        if base_address is None:
+            base_address = _mm_address(mm)
+        ctypes.memset(base_address + offset, 0, length)
+
+
+def parse_numa_maps(text: str, address: int, nbytes: int) -> Optional[dict]:
+    """Per-node page counts of the mapping [address, address + nbytes) from
+    ``/proc/<pid>/numa_maps`` text, summed over the VMAs it may be split into.
+
+    Returns None when no line starts inside the range. ``pages`` is in units
+    of ``page_kb`` KiB (numa_maps counts base pages for THP-backed shmem).
+    """
+    nodes: dict[int, int] = {}
+    policies = []
+    page_kb = None
+    found = False
+    for line in text.splitlines():
+        fields = line.split()
+        if len(fields) < 2:
+            continue
+        try:
+            start = int(fields[0], 16)
+        except ValueError:
+            continue
+        if not (address <= start < address + nbytes):
+            continue
+        found = True
+        if fields[1] not in policies:
+            policies.append(fields[1])
+        for field in fields[2:]:
+            key, _, value = field.partition("=")
+            if len(key) > 1 and key[0] == "N" and key[1:].isdigit() and value.isdigit():
+                node = int(key[1:])
+                nodes[node] = nodes.get(node, 0) + int(value)
+            elif key == "kernelpagesize_kB" and value.isdigit():
+                page_kb = int(value)
+    if not found:
+        return None
+    return {"nodes": dict(sorted(nodes.items())), "policy": ",".join(policies), "page_kb": page_kb}
+
+
+def format_numa_pages(nodes: dict) -> str:
+    """{0: 12, 1: 34} -> 'N0:12,N1:34' ('none' when no page is mapped)."""
+    return ",".join(f"N{node}:{pages}" for node, pages in sorted(nodes.items())) or "none"
 
 
 def _mm_address(mm: mmap.mmap) -> int:
     return ctypes.addressof(ctypes.c_char.from_buffer(mm))
 
 
-def interleave_mapping(mm: mmap.mmap, nbytes: int) -> str:
-    """mbind(MPOL_INTERLEAVE) the mapping over all online NUMA nodes.
+def interleave_mapping(
+    mm: mmap.mmap, nbytes: int, nodes: Optional[Sequence[int]] = None
+) -> tuple[bool, str]:
+    """mbind(MPOL_INTERLEAVE) the mapping over ``nodes`` (default: all online).
 
-    Must run before the pages are faulted in. Returns what happened, for the
+    Must run before the pages are faulted in. Returns (applied, note) for the
     attach log line; never raises (the buffer still works without it).
     """
-    nodes = _online_numa_nodes()
+    nodes = sorted(set(_online_numa_nodes() if nodes is None else nodes))
     if len(nodes) <= 1:
-        return f"skipped (nodes={nodes})"
+        return False, f"skipped (nodes={nodes})"
     sysno = _SYS_MBIND.get(platform.machine())
     if sysno is None:
-        return f"skipped (no mbind syscall number for {platform.machine()})"
+        return False, f"skipped (no mbind syscall number for {platform.machine()})"
     words = max(nodes) // 64 + 1
     mask = (ctypes.c_ulong * words)()
     for node in nodes:
@@ -278,22 +418,16 @@ def interleave_mapping(mm: mmap.mmap, nbytes: int) -> str:
     )
     if rc != 0:
         err = ctypes.get_errno()
-        logger.warning(
-            "Shared host KV: mbind(MPOL_INTERLEAVE, nodes=%s) failed: errno %d (%s); "
-            "pages will follow the creating rank's NUMA policy.",
-            nodes,
-            err,
-            os.strerror(err),
-        )
-        return f"failed (errno {err})"
-    return f"interleave nodes={nodes}"
+        return False, f"failed (errno {err}: {os.strerror(err)})"
+    return True, f"interleave nodes={nodes}"
 
 
 def _populate(fd: int, mm: mmap.mmap, nbytes: int) -> mmap.mmap:
     """Fault every page of a MAP_SHARED mapping in, writable.
 
-    cudaHostRegister must pin real pages. On the creating rank this allocates
-    the shmem pages; on an attaching rank it only maps pages that exist.
+    cudaHostRegister must pin real pages. Where a page does not exist yet this
+    allocates it (on this thread's node); where it exists (another rank faulted
+    it) this only fills this process's page tables.
     """
     try:
         mm.madvise(_MADV_POPULATE_WRITE)
@@ -309,14 +443,17 @@ def _populate(fd: int, mm: mmap.mmap, nbytes: int) -> mmap.mmap:
 
 @dataclass
 class SharedMapping:
-    mm: mmap.mmap
+    mm: Optional[mmap.mmap]  # None only while an attaching rank sets it up
     nbytes: int
     is_owner: bool
     owner_pid: int
     owner_fd: int
-    # Kept open by the owner for its lifetime; None on attaching ranks.
+    # Kept open by the owner for its lifetime; attaching ranks close theirs at
+    # the end of the rendezvous (None afterwards).
     fd: Optional[int]
     numa: str
+    # The placement the group used (ranks, owner, or interleave).
+    placement: str = PLACEMENT_OWNER
 
     def close_fd(self) -> None:
         if self.fd is not None:
@@ -333,20 +470,34 @@ def rendezvous_memfd(
     fingerprint: tuple,
     name: str,
     group: Optional[SharingGroup] = None,
-    interleave: bool = False,
+    placement: str = PLACEMENT_OWNER,
     owner_precheck=None,
+    pool_label: Optional[str] = None,
 ) -> SharedMapping:
     """Create (group rank 0) or attach (the others) one shared memfd mapping.
 
     Every rank of ``group`` must call this at the same point with the same
-    ``nbytes`` and ``fingerprint``; it issues one broadcast and one all-reduce
-    on the group's gloo group, so a failure on any rank fails all of them.
+    ``nbytes``, ``fingerprint`` and ``placement``. It issues one broadcast and
+    one all-reduce on the group's gloo group (``interleave`` adds an
+    all-gather before them, ``ranks`` a second all-reduce after the per-rank
+    prefault), so a failure on any rank fails all of them.
     """
     group = group or sharing_group()
+    placement = parse_placement(placement)
+    label = pool_label or name
     alloc_bytes = max(math.ceil(nbytes / mmap.PAGESIZE), 1) * mmap.PAGESIZE
     local_error: Optional[BaseException] = None
     mapping: Optional[SharedMapping] = None
     payload: dict
+    interleave_nodes: Optional[list[int]] = None
+    if placement == PLACEMENT_INTERLEAVE:
+        # Each rank's CPU binding names its GPU's node; interleave over their
+        # union only (all online nodes would put pages on other GPUs' nodes).
+        gathered: list = [None] * group.world_size
+        torch.distributed.all_gather_object(
+            gathered, cpu_numa_nodes(), group=group.cpu_group
+        )
+        interleave_nodes = sorted({node for nodes in gathered for node in nodes})
     if group.is_owner:
         fd = None
         try:
@@ -355,8 +506,22 @@ def rendezvous_memfd(
             fd = os.memfd_create(name, getattr(os, "MFD_CLOEXEC", 1))
             os.ftruncate(fd, alloc_bytes)
             mm = mmap.mmap(fd, alloc_bytes, flags=mmap.MAP_SHARED, prot=_PROT_RW)
-            numa = interleave_mapping(mm, alloc_bytes) if interleave else "default"
-            mm = _populate(fd, mm, alloc_bytes)
+            effective = placement
+            numa = "default"
+            if placement == PLACEMENT_INTERLEAVE:
+                applied, numa = interleave_mapping(mm, alloc_bytes, interleave_nodes)
+                if not applied:
+                    effective = PLACEMENT_RANKS
+                    logger.warning(
+                        "SHARED-HOST-KV pool=%s placement=interleave not applied: "
+                        "mbind(MPOL_INTERLEAVE, nodes=%s) %s; falling back to "
+                        "placement=ranks (each rank first-touches its own chunks).",
+                        label,
+                        interleave_nodes,
+                        numa,
+                    )
+            if effective != PLACEMENT_RANKS:
+                mm = _populate(fd, mm, alloc_bytes)
             mapping = SharedMapping(
                 mm=mm,
                 nbytes=alloc_bytes,
@@ -365,6 +530,7 @@ def rendezvous_memfd(
                 owner_fd=fd,
                 fd=fd,
                 numa=numa,
+                placement=effective,
             )
             payload = {
                 "ok": True,
@@ -373,6 +539,7 @@ def rendezvous_memfd(
                 "nbytes": alloc_bytes,
                 "fingerprint": fingerprint,
                 "identity": _host_identity(),
+                "placement": effective,
             }
         except BaseException as error:  # reported to the peers, then raised
             local_error = error
@@ -387,6 +554,9 @@ def rendezvous_memfd(
     box = [payload]
     torch.distributed.broadcast_object_list(box, src=group.src, group=group.cpu_group)
     payload = box[0]
+    # The owner decides the placement (an interleave it could not apply turns
+    # into ranks); every rank follows it so the extra barrier matches up.
+    effective = payload.get("placement", placement) if payload.get("ok") else placement
     if not group.is_owner:
         try:
             if not payload.get("ok"):
@@ -408,28 +578,79 @@ def rendezvous_memfd(
                 )
             path = f"/proc/{payload['pid']}/fd/{payload['fd']}"
             fd = os.open(path, os.O_RDWR | getattr(os, "O_CLOEXEC", 0))
-            try:
-                size = os.fstat(fd).st_size
-                if size != alloc_bytes:
-                    raise SharedHostKVError(
-                        f"shared host buffer {name!r}: {path} has {size} B, "
-                        f"expected {alloc_bytes} B"
-                    )
-                mm = mmap.mmap(fd, alloc_bytes, flags=mmap.MAP_SHARED, prot=_PROT_RW)
-                mm = _populate(fd, mm, alloc_bytes)
-            finally:
-                os.close(fd)
+            # Kept until the end of the rendezvous: the second populate pass of
+            # the ranks placement may need it (MAP_POPULATE fallback).
             mapping = SharedMapping(
-                mm=mm,
+                mm=None,
                 nbytes=alloc_bytes,
                 is_owner=False,
                 owner_pid=payload["pid"],
                 owner_fd=payload["fd"],
-                fd=None,
+                fd=fd,
                 numa="owner's",
+                placement=effective,
             )
+            size = os.fstat(fd).st_size
+            if size != alloc_bytes:
+                raise SharedHostKVError(
+                    f"shared host buffer {name!r}: {path} has {size} B, "
+                    f"expected {alloc_bytes} B"
+                )
+            mapping.mm = mmap.mmap(fd, alloc_bytes, flags=mmap.MAP_SHARED, prot=_PROT_RW)
+            if effective != PLACEMENT_RANKS:
+                mapping.mm = _populate(fd, mapping.mm, alloc_bytes)
         except BaseException as error:
             local_error = error
+    if effective == PLACEMENT_RANKS and local_error is None and payload.get("ok"):
+        try:
+            _prefault_own_chunks(mapping, group, label)
+        except BaseException as error:
+            local_error = error
+    _agree(group, local_error, mapping, name, "create or attach")
+    assert mapping is not None
+    if effective == PLACEMENT_RANKS:
+        # Every chunk has its page now (the all-reduce above was the barrier),
+        # so this only fills this rank's page tables; faulting the whole
+        # mapping before the barrier would have placed other ranks' chunks.
+        try:
+            mapping.mm = _populate(mapping.fd, mapping.mm, alloc_bytes)
+        except BaseException as error:
+            local_error = error
+        _agree(group, local_error, mapping, name, "map")
+    if not mapping.is_owner:
+        mapping.close_fd()
+    if group.is_owner:
+        _log_numa_pages(mapping, label)
+    return mapping
+
+
+def _prefault_own_chunks(mapping: SharedMapping, group: SharingGroup, label: str) -> None:
+    """The ranks placement: write-fault this rank's chunks from this thread,
+    which runs under the scheduler's CPU binding to its GPU's NUMA node."""
+    ranges = own_chunk_ranges(mapping.nbytes, group.rank_in_group, group.world_size)
+    start = time.perf_counter()
+    prefault_ranges(mapping.mm, ranges)
+    logger.info(
+        "SHARED-HOST-KV prefault placement=ranks pool=%s group_rank=%d/%d chunks=%d "
+        "bytes=%d cpu_nodes=%s seconds=%.2f",
+        label,
+        group.rank_in_group,
+        group.world_size,
+        len(ranges),
+        sum(length for _, length in ranges),
+        cpu_numa_nodes(),
+        time.perf_counter() - start,
+    )
+
+
+def _agree(
+    group: SharingGroup,
+    local_error: Optional[BaseException],
+    mapping: Optional[SharedMapping],
+    name: str,
+    step: str,
+) -> None:
+    """All-reduce this rank's status; raise on every rank if any rank failed."""
     status = torch.tensor([0 if local_error is not None else 1], dtype=torch.int32)
     torch.distributed.all_reduce(
         status, op=torch.distributed.ReduceOp.MIN, group=group.cpu_group
@@ -445,11 +666,50 @@ def rendezvous_memfd(
         assert mapping is not None
         mapping.close_fd()
         raise SharedHostKVError(
-            f"shared host buffer {name!r}: another TP rank failed to create or "
-            "attach it (see that rank's log)"
+            f"shared host buffer {name!r}: another TP rank failed to {step} it "
+            "(see that rank's log)"
         )
-    assert mapping is not None
-    return mapping
+
+
+def _log_numa_pages(mapping: SharedMapping, label: str) -> None:
+    """Log where the shared buffer's pages are, from /proc/self/numa_maps.
+
+    Runs on the owner after every rank faulted its pages in, so the counts
+    cover the whole buffer. Never raises.
+    """
+    start = time.perf_counter()
+    try:
+        with open("/proc/self/numa_maps") as f:
+            summary = parse_numa_maps(f.read(), _mm_address(mapping.mm), mapping.nbytes)
+    except OSError as error:
+        logger.info(
+            "SHARED-HOST-KV placement=%s pool=%s numa_pages=unavailable (%s)",
+            mapping.placement,
+            label,
+            error,
+        )
+        return
+    if summary is None:
+        logger.info(
+            "SHARED-HOST-KV placement=%s pool=%s numa_pages=unavailable (mapping not "
+            "found in numa_maps)",
+            mapping.placement,
+            label,
+        )
+        return
+    page_kb = summary["page_kb"] or mmap.PAGESIZE // 1024
+    logger.info(
+        "SHARED-HOST-KV placement=%s pool=%s numa_pages=%s page_kb=%d "
+        "mapped_pages=%d expected_pages=%d policy=%s seconds=%.2f",
+        mapping.placement,
+        label,
+        format_numa_pages(summary["nodes"]),
+        page_kb,
+        sum(summary["nodes"].values()),
+        mapping.nbytes // (page_kb * 1024),
+        summary["policy"],
+        time.perf_counter() - start,
+    )
 
 
 # ---------------------------------------------------------------------------
@@ -499,13 +759,14 @@ class SharedHostKVTensorAllocator(HostTensorAllocator):
             fingerprint=fingerprint,
             name=f"sglang_shared_host_kv_{label}",
             group=self.group,
-            interleave=bool(envs.SGLANG_HICACHE_SHARED_HOST_KV_INTERLEAVE.get()),
+            placement=shared_host_kv_placement(),
             owner_precheck=self._budget_check,
+            pool_label=label,
         )
         self.mappings.append(mapping)
         logger.info(
             "SHARED-HOST-KV attach pool=%s role=%s group_rank=%d/%d bytes=%d "
-            "owner_pid=%d owner_fd=%d numa=%s seconds=%.2f",
+            "owner_pid=%d owner_fd=%d placement=%s numa=%s seconds=%.2f",
             label,
             "owner" if mapping.is_owner else "attached",
             self.group.rank_in_group,
@@ -513,6 +774,7 @@ class SharedHostKVTensorAllocator(HostTensorAllocator):
             mapping.nbytes,
             mapping.owner_pid,
             mapping.owner_fd,
+            mapping.placement,
             mapping.numa,
             time.perf_counter() - start,
         )
@@ -661,6 +923,7 @@ class SharedHostKVState:
             fingerprint=("generation", page_num, page_size),
             name="sglang_shared_host_kv_gens",
             group=group,
+            pool_label="gens",
         )
         anchor_pool.enable_alloc_digest()
         state = cls(
