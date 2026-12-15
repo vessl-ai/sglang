@@ -185,6 +185,7 @@ def fp32_router_logits(
         return sum_bf16x3_partials(partials.unsqueeze(0))
     return router_gemm_bf16x3_ksplit(x, w_bf16x3, split_k=_FP32_ROUTER_K_SLICES)
 
+
 _FP8_KV_DTYPES = (
     torch.float8_e4m3fn,
     torch.float8_e5m2,
@@ -829,9 +830,7 @@ class MiniMaxM3MoE(nn.Module):
                 hidden_states, self.gate.weight.t(), out_dtype=torch.float32
             )
         if self.gate_bf16x3 is not None and hidden_states.dtype == torch.bfloat16:
-            return fp32_router_logits(
-                hidden_states, self.gate.weight, self.gate_bf16x3
-            )
+            return fp32_router_logits(hidden_states, self.gate.weight, self.gate_bf16x3)
         router_logits, _ = self.gate(hidden_states.to(torch.float32))
         return router_logits
 
