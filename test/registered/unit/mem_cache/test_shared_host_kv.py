@@ -6,6 +6,7 @@ engine and CUDA events are replaced by fakes; the multi-rank cases spawn a
 gloo world of four processes.
 """
 
+import contextlib
 import datetime
 import mmap
 import os
@@ -318,13 +319,10 @@ def _t_shared_buffer(rank, world, group):
         assert torch.equal(tensor[r], r * 100000 + torch.arange(1024, dtype=torch.int32)), f"row {r}"
     mapping = allocator.mappings[0]
     assert mapping.is_owner == (rank == 0)
-    numa_policy = None
-    if rank == 0 and len(shk._online_numa_nodes()) > 1:
-        address = "%x" % shk._mm_address(mapping.mm)
-        with open("/proc/self/numa_maps") as f:
-            numa_policy = next(l for l in f if l.startswith(address + " ")).split()[1]
-        assert numa_policy.startswith("interleave"), numa_policy
-    return {"owner_pid": mapping.owner_pid, "pid": os.getpid(), "numa": numa_policy}
+    # The default placement: no rank keeps the attach fd once it is mapped.
+    assert mapping.placement == shk.PLACEMENT_RANKS, mapping.placement
+    assert (mapping.fd is not None) == (rank == 0)
+    return {"owner_pid": mapping.owner_pid, "pid": os.getpid(), "pages": _mapped_pages(mapping)}
 
 
 def _t_layout_mismatch(rank, world, group, bad_rank, mode):
@@ -479,6 +477,156 @@ def _t_generations(rank, world, group, scenario, strict):
     return {"torn": state.torn_reads, "raised": False, "gens": state.gens[1:4].tolist()}
 
 
+# --- NUMA placement helpers -------------------------------------------------
+
+CHUNK = shk.PLACEMENT_CHUNK_BYTES
+CHUNK_PAGES = CHUNK // mmap.PAGESIZE
+_SYS_SET_MEMPOLICY = {"x86_64": 238, "aarch64": 237}
+_MPOL_DEFAULT, _MPOL_PREFERRED = 0, 1
+
+
+def _mapped_pages(mapping):
+    """Per-node pages this process has mapped of ``mapping`` (None without numa_maps)."""
+    try:
+        with open("/proc/self/numa_maps") as f:
+            text = f.read()
+    except OSError:
+        return None
+    summary = shk.parse_numa_maps(text, shk._mm_address(mapping.mm), mapping.nbytes)
+    return None if summary is None else summary["nodes"]
+
+
+def _node_free_bytes(node):
+    try:
+        with open(f"/sys/devices/system/node/node{node}/meminfo") as f:
+            for line in f:
+                if "MemFree:" in line:
+                    return int(line.split()[-2]) * 1024
+    except (OSError, ValueError):
+        pass
+    return 0
+
+
+# A node with less free memory than this may be below its watermark, and the
+# kernel then places a preferred or interleaved page elsewhere: exact
+# per-node counts are only asserted when both test nodes have this much.
+ROOMY_NODE_BYTES = 64 * GiB
+
+
+def _test_nodes():
+    """Two NUMA nodes to stand in for the GPU nodes of TP0/1 and TP2/3 (the
+    two with the most free memory, in node order), or None on one node."""
+    nodes = shk._online_numa_nodes()
+    if len(nodes) < 2:
+        return None
+    return sorted(sorted(nodes, key=_node_free_bytes, reverse=True)[:2])
+
+
+def _nodes_are_roomy(nodes):
+    return nodes is not None and all(_node_free_bytes(n) >= ROOMY_NODE_BYTES for n in nodes)
+
+
+def _set_preferred_node(node):
+    """Prefer ``node`` for this thread's new pages (stands in for a CPU binding
+    to that node without running on its CPUs). None resets. True if applied."""
+    import ctypes
+    import platform
+
+    sysno = _SYS_SET_MEMPOLICY.get(platform.machine())
+    if sysno is None:
+        return False
+    libc = ctypes.CDLL(None, use_errno=True)
+    libc.syscall.restype = ctypes.c_long
+    if node is None:
+        return libc.syscall(ctypes.c_long(sysno), ctypes.c_long(_MPOL_DEFAULT), None, ctypes.c_ulong(0)) == 0
+    mask = (ctypes.c_ulong * (node // 64 + 1))()
+    mask[node // 64] |= 1 << (node % 64)
+    rc = libc.syscall(
+        ctypes.c_long(sysno), ctypes.c_long(_MPOL_PREFERRED), mask, ctypes.c_ulong(len(mask) * 64 + 1)
+    )
+    return rc == 0
+
+
+class _ListHandler:
+    """Collects shk.logger records in a worker process."""
+
+    def __init__(self):
+        import logging
+
+        self.lines = []
+        handler = logging.Handler()
+        handler.emit = lambda record: self.lines.append(record.getMessage())
+        self.handler = handler
+        self.logger = shk.logger
+        self.level = shk.logger.level
+
+    def __enter__(self):
+        import logging
+
+        self.logger.addHandler(self.handler)
+        self.logger.setLevel(logging.INFO)
+        return self
+
+    def __exit__(self, *exc):
+        self.logger.removeHandler(self.handler)
+        self.logger.setLevel(self.level)
+
+
+def _t_placement(rank, world, group, placement, refuse_mbind):
+    """Rendezvous a 32-chunk buffer with ``placement``. Each rank prefers the
+    node its TP rank's GPU would sit on (ranks 0/1 the first test node, 2/3
+    the second); records what this rank mapped right after its own prefault
+    (before the barrier) and, on the owner, the final per-node pages."""
+    nodes = _test_nodes()
+    roomy = _nodes_are_roomy(nodes)
+    my_node = nodes[rank * len(nodes) // world] if nodes else None
+    policy_applied = my_node is not None and _set_preferred_node(my_node)
+    before_barrier = {}
+    real_prefault = shk._prefault_own_chunks
+
+    def recording_prefault(mapping, grp, label):
+        real_prefault(mapping, grp, label)
+        before_barrier["pages"] = _mapped_pages(mapping)
+
+    with contextlib.ExitStack() as stack:
+        logs = stack.enter_context(_ListHandler())
+        stack.enter_context(mock.patch.object(shk, "_prefault_own_chunks", side_effect=recording_prefault))
+        stack.enter_context(
+            mock.patch.object(shk, "cpu_numa_nodes", return_value=[my_node] if my_node is not None else [0])
+        )
+        if refuse_mbind:
+            stack.enter_context(
+                mock.patch.object(
+                    shk, "interleave_mapping", return_value=(False, "failed (errno 1: Operation not permitted)")
+                )
+            )
+        try:
+            mapping = shk.rendezvous_memfd(
+                nbytes=32 * CHUNK, fingerprint=("p",), name="t_place", group=group, placement=placement, pool_label="t"
+            )
+        finally:
+            if policy_applied:
+                _set_preferred_node(None)
+    final = _mapped_pages(mapping)
+    numa_maps_policy = None
+    if rank == 0:
+        with open("/proc/self/numa_maps") as f:
+            summary = shk.parse_numa_maps(f.read(), shk._mm_address(mapping.mm), mapping.nbytes)
+        numa_maps_policy = summary["policy"]
+    return {
+        "placement": mapping.placement,
+        "numa": mapping.numa,
+        "nodes": nodes,
+        "my_node": my_node,
+        "policy_applied": policy_applied,
+        "roomy": roomy,
+        "before_barrier": before_barrier.get("pages"),
+        "final": final,
+        "numa_maps_policy": numa_maps_policy,
+        "logs": [l for l in logs.lines if "SHARED-HOST-KV" in l],
+    }
+
+
 # Every multi-rank scenario runs in one spawned world (importing SGLang in four
 # fresh processes dominates the run time); each test reads its own scenario.
 _SCENARIOS = [
@@ -494,6 +642,10 @@ _SCENARIOS = [
     ("gens_overwrite", _t_generations, ("overwrite_during_load", False)),
     ("gens_overwrite_strict", _t_generations, ("overwrite_during_load", True)),
     ("gens_load_before_ack", _t_generations, ("load_before_write_ack", False)),
+    ("placement_ranks", _t_placement, ("ranks", False)),
+    ("placement_owner", _t_placement, ("owner", False)),
+    ("placement_interleave", _t_placement, ("interleave", False)),
+    ("placement_interleave_refused", _t_placement, ("interleave", True)),
 ]
 
 
@@ -530,6 +682,9 @@ class TestSharedBufferAcrossRanks(unittest.TestCase):
         values = _assert_all_ok(self, _scenario("shared_buffer"))
         owner = values[0]["pid"]
         self.assertTrue(all(v["owner_pid"] == owner for v in values.values()))
+        for rank, value in values.items():
+            if value["pages"] is not None:  # every rank maps the whole buffer
+                self.assertEqual(sum(value["pages"].values()), 4 * 1024 * 4 // mmap.PAGESIZE, f"rank {rank}")
 
     def test_owner_budget_refusal_stops_every_rank(self):
         values = _assert_all_ok(self, _scenario("budget_refused"))
@@ -838,6 +993,17 @@ class TestBudgetAndConditions(unittest.TestCase):
             with envs.SGLANG_HUGEPAGE_SIZE.override("2MB"):
                 with self.assertRaisesRegex(ValueError, "HUGEPAGE"):
                     shk.validate_shared_host_kv_server_args(good)
+            for backend in (None, "file"):
+                shk.validate_shared_host_kv_server_args(SimpleNamespace(**{**vars(good), "hicache_storage_backend": backend}))
+            for backend in ("hf3fs", "mooncake", "nixl", "fast_file"):
+                with self.subTest(backend=backend):
+                    with self.assertRaisesRegex(ValueError, "only the 'file' backend"):
+                        shk.validate_shared_host_kv_server_args(
+                            SimpleNamespace(**{**vars(good), "hicache_storage_backend": backend})
+                        )
+            with envs.SGLANG_HICACHE_SHARED_HOST_KV_PLACEMENT.override("everywhere"):
+                with self.assertRaisesRegex(ValueError, "SGLANG_HICACHE_SHARED_HOST_KV_PLACEMENT"):
+                    shk.validate_shared_host_kv_server_args(good)
 
     def test_pool_conditions(self):
         parallel = SimpleNamespace(pp_size=1, attn_cp_size=1, attn_tp_size=4, dcp_enabled=False)
@@ -878,19 +1044,227 @@ class TestBudgetAndConditions(unittest.TestCase):
         with self.assertRaisesRegex(ValueError, "no rank-replicated MLA KV host pool"):
             shk.attach_shared_host_kv(group, SimpleNamespace())
 
-    def test_interleave_policy_is_applied(self):
-        nodes = shk._online_numa_nodes()
+    def test_interleave_policy_is_applied_to_the_given_nodes_only(self):
+        nodes = _test_nodes()
         mm = mmap.mmap(-1, 64 * mmap.PAGESIZE)
-        outcome = shk.interleave_mapping(mm, len(mm))
-        if len(nodes) <= 1:
-            self.assertTrue(outcome.startswith("skipped"))
+        applied, note = shk.interleave_mapping(mm, len(mm), nodes or [0])
+        if nodes is None:
+            self.assertFalse(applied)
+            self.assertTrue(note.startswith("skipped"), note)
             return
-        self.assertTrue(outcome.startswith("interleave"), outcome)
-        address = "%x" % shk._mm_address(mm)
+        if not applied:
+            self.skipTest(f"mbind not permitted here: {note}")
+        self.assertEqual(note, f"interleave nodes={nodes}")
+        mm.madvise(shk._MADV_POPULATE_WRITE)
         with open("/proc/self/numa_maps") as f:
-            line = next(l for l in f if l.startswith(address + " "))
-        self.assertIn("interleave", line)
+            summary = shk.parse_numa_maps(f.read(), shk._mm_address(mm), len(mm))
+        expected = "interleave:" + (f"{nodes[0]}-{nodes[1]}" if nodes[1] == nodes[0] + 1 else f"{nodes[0]},{nodes[1]}")
+        self.assertEqual(summary["policy"], expected)
+        self.assertEqual(sum(summary["nodes"].values()), 64)
+        if _nodes_are_roomy(nodes):
+            self.assertEqual(summary["nodes"], {nodes[0]: 32, nodes[1]: 32})
 
+    def test_one_node_is_not_interleaved(self):
+        mm = mmap.mmap(-1, 4 * mmap.PAGESIZE)
+        self.assertEqual(shk.interleave_mapping(mm, len(mm), [3, 3]), (False, "skipped (nodes=[3])"))
+
+    def test_storage_backend_refused_at_attach(self):
+        """Both start-up and run-time attaches go through attach_storage_backend."""
+        cc = object.__new__(HiCacheController)
+        cc.enable_storage = False
+        with envs.SGLANG_HICACHE_SHARED_HOST_KV.override(True):
+            for backend in ("hf3fs", "mooncake", "nixl"):
+                with self.subTest(backend=backend):
+                    with self.assertRaisesRegex(ValueError, "only the 'file' backend"):
+                        cc.attach_storage_backend(storage_backend=backend)
+        # Flag off, but the controller carries shared state (run-time attach).
+        cc.shared_host_kv = _local_state(writer=True)
+        with self.assertRaisesRegex(ValueError, "SGLANG_HICACHE_SHARED_HOST_KV=1 cannot attach"):
+            cc.attach_storage_backend(storage_backend="hf3fs")
+        shk.check_shared_host_kv_storage_backend(cc, "file")  # allowed
+
+    def test_storage_backend_check_is_off_without_the_flag(self):
+        cc = object.__new__(HiCacheController)
+        with envs.SGLANG_HICACHE_SHARED_HOST_KV.override(False):
+            shk.check_shared_host_kv_storage_backend(cc, "mooncake")
+        self.assertIsNone(shk.shared_host_kv_storage_problem(None))
+        self.assertIsNone(shk.shared_host_kv_storage_problem("file"))
+        self.assertIn("only the 'file' backend", shk.shared_host_kv_storage_problem("hf3fs"))
+
+
+class TestPlacementUnits(unittest.TestCase):
+    def test_chunk_assignment_is_round_robin_and_covers_the_buffer(self):
+        nbytes = 9 * CHUNK + 4096
+        per_rank = {r: shk.own_chunk_ranges(nbytes, r, 4) for r in range(4)}
+        self.assertEqual([o // CHUNK for o, _ in per_rank[0]], [0, 4, 8])
+        self.assertEqual(per_rank[1], [(CHUNK, CHUNK), (5 * CHUNK, CHUNK), (9 * CHUNK, 4096)])
+        self.assertEqual([o // CHUNK for o, _ in per_rank[2]], [2, 6])
+        self.assertEqual([o // CHUNK for o, _ in per_rank[3]], [3, 7])
+        # Every chunk i belongs to rank i % 4, once; together they cover [0, nbytes).
+        covered = sorted(r for ranges in per_rank.values() for r in ranges)
+        self.assertEqual(covered[0][0], 0)
+        for (o1, l1), (o2, _) in zip(covered, covered[1:]):
+            self.assertEqual(o1 + l1, o2)
+        self.assertEqual(sum(l for _, l in covered), nbytes)
+        for rank, ranges in per_rank.items():
+            self.assertTrue(all((o // CHUNK) % 4 == rank for o, _ in ranges))
+
+    def test_chunk_assignment_edges(self):
+        self.assertEqual(shk.own_chunk_ranges(3 * CHUNK, 0, 1), [(0, CHUNK), (CHUNK, CHUNK), (2 * CHUNK, CHUNK)])
+        self.assertEqual(shk.own_chunk_ranges(8192, 0, 4), [(0, 8192)])
+        self.assertEqual(shk.own_chunk_ranges(8192, 3, 4), [])
+        self.assertEqual(CHUNK, 2 * 1024 * 1024)
+
+    def test_placement_env_parsing(self):
+        for value, expected in (("ranks", "ranks"), ("owner", "owner"), (" Interleave ", "interleave"), ("RANKS", "ranks")):
+            self.assertEqual(shk.parse_placement(value), expected)
+        for value in ("", None, "interleaved", "rank", "0"):
+            with self.subTest(value=value):
+                with self.assertRaisesRegex(ValueError, "SGLANG_HICACHE_SHARED_HOST_KV_PLACEMENT"):
+                    shk.parse_placement(value)
+        self.assertEqual(shk.shared_host_kv_placement(), "ranks")  # default
+        with envs.SGLANG_HICACHE_SHARED_HOST_KV_PLACEMENT.override("owner"):
+            self.assertEqual(shk.shared_host_kv_placement(), "owner")
+
+    def test_numa_maps_parsing(self):
+        base_address = 0x7F0000000000
+        text = "\n".join(
+            [
+                "55d0c0000000 default file=/usr/bin/python3 mapped=10 N0=10 kernelpagesize_kB=4",
+                f"{base_address:x} default file=/memfd:sglang_shared_host_kv_kv\\040(deleted) dirty=512 N2=300 N3=212 kernelpagesize_kB=4",
+                # The same mapping split into a second VMA (e.g. by a partial mlock).
+                f"{base_address + 2 * CHUNK:x} default file=/memfd:sglang_shared_host_kv_kv\\040(deleted) dirty=512 N3=512 kernelpagesize_kB=4",
+                f"{base_address + 4 * CHUNK:x} interleave:0-3 anon=4 N1=4 kernelpagesize_kB=4",
+                "garbage line",
+            ]
+        )
+        summary = shk.parse_numa_maps(text, base_address, 4 * CHUNK)
+        self.assertEqual(summary["nodes"], {2: 300, 3: 724})
+        self.assertEqual(summary["policy"], "default")
+        self.assertEqual(summary["page_kb"], 4)
+        self.assertEqual(shk.format_numa_pages(summary["nodes"]), "N2:300,N3:724")
+        self.assertIsNone(shk.parse_numa_maps(text, 0x1000, 4096))
+        unmapped = shk.parse_numa_maps(f"{base_address:x} default file=/memfd:x\n", base_address, CHUNK)
+        self.assertEqual((unmapped["nodes"], shk.format_numa_pages(unmapped["nodes"])), ({}, "none"))
+
+    def test_cpu_numa_nodes(self):
+        self.assertEqual(shk.cpu_numa_nodes(set()), [])
+        mine = shk.cpu_numa_nodes()
+        self.assertTrue(set(mine) <= set(shk._online_numa_nodes()), mine)
+        self.assertEqual(shk._parse_id_list("0-2,5,7-8\n"), [0, 1, 2, 5, 7, 8])
+
+    def _own_chunk_pages(self, mm_class):
+        fd = os.memfd_create("t_prefault")
+        try:
+            os.ftruncate(fd, 8 * CHUNK)
+            mm = mm_class(fd, 8 * CHUNK, flags=mmap.MAP_SHARED, prot=mmap.PROT_READ | mmap.PROT_WRITE)
+        finally:
+            os.close(fd)
+        shk.prefault_ranges(mm, shk.own_chunk_ranges(8 * CHUNK, 1, 4))
+        mapping = SimpleNamespace(mm=mm, nbytes=8 * CHUNK)
+        return mm, _mapped_pages(mapping)
+
+    def test_prefault_write_faults_only_the_given_chunks(self):
+        mm, pages = self._own_chunk_pages(mmap.mmap)
+        if pages is None:
+            self.skipTest("no /proc/self/numa_maps")
+        self.assertEqual(sum(pages.values()), 2 * CHUNK_PAGES)  # chunks 1 and 5 of 8
+
+    def test_prefault_falls_back_to_writing_zeros(self):
+        class NoPopulate(mmap.mmap):
+            def madvise(self, *args):
+                raise OSError(22, "Invalid argument")
+
+        mm, pages = self._own_chunk_pages(NoPopulate)
+        self.assertEqual(mm[CHUNK : CHUNK + 16], bytes(16))
+        if pages is not None:
+            self.assertEqual(sum(pages.values()), 2 * CHUNK_PAGES)
+
+
+class TestPlacementAcrossRanks(unittest.TestCase):
+    """Each rank prefers its 'GPU node' through its task memory policy (ranks
+    0/1 the first test node, 2/3 the second), standing in for the numactl CPU
+    binding without leaving the cores the test runs on."""
+
+    def _values(self, key):
+        values = _assert_all_ok(self, _scenario(key))
+        if values[0]["nodes"] is None:
+            self.skipTest("one NUMA node")
+        return values
+
+    @staticmethod
+    def _exact(values):
+        """Per-node counts are deterministic: every rank's preference took and
+        both nodes have room (else the kernel may place pages elsewhere)."""
+        return all(v["policy_applied"] and v["roomy"] for v in values.values())
+
+    def _expect_split(self, values):
+        a, b = values[0]["nodes"]
+        if self._exact(values):
+            self.assertEqual(values[0]["final"], {a: 16 * CHUNK_PAGES, b: 16 * CHUNK_PAGES})
+        else:
+            self.assertEqual(sum(values[0]["final"].values()), 32 * CHUNK_PAGES)
+
+    def test_ranks_placement_first_touches_own_chunks_on_own_node(self):
+        values = self._values("placement_ranks")
+        a, b = values[0]["nodes"]
+        for rank, value in values.items():
+            self.assertEqual(value["placement"], "ranks")
+            # Before the barrier a rank has mapped its 8 chunks only.
+            if self._exact(values):
+                self.assertEqual(value["before_barrier"], {value["my_node"]: 8 * CHUNK_PAGES}, f"rank {rank}")
+            else:
+                self.assertEqual(sum(value["before_barrier"].values()), 8 * CHUNK_PAGES, f"rank {rank}")
+            self.assertEqual(sum(value["final"].values()), 32 * CHUNK_PAGES, f"rank {rank}")
+            prefault = [l for l in value["logs"] if "SHARED-HOST-KV prefault placement=ranks pool=t" in l]
+            self.assertEqual(len(prefault), 1, value["logs"])
+            self.assertIn(f"group_rank={rank}/4 chunks=8 bytes={8 * CHUNK}", prefault[0])
+        self._expect_split(values)
+        owner_lines = [l for l in values[0]["logs"] if "numa_pages=" in l]
+        self.assertEqual(len(owner_lines), 1, values[0]["logs"])
+        self.assertIn("SHARED-HOST-KV placement=ranks pool=t numa_pages=N", owner_lines[0])
+        self.assertIn(f"mapped_pages={32 * CHUNK_PAGES} expected_pages={32 * CHUNK_PAGES}", owner_lines[0])
+        if self._exact(values):
+            self.assertIn(f"numa_pages=N{a}:{16 * CHUNK_PAGES},N{b}:{16 * CHUNK_PAGES}", owner_lines[0])
+        for rank in range(1, WORLD):  # only the owner reads numa_maps
+            self.assertFalse(any("numa_pages=" in l for l in values[rank]["logs"]), f"rank {rank}")
+
+    def test_owner_placement_puts_every_page_on_rank0s_node(self):
+        values = self._values("placement_owner")
+        for value in values.values():
+            self.assertEqual(value["placement"], "owner")
+            self.assertIsNone(value["before_barrier"])  # no per-rank prefault
+            self.assertFalse(any("prefault" in l for l in value["logs"]))
+        if self._exact(values):
+            self.assertEqual(values[0]["final"], {values[0]["my_node"]: 32 * CHUNK_PAGES})
+        else:
+            self.assertEqual(sum(values[0]["final"].values()), 32 * CHUNK_PAGES)
+        self.assertIn("SHARED-HOST-KV placement=owner pool=t numa_pages=", " ".join(values[0]["logs"]))
+
+    def test_interleave_uses_the_ranks_nodes_only(self):
+        values = self._values("placement_interleave")
+        a, b = values[0]["nodes"]
+        placements = {v["placement"] for v in values.values()}
+        self.assertEqual(len(placements), 1, placements)
+        if placements == {"ranks"}:
+            self.skipTest(f"mbind not permitted here: {values[0]['numa']}")
+        self.assertEqual(placements, {"interleave"})
+        self.assertEqual(values[0]["numa"], f"interleave nodes={[a, b]}")
+        self.assertTrue(values[0]["numa_maps_policy"].startswith("interleave:"), values[0]["numa_maps_policy"])
+        if values[0]["roomy"]:
+            self.assertEqual(values[0]["final"], {a: 16 * CHUNK_PAGES, b: 16 * CHUNK_PAGES})
+        else:
+            self.assertEqual(sum(values[0]["final"].values()), 32 * CHUNK_PAGES)
+
+    def test_refused_interleave_falls_back_to_ranks_on_every_rank(self):
+        values = self._values("placement_interleave_refused")
+        for value in values.values():
+            self.assertEqual(value["placement"], "ranks")
+            self.assertEqual(sum(value["before_barrier"].values()), 8 * CHUNK_PAGES)
+        warning = [l for l in values[0]["logs"] if "falling back to placement=ranks" in l]
+        self.assertEqual(len(warning), 1, values[0]["logs"])
+        self.assertIn("errno 1", warning[0])
+        self._expect_split(values)
 
 if __name__ == "__main__":
     unittest.main()
