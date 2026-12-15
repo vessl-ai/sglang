@@ -370,12 +370,6 @@ def check_dcp_l3_extra_pool(entry: Any, anchor: Any) -> None:
 
 
 class HiCacheController:
-    # Stamp each prefetch operation's IO start, first KV batch and IO end
-    # (perf_counter) on the IO thread; set by the tree cache when a reader of
-    # the stamps (SGLANG_CACHE_OBS or a prefetch deadline) is on. Off: no
-    # stamp.
-    prefetch_io_timing = False
-
     def __init__(
         self,
         token_to_kv_pool_allocator: BaseTokenToKVPoolAllocator,
@@ -1431,11 +1425,6 @@ class HiCacheController:
                         operation.request_id,
                     )
                     hit_pages = 0
-                if (
-                    i == 0
-                    and getattr(operation, "io_start_time", None) is not None
-                ):
-                    operation.io_first_batch_time = time.perf_counter()
                 # Check termination
                 if hit_pages != len(batch_hashes):
                     all_success = False
@@ -1517,8 +1506,6 @@ class HiCacheController:
                 continue
             if operation is None:
                 continue
-            if self.prefetch_io_timing:
-                operation.io_start_time = time.perf_counter()
             try:
                 self._page_transfer(operation)
             except Exception:
@@ -1531,8 +1518,6 @@ class HiCacheController:
                 )
                 raise
             finally:
-                if self.prefetch_io_timing:
-                    operation.io_end_time = time.perf_counter()
                 self.prefetch_sync_queue.put(
                     PrefetchAck(
                         rid=operation.request_id,

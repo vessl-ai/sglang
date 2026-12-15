@@ -691,7 +691,6 @@ class UnifiedRadixCache(BasePrefixCache):
             anchor_pool = cc.mem_pool_host.anchor_entry.host_pool
             obs.attach_host_pool(anchor_pool.size, self.page_size)
             obs.prefetch_stats_fn = lambda: self._prefetch_outcome_stats
-            cc.prefetch_io_timing = True
 
     def register_sidecar_pool(
         self, spec: SidecarPoolSpec, entry: Optional[PoolEntry] = None
