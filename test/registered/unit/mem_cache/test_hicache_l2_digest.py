@@ -675,6 +675,10 @@ class TestControllerHooks(CustomTestCase):
             "buffer", d._disabled_reason(ctrl(host_memory_mode="buffer_only"))
         )
         self.assertIn("CUDA", d._disabled_reason(ctrl(device=torch.device("cpu"))))
+        # The real controller passes a string, not a torch.device.
+        self.assertIsNone(d._disabled_reason(ctrl(device="cuda")))
+        self.assertIsNone(d._disabled_reason(ctrl(device="cuda:3")))
+        self.assertIn("CUDA", d._disabled_reason(ctrl(device="cpu")))
         dcp = SimpleNamespace(name="kv", host_pool=SimpleNamespace(dcp_size=2))
         self.assertIn(
             "decode context parallel",

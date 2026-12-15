@@ -1308,8 +1308,10 @@ def _disabled_reason(controller) -> Optional[str]:
     for entry in entries:
         if getattr(entry, "device_translate", None) is not None:
             return f"{entry.name} device ids are translated"
-    if controller.device.type != "cuda":
-        return f"device {controller.device.type} is not CUDA"
+    # HiCacheController keeps the device as a string such as "cuda" or "cuda:3".
+    device = torch.device(controller.device)
+    if device.type != "cuda":
+        return f"device {device.type} is not CUDA"
     return None
 
 
