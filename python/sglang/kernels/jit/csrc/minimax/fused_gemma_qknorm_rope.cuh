@@ -45,7 +45,12 @@ struct FusedGemmaQKNormParams {
 template <typename PosT, int64_t kHeadDim, int64_t kRopeDim, bool kUsePDL>
 struct FusedTrait {
   static_assert(kHeadDim == 128 && kRopeDim == 64, "kernel specialized for HEAD_DIM=128, ROTARY_DIM=64");
-  static constexpr uint32_t kWorkerSize = device::kWarpThreads;  // full warp per head
+  // 16 lanes per head, 8 contiguous elements (one 16-byte load) per lane.
+  static constexpr uint32_t kWorkerSize = 16;
+  static constexpr uint32_t kVec = kHeadDim / kWorkerSize;
+  // Lanes [0, 4) hold rope elements [0, 32), lanes [4, 8) their partners [32, 64).
+  static constexpr uint32_t kRopeLanes = kRopeDim / kVec;
+  static constexpr uint32_t kPartnerXor = kRopeLanes / 2;
   SGL_DEVICE static void forward(const FusedGemmaQKNormParams& params) {
     using namespace device;
     const auto tx = threadIdx.x;
@@ -53,12 +58,12 @@ struct FusedTrait {
     const auto lane_id = tx % kWorkerSize;
     const auto work_id = (bx * blockDim.x + tx) / kWorkerSize;
     const auto total_heads = params.total_heads;
-    if (work_id >= params.num_tokens * total_heads) return;
-    const auto token_id = work_id / total_heads;
-    const auto grouped_head = work_id % total_heads;
+    // Both 16-lane halves of a warp must reach the shuffles, so out-of-range lanes stay.
+    const bool active = work_id < params.num_tokens * total_heads;
+    const auto safe_work = active ? work_id : 0u;
+    const auto token_id = safe_work / total_heads;
+    const auto grouped_head = safe_work % total_heads;
 
-    // Resolve which group this job belongs to (num_groups <= kMaxGroups, so a
-    // short scan is cheaper than any precomputed table and warp-uniform).
     uint32_t g = 0, base = 0;
     for (uint32_t i = 0; i < params.num_groups; ++i) {
       const auto cnt = params.group_count[i];
@@ -70,63 +75,90 @@ struct FusedTrait {
     }
     const auto local_head = grouped_head - base;
     const auto head_id = params.group_offset[g] + local_head;
-    const auto weight = params.weight[g];
-    const auto input = params.qkv + token_id * params.token_stride + head_id * kHeadDim;
+    const auto elem = lane_id * kVec;
+    const auto input = params.qkv + token_id * params.token_stride + head_id * kHeadDim + elem;
 
-    // prefetch weight and rope index
-    const auto idx_0 = lane_id + 0;   // rope first half  [0,32)
-    const auto idx_1 = lane_id + 32;  // rope second half [32, 64)
-    const auto idx_2 = lane_id + 64;  // pass
-    const auto idx_3 = lane_id + 96;  // pass
-    const auto w0_bf16 = weight[idx_0];
-    const auto w1_bf16 = weight[idx_1];
-    const auto w2_bf16 = weight[idx_2];
-    const auto w3_bf16 = weight[idx_3];
+    bf16_t w_bf16[kVec];
+    *reinterpret_cast<uint4*>(w_bf16) = *reinterpret_cast<const uint4*>(params.weight[g] + elem);
     const auto rope_idx = static_cast<const PosT*>(params.positions)[token_id];
     PDLWaitPrimary<kUsePDL>();
 
-    // load input and compute RMS, fp32 accumulation for stability
-    const auto i0_bf16 = input[idx_0];
-    const auto i1_bf16 = input[idx_1];
-    const auto i2_bf16 = input[idx_2];
-    const auto i3_bf16 = input[idx_3];
-    const auto [i0, i1] = cast<fp32x2_t>(bf16x2_t{i0_bf16, i1_bf16});
-    const auto [i2, i3] = cast<fp32x2_t>(bf16x2_t{i2_bf16, i3_bf16});
-    const auto ss = warp::reduce_sum(i0 * i0 + i1 * i1 + i2 * i2 + i3 * i3);
+    bf16_t x_bf16[kVec];
+    *reinterpret_cast<uint4*>(x_bf16) = *reinterpret_cast<const uint4*>(input);
+    float n[kVec];
+    float ss = 0.0f;
+#pragma unroll
+    for (uint32_t e = 0; e < kVec; e += 2) {
+      const auto [x0, x1] = cast<fp32x2_t>(bf16x2_t{x_bf16[e], x_bf16[e + 1]});
+      n[e] = x0;
+      n[e + 1] = x1;
+      ss += x0 * x0 + x1 * x1;
+    }
+#pragma unroll
+    for (uint32_t off = kWorkerSize / 2; off > 0; off /= 2) {
+      ss += __shfl_xor_sync(0xffffffffu, ss, off);
+    }
     const auto inv_rms = rsqrtf(ss / static_cast<float>(kHeadDim) + params.eps);
+#pragma unroll
+    for (uint32_t e = 0; e < kVec; e += 2) {
+      const auto [w0, w1] = cast<fp32x2_t>(bf16x2_t{w_bf16[e], w_bf16[e + 1]});
+      n[e] = n[e] * inv_rms * (1.0f + w0);
+      n[e + 1] = n[e + 1] * inv_rms * (1.0f + w1);
+    }
 
-    // apply norm
-    const auto [w0, w1] = cast<fp32x2_t>(bf16x2_t{w0_bf16, w1_bf16});
-    const auto [w2, w3] = cast<fp32x2_t>(bf16x2_t{w2_bf16, w3_bf16});
-    const auto n0 = i0 * inv_rms * (1.0f + w0);
-    const auto n1 = i1 * inv_rms * (1.0f + w1);
-    const auto n2 = i2 * inv_rms * (1.0f + w2);
-    const auto n3 = i3 * inv_rms * (1.0f + w3);
-
-    const auto cs = params.cos_sin_cache + rope_idx * kRopeDim;
-    const auto cos = cs[lane_id];
-    const auto sin = cs[lane_id + kRopeDim / 2];
-
-    // apply rope to the first kRopeDim dims, and write back
+    float partner[kVec];
+#pragma unroll
+    for (uint32_t e = 0; e < kVec; ++e) {
+      partner[e] = __shfl_xor_sync(0xffffffffu, n[e], kPartnerXor);
+    }
     device::PDLTriggerSecondary<kUsePDL>();
-    const auto o0 = n0 * cos - n1 * sin;
-    const auto o1 = n1 * cos + n0 * sin;
-    const auto [o0_bf16, o1_bf16] = cast<bf16x2_t>(fp32x2_t{o0, o1});
-    const auto [o2_bf16, o3_bf16] = cast<bf16x2_t>(fp32x2_t{n2, n3});
-    input[idx_0] = o0_bf16;
-    input[idx_1] = o1_bf16;
-    input[idx_2] = o2_bf16;
-    input[idx_3] = o3_bf16;
+    float o[kVec];
+    if (lane_id < kRopeLanes) {
+      const bool first_half = lane_id < kPartnerXor;
+      const auto cs = params.cos_sin_cache + rope_idx * kRopeDim + (lane_id % kPartnerXor) * kVec;
+#pragma unroll
+      for (uint32_t e = 0; e < kVec; ++e) {
+        const auto cos = cs[e];
+        const auto sin = cs[e + kRopeDim / 2];
+        o[e] = first_half ? n[e] * cos - partner[e] * sin : n[e] * cos + partner[e] * sin;
+      }
+    } else {
+#pragma unroll
+      for (uint32_t e = 0; e < kVec; ++e)
+        o[e] = n[e];
+    }
+    if (!active) return;
+
+    bf16_t o_bf16[kVec];
+#pragma unroll
+    for (uint32_t e = 0; e < kVec; e += 2) {
+      const auto [b0, b1] = cast<bf16x2_t>(fp32x2_t{o[e], o[e + 1]});
+      o_bf16[e] = b0;
+      o_bf16[e + 1] = b1;
+    }
 
     // The FP8 value must equal `bf16_result.to(float8_e4m3fn)`, so it is cast
     // from the rounded BF16 and not from the fp32 accumulator.
     const auto fp8 = params.fp8_out[g];
     if (fp8 != nullptr) {
-      const auto out = fp8 + token_id * params.fp8_token_stride[g] + local_head * kHeadDim;
-      out[idx_0] = cast<fp8_e4m3_t>(o0_bf16);
-      out[idx_1] = cast<fp8_e4m3_t>(o1_bf16);
-      out[idx_2] = cast<fp8_e4m3_t>(o2_bf16);
-      out[idx_3] = cast<fp8_e4m3_t>(o3_bf16);
+      // A group with an FP8 output is read only through it; skip its BF16 write-back.
+      fp8_e4m3_t o_fp8[kVec];
+#ifndef USE_ROCM
+      // Packed hardware cast; same rounding and saturation as the scalar `cast` below.
+#pragma unroll
+      for (uint32_t e = 0; e < kVec; e += 2) {
+        const auto pair = cast<fp32x2_t>(bf16x2_t{o_bf16[e], o_bf16[e + 1]});
+        *reinterpret_cast<__nv_fp8x2_storage_t*>(o_fp8 + e) = __nv_cvt_float2_to_fp8x2(pair, __NV_SATFINITE, __NV_E4M3);
+      }
+#else
+#pragma unroll
+      for (uint32_t e = 0; e < kVec; ++e)
+        o_fp8[e] = cast<fp8_e4m3_t>(o_bf16[e]);
+#endif
+      const auto out = fp8 + token_id * params.fp8_token_stride[g] + local_head * kHeadDim + elem;
+      *reinterpret_cast<uint2*>(out) = *reinterpret_cast<const uint2*>(o_fp8);
+    } else {
+      *reinterpret_cast<uint4*>(input) = *reinterpret_cast<const uint4*>(o_bf16);
     }
   }
 };
@@ -196,6 +228,8 @@ void qknorm_rope_impl(
   params.num_tokens = static_cast<uint32_t>(N.unwrap());
   params.num_groups = static_cast<uint32_t>(num_groups);
   params.token_stride = static_cast<int64_t>(qkv.stride(0));
+  // Each lane moves 16 bytes of a head with one vector access.
+  RuntimeCheck(params.token_stride % 8 == 0 && reinterpret_cast<uintptr_t>(params.qkv) % 16 == 0);
   params.eps = static_cast<float>(eps);
 
   uint32_t total_heads = 0;
@@ -227,7 +261,7 @@ void qknorm_rope_impl(
   bind_fp8(fp8_group_b, fp8_group_b_id);
 
   using Trait = FusedTrait<PosT, HEAD_DIM, ROTARY_DIM, kUsePDL>;
-  const auto needed_threads = static_cast<int64_t>(params.num_tokens) * total_heads * device::kWarpThreads;
+  const auto needed_threads = static_cast<int64_t>(params.num_tokens) * total_heads * Trait::kWorkerSize;
   RuntimeCheck(needed_threads < std::numeric_limits<uint32_t>::max());
   if (needed_threads == 0) return;
   const uint32_t block_size = 256u;

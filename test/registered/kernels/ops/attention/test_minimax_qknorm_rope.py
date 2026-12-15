@@ -180,8 +180,8 @@ def test_combined_main_index_grouped(nq, nkv, niq, idx_v, T, pos_dtype):
     [(8, 1, 4, 1000.0), (8, 1, 4, -1.0 + 2**-8), (64, 8, 16, None)],
 )
 def test_fp8_epilogue_matches_bf16_cast(nq, nk, niq, q_gain):
-    """The FP8 Q outputs equal the BF16 result cast by `Tensor.to`, bit for bit,
-    and the BF16 write-back is unchanged by the epilogue."""
+    """The FP8 Q outputs equal the BF16 result cast by `Tensor.to`, bit for bit;
+    the other groups are written back as without the epilogue, the FP8 groups are not."""
     torch.manual_seed(11)
     T, max_pos = 64, 8192
     cache = _build_cache(max_pos)
@@ -211,8 +211,13 @@ def test_fp8_epilogue_matches_bf16_cast(nq, nk, niq, q_gain):
         group_b=2,
     )
 
-    assert torch.equal(bf16_only, with_fp8)
-    rows = with_fp8.reshape(T, -1, HEAD_DIM)
+    rows = bf16_only.reshape(T, -1, HEAD_DIM)
+    got, untouched = with_fp8.reshape(T, -1, HEAD_DIM), base.reshape(T, -1, HEAD_DIM)
+    fp8_heads = torch.zeros(rows.shape[1], dtype=torch.bool, device=dev)
+    fp8_heads[:nq] = True
+    fp8_heads[off_iq : off_iq + niq] = True
+    assert torch.equal(got[:, ~fp8_heads], rows[:, ~fp8_heads])
+    assert torch.equal(got[:, fp8_heads], untouched[:, fp8_heads])
     q_abs = rows[:, :nq].float().abs()
     if q_gain is not None and q_gain > 0:
         assert (q_abs > 448).any(), "the case never leaves the E4M3 range"
