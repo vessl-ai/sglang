@@ -1,7 +1,10 @@
 from __future__ import annotations
 
 import dataclasses
+import logging
+import os
 from dataclasses import dataclass, field
+from functools import lru_cache
 from typing import TYPE_CHECKING, List, NamedTuple, Optional
 
 import msgspec
@@ -32,6 +35,7 @@ if TYPE_CHECKING:
 
 _RAGGED_SCRATCH_K_U8: Optional[torch.Tensor] = None
 _RAGGED_SCRATCH_K_SCALE: Optional[torch.Tensor] = None
+logger = logging.getLogger(__name__)
 
 
 def _get_ragged_scratch(
@@ -107,6 +111,14 @@ class KPoolExtendPlan:
 
 
 @dataclass(frozen=True)
+class KPoolGroupedVerifyPlan:
+    context_lengths: torch.Tensor
+    page_table: torch.Tensor
+    page_columns: torch.Tensor
+    schedule: torch.Tensor
+
+
+@dataclass(frozen=True)
 class KPoolWritePlan:
     """``write_loc[b, p]`` is the compression destination for candidate closed
     pool ``base_pool[b] + p``; the kernel decides which candidates closed."""
@@ -124,6 +136,7 @@ class KPoolWritePlan:
     # [B] last draft row's pool length + (num_draft_tokens - 1): the AITER next_n
     # context length that covers every draft row of the request.
     pool_context_lens_per_req: Optional[torch.Tensor] = None
+    grouped_verify: Optional[KPoolGroupedVerifyPlan] = None
 
 
 def _is_kpool_layout_enabled(kpool: int, physical_page_size: int) -> bool:
@@ -726,6 +739,15 @@ def _compute_pool_schedule_metadata(
     )
 
 
+@lru_cache(maxsize=None)
+def _grouped_draft_extend_enabled(device: torch.device) -> bool:
+    return (
+        os.getenv("SGLANG_HC_KPOOL_GROUPED_DRAFT_EXTEND") == "1"
+        and is_cuda()
+        and torch.cuda.get_device_capability(device) == (10, 3)
+    )
+
+
 def init_pooled_paged_mqa_metadata(
     metadata: DSAMetadata,
     seqlens_32: torch.Tensor,
@@ -736,17 +758,24 @@ def init_pooled_paged_mqa_metadata(
     index_page_size: int,
     build_schedule_metadata: bool = True,
 ) -> DSAMetadata:
+    grouped_draft_extend = (
+        forward_mode.is_draft_extend_v2()
+        and kpool == 4
+        and index_page_size == 64
+        and _grouped_draft_extend_enabled(metadata.real_page_table.device)
+    )
     if (
         not _is_kpool_layout_enabled(kpool, physical_page_size)
         or not is_cuda()
-        or not (forward_mode.is_decode_or_idle() or forward_mode.is_target_verify())
+        or not (forward_mode.is_decode_or_idle() or forward_mode.is_target_verify()
+                or grouped_draft_extend)
     ):
         return metadata
 
     pooled_page_table = build_pooled_page_table_64(
         metadata.real_page_table, kpool
     ).contiguous()
-    if forward_mode.is_target_verify():
+    if forward_mode.is_target_verify() or grouped_draft_extend:
         return dataclasses.replace(
             metadata,
             pooled_index_kpool=kpool,
@@ -782,14 +811,19 @@ def update_pooled_paged_mqa_metadata(
     index_page_size: int,
     build_schedule_metadata: bool = True,
 ) -> None:
+    grouped_draft_extend = (
+        forward_mode.is_draft_extend_v2()
+        and metadata.pooled_real_page_table is not None
+    )
     if (
         not _is_kpool_layout_enabled(kpool, physical_page_size)
         or not is_cuda()
-        or not (forward_mode.is_decode_or_idle() or forward_mode.is_target_verify())
+        or not (forward_mode.is_decode_or_idle() or forward_mode.is_target_verify()
+                or grouped_draft_extend)
     ):
         return
 
-    if forward_mode.is_target_verify():
+    if forward_mode.is_target_verify() or grouped_draft_extend:
         torch.floor_divide(
             metadata.real_page_table[:, ::kpool],
             kpool,
@@ -868,6 +902,66 @@ def _alloc_kpool_write_plan_buffers(
     )
 
 
+@lru_cache(maxsize=None)
+def _grouped_verify_enabled(device: torch.device) -> bool:
+    enabled = (
+        os.getenv("SGLANG_HC_KPOOL_GROUPED_VERIFY") == "1"
+        and is_cuda()
+        and torch.cuda.get_device_capability(device) == (10, 3)
+    )
+    if enabled:
+        logger.info("KPool grouped verify uses FlashInfer FP8 paged MQA")
+    return enabled
+
+
+@lru_cache(maxsize=1)
+def _log_grouped_draft_extend() -> None:
+    logger.info("KPool grouped draft extend uses FlashInfer FP8 paged MQA")
+
+
+def _make_grouped_verify_plan(
+    batch_size: int, page_count: int, device: torch.device, width: int
+) -> KPoolGroupedVerifyPlan:
+    from flashinfer import compute_paged_mqa_logits_schedule
+
+    lengths = torch.zeros(batch_size, dtype=torch.int32, device=device)
+    table = torch.zeros((batch_size, page_count + 1), dtype=torch.int32, device=device)
+    return KPoolGroupedVerifyPlan(
+        context_lengths=lengths,
+        page_table=table,
+        page_columns=torch.arange(table.shape[1], device=device),
+        schedule=compute_paged_mqa_logits_schedule(lengths, next_n=width, variant="fp8"),
+    )
+
+
+def _refresh_grouped_verify_plan(
+    grouped: KPoolGroupedVerifyPlan,
+    pool_seqlens: torch.Tensor,
+    pooled_table: torch.Tensor,
+    width: int,
+    page_size: int,
+) -> None:
+    from flashinfer import compute_paged_mqa_logits_schedule
+
+    batch_size = grouped.context_lengths.numel()
+    row_lengths = pool_seqlens.view(batch_size, width)
+    last_length = row_lengths[:, -1]
+    # FlashInfer subtracts width - 1 from the first query's context. The
+    # original per-query lengths still bound what the top-k transform reads.
+    cover = (row_lengths[:, 0] + width - 1).masked_fill(last_length == 0, 0)
+    grouped.context_lengths.copy_(cover)
+
+    # Verify expands a shared table into one row per query. Keep only the
+    # real physical pages, aliasing any speculative over-read to the last one.
+    request_table = pooled_table[:: pooled_table.shape[0] // batch_size]
+    last_page = ((last_length.long() - 1) // page_size).clamp_min(0)
+    page_ids = torch.minimum(grouped.page_columns, last_page[:, None])
+    torch.gather(request_table, 1, page_ids, out=grouped.page_table)
+    compute_paged_mqa_logits_schedule(
+        grouped.context_lengths, next_n=width, variant="fp8", out=grouped.schedule
+    )
+
+
 def init_kpool_write_plan_capture(
     metadata: DSAMetadata,
     *,
@@ -892,7 +986,23 @@ def init_kpool_write_plan_capture(
         is_verify=is_verify,
         is_v2=is_v2,
     )
-    if is_verify and build_schedule_metadata:
+    if (
+        is_verify
+        and kpool == 4
+        and num_draft_tokens == 6
+        and index_page_size == 64
+        and metadata.pooled_real_page_table is not None
+        and (
+            _grouped_draft_extend_enabled(device) if is_v2 else _grouped_verify_enabled(device)
+        )
+    ):
+        if is_v2:
+            _log_grouped_draft_extend()
+        grouped = _make_grouped_verify_plan(
+            max_bs, metadata.pooled_real_page_table.shape[1], device, num_draft_tokens
+        )
+        plan = dataclasses.replace(plan, grouped_verify=grouped)
+    elif is_verify and build_schedule_metadata:
         schedule = _compute_pool_schedule_metadata(
             plan.pool_seqlens_per_q,
             index_page_size=index_page_size,
@@ -965,7 +1075,15 @@ def update_kpool_write_plan(
             effective_n_per_batch.to(torch.int32)
         )
 
-    if plan.pool_schedule_metadata is not None:
+    if plan.grouped_verify is not None:
+        _refresh_grouped_verify_plan(
+            plan.grouped_verify,
+            plan.pool_seqlens_per_q,
+            metadata.pooled_real_page_table,
+            num_draft_tokens,
+            index_page_size,
+        )
+    elif plan.pool_schedule_metadata is not None:
         new_schedule = _compute_pool_schedule_metadata(
             plan.pool_seqlens_per_q,
             index_page_size=index_page_size,
