@@ -956,6 +956,18 @@ class Envs:
     # One log line per storage prefetch (TP rank 0): read time, files, bytes,
     # and the reader process's read and copy time. Off: unchanged.
     SGLANG_HICACHE_FILE_READ_LOG = EnvBool(False)
+    # L3 prefetch operations whose IO runs at once per rank. 1 with order
+    # "fifo" is the serial IO worker, unchanged. Otherwise the prefetch sync
+    # thread agrees every rank's progress in one collective per step and
+    # dispatches operations from rank-agreed values only. Order "edf" starts
+    # the operation with the earliest deadline (submit time + the timeout
+    # policy's budget for its requested pages) first; "fifo" in arrival order.
+    SGLANG_HICACHE_PREFETCH_IO_CONCURRENCY = EnvInt(1)
+    SGLANG_HICACHE_PREFETCH_IO_ORDER = EnvStr("fifo")
+    # Read an operation's state pools (Mamba, SWA) while its KV pages are read
+    # instead of after them; the result is dropped when the KV falls short,
+    # as the serial path skips the read. Off: unchanged.
+    SGLANG_HICACHE_PREFETCH_STATE_OVERLAP = EnvBool(False)
     SGLANG_HICACHE_FILE_BACKEND_STORAGE_DIR = EnvStr(None)
     # File-backend LRU eviction (opt-in; sizes accept SI/IEC suffixes, "0" disables).
     SGLANG_HICACHE_FILE_BACKEND_MAX_SIZE = EnvStr(None)

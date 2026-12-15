@@ -383,6 +383,22 @@ class HiCacheStorage(ABC):
     It abstracts the underlying storage mechanism, allowing different implementations to be used.
     """
 
+    # Whether every host pool write this backend makes on a read (batch_get_v2,
+    # read_pages_into_host) goes through the host pool's
+    # set_from_flat_data_page, which on a shared host layout leases the layout
+    # and maps the logical page to its physical page itself. Then a prefetch
+    # needs no layout lease of its own around these calls. False (the default)
+    # means the backend may write host memory by physical address (e.g. from
+    # get_page_buffer_meta), which is valid only under the caller's lease.
+    host_writes_lease_per_page = False
+
+    # Whether reads (batch_get_v2, read_pages_into_host and the other get
+    # calls) may run on several threads at once, each with its own keys and
+    # host pages. SGLANG_HICACHE_PREFETCH_IO_CONCURRENCY > 1 and
+    # SGLANG_HICACHE_PREFETCH_STATE_OVERLAP issue them so and refuse to start
+    # with a backend that does not declare it.
+    supports_concurrent_reads = False
+
     # todo, the page size of storage backend does not have to be the same as the same as host memory pool
     def register_mem_pool_host(self, mem_pool_host: HostKVCache):
         self.mem_pool_host = mem_pool_host
@@ -638,6 +654,11 @@ class HiCacheStorageFailureInjector(HiCacheStorage):
         self._random_delay_limit = random_delay_limit
         self._failure_prob = failure_prob
 
+    @property
+    def supports_concurrent_reads(self) -> bool:
+        # The injection itself keeps per-thread state only.
+        return getattr(self._backend, "supports_concurrent_reads", False)
+
     def _thread_local_random(self) -> random.Random:
         # We cannot use random.uniform() or random.random() directly, because
         # TP/PP ranks have the same random seed at startup, so they would produce
@@ -815,44 +836,52 @@ class HiCacheStorageFailureInjector(HiCacheStorage):
 class FileReadStats:
     """Page files and bytes the file backend has read (successful reads
     only), and for the reader process its calls, read time and the copy
-    time into the host pool (SGLANG_HICACHE_FILE_READ_LOG)."""
+    time into the host pool (SGLANG_HICACHE_FILE_READ_LOG).
+
+    Counted per reading thread: a prefetch IO thread reads one operation at
+    a time, so a snapshot before and after it on that thread is that
+    operation's reads even when several operations read at once
+    (SGLANG_HICACHE_PREFETCH_IO_CONCURRENCY)."""
 
     def __init__(self):
-        self._lock = threading.Lock()
-        self.files = 0
-        self.bytes = 0
-        self.process_calls = 0
-        self.process_read_s = 0.0
-        self.process_copy_s = 0.0
+        self._local = threading.local()
+
+    def _counts(self) -> list:
+        counts = getattr(self._local, "counts", None)
+        if counts is None:
+            # files, bytes, process calls, process read s, process copy s
+            counts = self._local.counts = [0, 0, 0, 0.0, 0.0]
+        return counts
 
     def add(self, num_bytes: int) -> None:
-        with self._lock:
-            self.files += 1
-            self.bytes += num_bytes
+        counts = self._counts()
+        counts[0] += 1
+        counts[1] += num_bytes
 
     def add_process_call(
         self, files: int, num_bytes: int, read_s: float, copy_s: float
     ) -> None:
-        with self._lock:
-            self.files += files
-            self.bytes += num_bytes
-            self.process_calls += 1
-            self.process_read_s += read_s
-            self.process_copy_s += copy_s
+        counts = self._counts()
+        counts[0] += files
+        counts[1] += num_bytes
+        counts[2] += 1
+        counts[3] += read_s
+        counts[4] += copy_s
 
     def snapshot(self) -> tuple:
-        """(files, bytes, process calls, process read s, process copy s)."""
-        with self._lock:
-            return (
-                self.files,
-                self.bytes,
-                self.process_calls,
-                self.process_read_s,
-                self.process_copy_s,
-            )
+        """(files, bytes, process calls, process read s, process copy s)
+        read on this thread."""
+        return tuple(self._counts())
 
 
 class HiCacheFile(HiCacheStorage):
+    # Reads write the host pool through set_from_flat_data_page, or through a
+    # linear view only for a pool without a shared layout (_host_page).
+    host_writes_lease_per_page = True
+    # Each read opens its own files and stages its own pages; the reader
+    # process gives each concurrent call its own helper (FileReadProcessPool).
+    supports_concurrent_reads = True
+
     def _init_config_suffix(self, storage_config: HiCacheStorageConfig) -> None:
         """Derive the per-deployment key suffix from the storage config."""
         self._unified_suffixes = None
@@ -1016,13 +1045,24 @@ class HiCacheFile(HiCacheStorage):
             else:
                 from sglang.srt.mem_cache.storage.file.read_process import (
                     FileReadProcess,
+                    FileReadProcessPool,
                 )
 
-                process = FileReadProcess(
+                options = dict(
                     threads=max(0, envs.SGLANG_HICACHE_FILE_READ_WORKERS.get()) or 8,
                     timeout_s=envs.SGLANG_HICACHE_FILE_READ_PROCESS_TIMEOUT.get(),
                     name=f"tp{tp_rank}",
                 )
+                # One helper per storage call that can run at once: each
+                # concurrent prefetch reads its KV, and with the state overlap
+                # its state pools beside it.
+                helpers = max(1, envs.SGLANG_HICACHE_PREFETCH_IO_CONCURRENCY.get()) * (
+                    2 if envs.SGLANG_HICACHE_PREFETCH_STATE_OVERLAP.get() else 1
+                )
+                if helpers > 1:
+                    process = FileReadProcessPool(helpers, **options)
+                else:
+                    process = FileReadProcess(**options)
                 if process.start():
                     self._read_process = process
         # SGLANG_HICACHE_FILE_READ_LOG: count what the reads read.
@@ -1250,12 +1290,39 @@ class HiCacheFile(HiCacheStorage):
         storage with pages one page apart. The file bytes of a page are
         get_data_page(flat=True)'s bytes (that is what _write_page stores),
         so copying them into the page's row is exactly
-        set_from_flat_data_page. Other layouts copy page by page."""
+        set_from_flat_data_page. Other layouts copy page by page.
+
+        A pool with a shared host layout (shared_allocation_domain, or the
+        _shared_backing it comes from) gets no linear view: its host indices
+        are logical pages that compaction moves between physical pages, so a
+        row of one moment is another page's memory later. Its writes go
+        through set_from_flat_data_page, which leases the layout and maps
+        each page itself (HiCacheStorage.host_writes_lease_per_page)."""
         info = self._host_page_info.get(id(host_pool))
         if info is not None and info[0] is host_pool:
             return info
         dummy = host_pool.get_dummy_flat_data_page()
         page_bytes = dummy.numel() * dummy.element_size()
+        view = None
+        if not self._shared_host_layout(host_pool):
+            view = self._linear_host_view(host_pool, page_bytes)
+        info = (host_pool, page_bytes, dummy.dtype, view)
+        self._host_page_info[id(host_pool)] = info
+        return info
+
+    @staticmethod
+    def _shared_host_layout(host_pool) -> bool:
+        """Whether the pool's host indices are logical pages of a shared host
+        layout, which compaction moves between physical pages."""
+        return (
+            getattr(host_pool, "shared_allocation_domain", None) is not None
+            or getattr(host_pool, "_shared_backing", None) is not None
+        )
+
+    @staticmethod
+    def _linear_host_view(host_pool, page_bytes: int):
+        """_host_page's linear view of a pool without a shared host layout,
+        or None when its pages are not one page apart in one storage."""
         view = None
         try:
             ps = getattr(host_pool, "page_size", 1) or 1
@@ -1282,9 +1349,7 @@ class HiCacheFile(HiCacheStorage):
                     )
         except Exception:
             view = None
-        info = (host_pool, page_bytes, dummy.dtype, view)
-        self._host_page_info[id(host_pool)] = info
-        return info
+        return view
 
     def _copy_into_host(
         self, host_pool, result, first_tokens: torch.Tensor, rows: List[int]
