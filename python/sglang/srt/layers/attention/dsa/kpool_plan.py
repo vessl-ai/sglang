@@ -767,8 +767,11 @@ def init_pooled_paged_mqa_metadata(
     if (
         not _is_kpool_layout_enabled(kpool, physical_page_size)
         or not is_cuda()
-        or not (forward_mode.is_decode_or_idle() or forward_mode.is_target_verify()
-                or grouped_draft_extend)
+        or not (
+            forward_mode.is_decode_or_idle()
+            or forward_mode.is_target_verify()
+            or grouped_draft_extend
+        )
     ):
         return metadata
 
@@ -818,8 +821,11 @@ def update_pooled_paged_mqa_metadata(
     if (
         not _is_kpool_layout_enabled(kpool, physical_page_size)
         or not is_cuda()
-        or not (forward_mode.is_decode_or_idle() or forward_mode.is_target_verify()
-                or grouped_draft_extend)
+        or not (
+            forward_mode.is_decode_or_idle()
+            or forward_mode.is_target_verify()
+            or grouped_draft_extend
+        )
     ):
         return
 
@@ -930,7 +936,9 @@ def _make_grouped_verify_plan(
         context_lengths=lengths,
         page_table=table,
         page_columns=torch.arange(table.shape[1], device=device),
-        schedule=compute_paged_mqa_logits_schedule(lengths, next_n=width, variant="fp8"),
+        schedule=compute_paged_mqa_logits_schedule(
+            lengths, next_n=width, variant="fp8"
+        ),
     )
 
 
@@ -993,7 +1001,9 @@ def init_kpool_write_plan_capture(
         and index_page_size == 64
         and metadata.pooled_real_page_table is not None
         and (
-            _grouped_draft_extend_enabled(device) if is_v2 else _grouped_verify_enabled(device)
+            _grouped_draft_extend_enabled(device)
+            if is_v2
+            else _grouped_verify_enabled(device)
         )
     ):
         if is_v2:
