@@ -1,0 +1,237 @@
+use tch::Tensor;
+
+use super::*;
+use crate::components::FULL;
+use crate::unified_tree_core::{CacheInitParams, InsertParams, MatchPrefixParams};
+
+fn core(enabled: bool) -> UnifiedTreeCore<Vec<i64>> {
+    let mut tc = UnifiedTreeCore::new(CacheInitParams::default(), vec![FULL]);
+    tc.set_policy_params(enabled, enabled, 10.0, 0.5, 1024);
+    tc
+}
+
+fn insert(tc: &mut UnifiedTreeCore<Vec<i64>>, key: &[i64]) -> NodeId {
+    let key = key.to_vec();
+    let value: Vec<i64> = (0..key.len() as i64).map(|i| 1000 + i).collect();
+    let result = tc.insert(&InsertParams {
+        rotation_base: None,
+        key: &key,
+        namespace: Default::default(),
+        value: Tensor::from_slice(&value),
+        mamba_value: None,
+        mamba_host_value: None,
+        allow_missing_mamba: false,
+        prev_prefix_len: 0,
+        swa_evicted_seqlen: 0,
+        swa_branching_seqlen: None,
+        inserted_len: 0,
+        priority: 0,
+        session_id: None,
+        track_adopted_ranges: false,
+    });
+    result.last_device_node_id.expect("inserted")
+}
+
+/// (last_visited, best_match, full_kv_hit_length) of a match.
+fn probe(tc: &mut UnifiedTreeCore<Vec<i64>>, key: &[i64]) -> (Option<NodeId>, NodeId, usize) {
+    let key = key.to_vec();
+    let r = tc.match_prefix(&MatchPrefixParams {
+        key: &key,
+        namespace: Default::default(),
+    });
+    (r.last_visited_node_id, r.best_match_node_id, r.full_kv_hit_length)
+}
+
+fn admit(tc: &mut UnifiedTreeCore<Vec<i64>>, key: &[i64]) -> Option<AdmissionRecord> {
+    let (visited, best, _) = probe(tc, key);
+    tc.record_policy_admission(visited, best, key.len())
+}
+
+fn stats(tc: &UnifiedTreeCore<Vec<i64>>, id: NodeId) -> PolicyStats {
+    tc.arena.node(tc.arena.resolve(id).unwrap()).policy
+}
+
+#[test]
+fn decayed_count_and_gap_ewma_match_a_hand_computation() {
+    let mut tc = core(true);
+    let leaf = insert(&mut tc, &[1, 2, 3, 4]);
+    tc.set_policy_clock(100.0);
+    admit(&mut tc, &[1, 2, 3, 4, 9]).unwrap();
+    tc.set_policy_clock(110.0);
+    admit(&mut tc, &[1, 2, 3, 4, 9]).unwrap();
+    tc.set_policy_clock(130.0);
+    let rec = admit(&mut tc, &[1, 2, 3, 4, 9]).unwrap();
+    // half-life 10 s: c = 1 -> 1*2^-1 + 1 = 1.5 -> 1.5*2^-2 + 1 = 1.375
+    let s = stats(&tc, leaf);
+    assert_eq!(s.reuse_count, 3);
+    assert!((s.reuse_decayed - 1.375).abs() < 1e-12, "{}", s.reuse_decayed);
+    // alpha 0.5: gaps 10 then 20 -> 10 + 0.5*(20-10) = 15
+    assert!((s.reuse_gap_ewma - 15.0).abs() < 1e-12);
+    assert_eq!(s.reuse_last_ts, 130.0);
+    assert_eq!(rec.decayed, s.reuse_decayed);
+    // Brought forward 10 s later: 1.375 * 0.5
+    tc.set_policy_clock(140.0);
+    assert!((tc.policy.value_now(&s) - 0.6875).abs() < 1e-12);
+    // The clock never moves backwards.
+    assert_eq!(tc.set_policy_clock(1.0), 140.0);
+}
+
+#[test]
+fn a_split_gives_the_prefix_the_reuse_history_and_fan_out_one() {
+    let mut tc = core(true);
+    let leaf = insert(&mut tc, &[1, 2, 3, 4, 5, 6]);
+    tc.set_policy_clock(5.0);
+    admit(&mut tc, &[1, 2, 3, 4, 5, 6, 7]).unwrap();
+    let before = stats(&tc, leaf);
+    assert_eq!(before.depth, 6);
+    assert_eq!(before.fanout_seen, 1);
+    // A diverging request splits the leaf at 3 and is a new continuation there.
+    tc.set_policy_clock(8.0);
+    let rec = admit(&mut tc, &[1, 2, 3, 9, 9]).unwrap();
+    let prefix = rec.anchor;
+    assert_ne!(prefix, leaf);
+    let p = stats(&tc, prefix);
+    assert_eq!(p.depth, 3);
+    assert_eq!(p.fanout_seen, 2, "the suffix plus the new continuation");
+    assert_eq!(p.class, CLASS_SHARED_BOUNDARY);
+    assert_eq!(p.reuse_count, 2, "inherited one, credited one");
+    let s = stats(&tc, leaf);
+    assert_eq!(s.depth, 6, "the suffix keeps its depth");
+    assert_eq!(s.reuse_count, 1, "the diverging request did not reuse the suffix");
+    assert_eq!(s.fanout_seen, 1);
+}
+
+#[test]
+fn fan_out_counts_continuations_at_admission_not_probes() {
+    let mut tc = core(true);
+    let leaf = insert(&mut tc, &[1, 2, 3, 4]);
+    // A probe match changes no reuse field and no fan-out.
+    tc.set_policy_clock(3.0);
+    for _ in 0..5 {
+        probe(&mut tc, &[1, 2, 3, 4, 8, 8]);
+    }
+    let s = stats(&tc, leaf);
+    assert_eq!((s.reuse_count, s.fanout_seen), (0, 0));
+    assert!(s.reuse_last_ts.is_nan());
+    assert_eq!(s.probe_ts, 3.0);
+    // A session extension of the leaf: fan-out 1.
+    let rec = admit(&mut tc, &[1, 2, 3, 4, 8, 8]).unwrap();
+    assert!(rec.continues);
+    assert_eq!(stats(&tc, leaf).fanout_seen, 1);
+    // A request that ends exactly at the leaf does not continue past it.
+    let rec = admit(&mut tc, &[1, 2, 3, 4]).unwrap();
+    assert!(!rec.continues);
+    assert_eq!(stats(&tc, leaf).fanout_seen, 1);
+    assert_eq!(stats(&tc, leaf).reuse_count, 2);
+    // Nothing matched: no credit.
+    assert!(admit(&mut tc, &[7, 7]).is_none());
+}
+
+#[test]
+fn release_stamps_the_prompt_end_and_the_next_admission_sees_the_gap() {
+    let mut tc = core(true);
+    let leaf = insert(&mut tc, &[1, 2, 3, 4]);
+    tc.set_policy_clock(50.0);
+    assert!(tc.record_policy_release(leaf, 6));
+    let s = stats(&tc, leaf);
+    assert_eq!((s.end_ts, s.end_tail, s.class), (50.0, 6, CLASS_PROMPT_END));
+    tc.set_policy_clock(57.5);
+    let rec = admit(&mut tc, &[1, 2, 3, 4, 5]).unwrap();
+    assert_eq!(rec.gap_since_end, Some(7.5));
+    assert_eq!(rec.end_tail, 6);
+    // A stale handle is ignored.
+    assert!(!tc.record_policy_release(usize::MAX, 1));
+}
+
+#[test]
+fn off_touches_no_field() {
+    let mut tc = core(false);
+    let leaf = insert(&mut tc, &[1, 2, 3, 4]);
+    tc.set_policy_clock(9.0);
+    assert!(admit(&mut tc, &[1, 2, 3, 4, 5]).is_none());
+    assert!(!tc.record_policy_release(leaf, 1));
+    probe(&mut tc, &[1, 2, 9]);
+    for id in tc.arena.live_ids().collect::<Vec<_>>() {
+        let s = tc.arena.node(id).policy;
+        assert_eq!(s.depth, 0);
+        assert_eq!(s.reuse_count, 0);
+        assert_eq!(s.fanout_seen, 0);
+        assert!(s.probe_ts.is_nan() && s.end_ts.is_nan() && s.reuse_last_ts.is_nan());
+    }
+    assert!(tc.take_policy_evicted_stats().0.is_empty());
+}
+
+#[test]
+fn snapshot_orders_by_value_then_node_id() {
+    let mut tc = core(true);
+    let a = insert(&mut tc, &[1, 1]);
+    let b = insert(&mut tc, &[2, 2]);
+    let c = insert(&mut tc, &[3, 3]);
+    tc.set_policy_clock(1.0);
+    admit(&mut tc, &[3, 3, 0]).unwrap();
+    admit(&mut tc, &[3, 3, 0]).unwrap();
+    admit(&mut tc, &[2, 2, 0]).unwrap();
+    admit(&mut tc, &[1, 1, 0]).unwrap();
+    let (nodes, with_reuse, fanout_hist, class_hist, decayed, top) = tc.policy_stats_snapshot(8);
+    assert_eq!((nodes, with_reuse), (3, 3));
+    // Each admission that continues past a node counts: c's continuation was
+    // never inserted (as below checkpoint level 3), so the repeat counts again.
+    assert_eq!(fanout_hist, vec![0, 2, 1, 0, 0, 0]);
+    assert_eq!(class_hist, vec![2, 1, 0, 0]);
+    assert_eq!(decayed, vec![(0, 2), (1, 1)]);
+    let ids: Vec<NodeId> = top.iter().map(|r| r.0).collect();
+    // c first (two admissions); a and b tie and order by node id.
+    assert_eq!(ids, vec![c, a, b]);
+    assert_eq!(tc.policy_stats_snapshot(1).5.len(), 1);
+}
+
+#[test]
+fn eviction_export_carries_the_node_statistics() {
+    let mut tc = core(true);
+    let leaf = insert(&mut tc, &[1, 2, 3, 4]);
+    tc.set_policy_clock(2.0);
+    admit(&mut tc, &[1, 2, 3, 4, 5]).unwrap();
+    tc.set_policy_clock(12.0);
+    tc.evict_device_leaf(leaf, false).unwrap();
+    let (rows, dropped) = tc.take_policy_evicted_stats();
+    assert_eq!(dropped, 0);
+    assert_eq!(rows.len(), 1);
+    let r = &rows[0];
+    assert_eq!((r.node_id, r.component_type, r.device_tokens, r.host_tokens), (leaf, FULL, 4, 0));
+    assert_eq!((r.depth, r.len, r.reuse_count, r.fanout_seen), (4, 4, 1, 1));
+    assert!((r.value_now - 0.5).abs() < 1e-12);
+    assert_eq!(r.idle_s, 10.0);
+    assert!(tc.take_policy_evicted_stats().0.is_empty());
+}
+
+#[test]
+fn dryrun_counts_hot_boundaries_without_acting() {
+    let mut tc = core(true);
+    insert(&mut tc, &[1, 2, 3, 4, 10, 11]);
+    tc.set_policy_clock(1.0);
+    // Three sessions fork at [1,2,3,4].
+    admit(&mut tc, &[1, 2, 3, 4, 20, 21]).unwrap();
+    insert(&mut tc, &[1, 2, 3, 4, 20, 21]);
+    admit(&mut tc, &[1, 2, 3, 4, 30, 31]).unwrap();
+    let params = PolicyDryRunParams {
+        y_on: 100.0,
+        f_on: 2,
+        state_pin_slots: 4,
+        kv_pin_tokens_device: 3,
+        kv_pin_tokens_host: 100,
+        s2_min_fanout: 2,
+    };
+    let before = format!("{:?}", tc.policy_stats_snapshot(16));
+    let r = tc.policy_dryrun(&params);
+    let field = |name: &str| r[DRYRUN_FIELDS.iter().position(|f| *f == name).unwrap()];
+    // A FULL-only tree has no state: no S1 candidate, the fork is an S2 boundary.
+    assert_eq!(field("s1_candidates"), 0);
+    assert_eq!(field("s2_boundaries"), 1);
+    assert_eq!(field("s2_tokens"), 4);
+    assert_eq!(field("k1_hot"), 1);
+    // 4 tokens exceed the 3-token GPU budget, so the path goes to DRAM.
+    assert_eq!((field("k1_tokens_dev"), field("k1_tokens_host")), (0, 4));
+    assert_eq!(field("k1_digest"), fnv1a_words(&[4, 4, 2]));
+    // Nothing changed.
+    assert_eq!(before, format!("{:?}", tc.policy_stats_snapshot(16)));
+}
