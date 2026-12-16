@@ -9,6 +9,9 @@ cached at finish (`checkpoint`) and released. Both tree cores run every test:
 the Python mirror, and the production Rust module when it loads (the
 fixture's inspection build is not in the image, so the production adapter
 stands in; the tests read the tree through production methods only).
+Without the Rust module a cross-core comparison is reported skipped, not
+passed; with SGLANG_TEST_REQUIRE_RUST_TREE_CORE=1 a missing module fails the
+suite.
 """
 
 import json
@@ -116,10 +119,28 @@ def _build(backend):
 
 def _backends():
     cache, _, _ = _build("rust")
-    return ["python", "rust"] if cache._tree_core_backend == "rust" else ["python"]
+    if cache._tree_core_backend == "rust":
+        return ["python", "rust"]
+    if os.environ.get("SGLANG_TEST_REQUIRE_RUST_TREE_CORE") == "1":
+        raise RuntimeError(
+            "SGLANG_TEST_REQUIRE_RUST_TREE_CORE=1 but the Rust tree core module "
+            "did not load; build it or unset the variable"
+        )
+    return ["python"]
 
 
 BACKENDS = _backends()
+RUST_MISSING = "Rust tree core module not built: the cross-core parity is unchecked"
+
+
+def _assert_parity(test, out):
+    """Both cores gave the same result. Without the Rust module there is
+    nothing to compare, so the test reports a skip instead of a pass (as in
+    test_cache_policy_rules.py)."""
+    if "rust" not in BACKENDS:
+        test.skipTest(RUST_MISSING)
+    test.assertEqual(sorted(out), ["python", "rust"], "a core gave no result")
+    test.assertEqual(out["python"], out["rust"])
 _RID = iter(range(1_000_000))
 
 
@@ -476,8 +497,7 @@ class TestDistinctContinuations(CustomTestCase):
                 self.assertEqual(counters["admissions_continue"], 6)
                 self.assertEqual(counters["admissions_new_continuation"], 3)
                 results[backend] = (out, stats, prefix_fanout, probe_new)
-        if len(results) == 2:
-            self.assertEqual(results["python"], results["rust"])
+        _assert_parity(self, results)
 
 
 class TestParityAndOff(CustomTestCase):
@@ -487,7 +507,7 @@ class TestParityAndOff(CustomTestCase):
         rows = sorted(tuple(r[1:]) for r in snap[5])
         return snap[:5], rows
 
-    @unittest.skipUnless(len(BACKENDS) == 2, "needs the Rust TreeCore module")
+    @unittest.skipUnless(len(BACKENDS) == 2, RUST_MISSING)
     def test_both_cores_give_identical_statistics(self):
         out = {}
         for backend in BACKENDS:
