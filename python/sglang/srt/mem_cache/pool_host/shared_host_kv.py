@@ -136,12 +136,18 @@ def shared_host_kv_placement() -> str:
     return parse_placement(envs.SGLANG_HICACHE_SHARED_HOST_KV_PLACEMENT.get())
 
 
-def shared_host_kv_storage_problem(storage_backend: Optional[str]) -> Optional[str]:
-    """Why ``storage_backend`` may not run with a shared host buffer, or None."""
+def shared_host_kv_storage_problem(
+    storage_backend: Optional[str], name: str = "the storage backend"
+) -> Optional[str]:
+    """Why ``storage_backend`` may not run with a shared host buffer, or None.
+
+    ``name`` is what the message calls the backend: the CLI argument at
+    argument resolution; the default for an attach, which also serves the
+    admin API (``PUT /hicache/storage-backend``)."""
     if storage_backend is None or storage_backend in SHARED_HOST_KV_STORAGE_BACKENDS:
         return None
     return (
-        f"--hicache-storage-backend is {storage_backend!r}; only the 'file' backend "
+        f"{name} is {storage_backend!r}; only the 'file' backend "
         "is verified with a shared host buffer"
     )
 
@@ -155,7 +161,7 @@ def check_shared_host_kv_storage_backend(controller: Any, storage_backend: str) 
     if problem is not None:
         raise ValueError(
             f"{SHARED_HOST_KV_ENV}=1 cannot attach this storage backend: {problem}. "
-            f"Use --hicache-storage-backend file, or unset {SHARED_HOST_KV_ENV}."
+            f"Use the 'file' backend, or unset {SHARED_HOST_KV_ENV}."
         )
 
 
@@ -297,7 +303,7 @@ def validate_shared_host_kv_server_args(
             f"--hicache-host-memory-mode is {cfg.hicache_host_memory_mode!r}, not 'cache'"
         )
     storage_problem = shared_host_kv_storage_problem(
-        getattr(cfg, "hicache_storage_backend", None)
+        getattr(cfg, "hicache_storage_backend", None), name="--hicache-storage-backend"
     )
     if storage_problem is not None:
         problems.append(storage_problem)

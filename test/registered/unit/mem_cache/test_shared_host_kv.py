@@ -1863,7 +1863,11 @@ class TestBudgetAndConditions(unittest.TestCase):
                 )
             for backend in ("hf3fs", "mooncake", "nixl", "fast_file"):
                 with self.subTest(backend=backend):
-                    with self.assertRaisesRegex(ValueError, "only the 'file' backend"):
+                    with self.assertRaisesRegex(
+                        ValueError,
+                        f"--hicache-storage-backend is '{backend}'; "
+                        "only the 'file' backend",
+                    ):
                         shk.validate_shared_host_kv_server_args(
                             SimpleNamespace(
                                 **{**vars(good), "hicache_storage_backend": backend}
@@ -1966,8 +1970,13 @@ class TestBudgetAndConditions(unittest.TestCase):
         with envs.SGLANG_HICACHE_SHARED_HOST_KV.override(True):
             for backend in ("hf3fs", "mooncake", "nixl"):
                 with self.subTest(backend=backend):
-                    with self.assertRaisesRegex(ValueError, "only the 'file' backend"):
+                    with self.assertRaisesRegex(
+                        ValueError,
+                        f"the storage backend is '{backend}'; only the 'file' backend",
+                    ) as caught:
                         cc.attach_storage_backend(storage_backend=backend)
+                    # The admin API attaches here too: no CLI argument names.
+                    self.assertNotIn("--hicache-storage-backend", str(caught.exception))
         # Flag off, but the controller carries shared state (run-time attach).
         cc.shared_host_kv = _local_state(writer=True)
         with self.assertRaisesRegex(
@@ -1982,8 +1991,10 @@ class TestBudgetAndConditions(unittest.TestCase):
             shk.check_shared_host_kv_storage_backend(cc, "mooncake")
         self.assertIsNone(shk.shared_host_kv_storage_problem(None))
         self.assertIsNone(shk.shared_host_kv_storage_problem("file"))
-        self.assertIn(
-            "only the 'file' backend", shk.shared_host_kv_storage_problem("hf3fs")
+        self.assertEqual(
+            shk.shared_host_kv_storage_problem("hf3fs"),
+            "the storage backend is 'hf3fs'; only the 'file' backend is verified "
+            "with a shared host buffer",
         )
 
     def test_run_time_write_policy_change_is_refused(self):
