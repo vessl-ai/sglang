@@ -2298,7 +2298,13 @@ class PrefillAdder:
                     if admission.s2_truncated and self.dllm_config is None:
                         # S2 (INF-1099): the shifted extend still ends at the
                         # position it was cut at, or at the next one inside it
-                        # when the load covered that one; else no cut.
+                        # when the load covered that one. With no position
+                        # inside, it keeps the cut length past the loaded span
+                        # and stays this pass's chunked request (it ends at no
+                        # position, so no cut is counted); the budget approved
+                        # no longer extend. Its chunk budget left over is not
+                        # another chunked request's: `_select_prefill_admission`
+                        # refuses one while `new_chunked_req` is set.
                         s2_cut = get_cache_policy().truncate_extend(
                             req,
                             prefix_len,
@@ -2447,10 +2453,15 @@ class PrefillAdder:
                 return AddReqResult.OTHER
             max_new_tokens = 0
         elif chunk_tokens_limit is not None and chunk_fit_tokens > chunk_tokens_limit:
-            if has_chunked_req or self.s2_truncated_this_pass:
+            if (
+                has_chunked_req
+                or self.new_chunked_req is not None
+                or self.s2_truncated_this_pass
+            ):
                 # Only one unfinished chunked request can be tracked; a
-                # continuation cut short by memory (or an S2 cut) leaves chunk
-                # budget to spare.
+                # continuation cut short by memory, an S2 cut, or an S2 cut a
+                # load-back moved (it stays chunked, below its chunk budget)
+                # leaves chunk budget to spare.
                 return AddReqResult.OTHER
             if self.exact_chunk_fill:
                 # Take the remainder verbatim so the batch hits exactly
