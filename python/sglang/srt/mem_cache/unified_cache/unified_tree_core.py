@@ -58,6 +58,7 @@ from sglang.srt.mem_cache.unified_cache.cache_action import (
 from sglang.srt.mem_cache.unified_cache.cache_policy_stats import (
     PolicyCore,
     PolicyStats,
+    continuation_hash,
 )
 from sglang.srt.mem_cache.unified_cache.component_type import tree_slot_ids
 from sglang.srt.mem_cache.unified_cache.components import (
@@ -1663,7 +1664,11 @@ class UnifiedTreeCore(UnifiedTreeCoreInterface):
         new_node.external_cache_stored = child.external_cache_stored
         new_node.creation_time = child.creation_time
         self.policy.on_new_node(new_node)
-        self.policy.on_split(new_node, child)
+        self.policy.on_split(
+            new_node,
+            child,
+            lambda: child.key[split_len : split_len + self.page_size].raw_token_ids(),
+        )
         if self.tlru_bookkeeping:
             # A split adds no depth to the branch: the new parent sits at
             # split_len tokens and inherits the branch's high-water mark, while
@@ -3772,16 +3777,31 @@ class UnifiedTreeCore(UnifiedTreeCoreInterface):
         return self.policy.set_clock(now)
 
     def record_policy_admission(
-        self, last_visited: Optional[NodeId], fallback: NodeId, key_len: int
+        self,
+        last_visited: Optional[NodeId],
+        fallback: NodeId,
+        key_len: int,
+        continuation: Optional[tuple[int, Sequence[int]]] = None,
     ) -> Optional[tuple]:
         if not self.policy.enabled:
             return None
-        anchor = None
+        visited = None
         if last_visited is not None:
-            anchor = self._node_arena.get(last_visited)
-        if anchor is None:
-            anchor = self._node_arena.get(fallback)
-        return self.policy.record_admission(anchor, key_len, self.page_size)
+            visited = self._node_arena.get(last_visited)
+        anchor = visited if visited is not None else self._node_arena.get(fallback)
+        h = None
+        if (
+            continuation is not None
+            and anchor is not None
+            and anchor is visited
+            and continuation[0] == anchor.policy.depth
+        ):
+            # One page of atoms; a bigram page spans one more raw token.
+            need = self.page_size + int(self.is_eagle)
+            token_ids = continuation[1]
+            if len(token_ids) >= need:
+                h = continuation_hash(token_ids[:need])
+        return self.policy.record_admission(anchor, key_len, self.page_size, h)
 
     def record_policy_release(self, node_id: NodeId, tail: int) -> bool:
         if not self.policy.enabled:

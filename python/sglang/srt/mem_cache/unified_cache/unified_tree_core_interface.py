@@ -890,11 +890,18 @@ class UnifiedTreeCoreInterface(ABC):
         raise NotImplementedError
 
     def record_policy_admission(
-        self, last_visited: Optional[NodeId], fallback: NodeId, key_len: int
+        self,
+        last_visited: Optional[NodeId],
+        fallback: NodeId,
+        key_len: int,
+        continuation: Optional[tuple[int, Sequence[int]]] = None,
     ) -> Optional[tuple]:
         """Credit one admitted request's matched KV path, once per request:
         (anchor, depth, credited, continues, fanout_seen, reuse_count, decayed,
-        gap_since_end, end_tail, class), or None."""
+        gap_since_end, end_tail, class, distinct), or None. ``continuation``
+        is (the match's KV hit length, the prompt's token ids from there: a
+        page plus one token); fan-out counts only a continuation that it
+        identifies and that the anchor has not seen."""
         raise NotImplementedError
 
     def record_policy_release(self, node_id: NodeId, tail: int) -> bool:

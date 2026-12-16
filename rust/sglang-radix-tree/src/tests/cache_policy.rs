@@ -42,9 +42,13 @@ fn probe(tc: &mut UnifiedTreeCore<Vec<i64>>, key: &[i64]) -> (Option<NodeId>, No
     (r.last_visited_node_id, r.best_match_node_id, r.full_kv_hit_length)
 }
 
+/// Match then credit, passing the continuation the way the scheduler does:
+/// the KV hit length and a page (plus one token) of the prompt from there.
 fn admit(tc: &mut UnifiedTreeCore<Vec<i64>>, key: &[i64]) -> Option<AdmissionRecord> {
-    let (visited, best, _) = probe(tc, key);
-    tc.record_policy_admission(visited, best, key.len())
+    let (visited, best, hit) = probe(tc, key);
+    let end = key.len().min(hit + tc.page_size + 1);
+    let tail = key[hit.min(key.len())..end].to_vec();
+    tc.record_policy_admission(visited, best, key.len(), Some((hit, tail.as_slice())))
 }
 
 fn stats(tc: &UnifiedTreeCore<Vec<i64>>, id: NodeId) -> PolicyStats {
@@ -174,10 +178,10 @@ fn snapshot_orders_by_value_then_node_id() {
     admit(&mut tc, &[1, 1, 0]).unwrap();
     let (nodes, with_reuse, fanout_hist, class_hist, decayed, top) = tc.policy_stats_snapshot(8);
     assert_eq!((nodes, with_reuse), (3, 3));
-    // Each admission that continues past a node counts: c's continuation was
-    // never inserted (as below checkpoint level 3), so the repeat counts again.
-    assert_eq!(fanout_hist, vec![0, 2, 1, 0, 0, 0]);
-    assert_eq!(class_hist, vec![2, 1, 0, 0]);
+    // c's continuation was never inserted (as below checkpoint level 3); its
+    // repeat is the same continuation, so every node has fan-out 1.
+    assert_eq!(fanout_hist, vec![0, 3, 0, 0, 0, 0]);
+    assert_eq!(class_hist, vec![3, 0, 0, 0]);
     assert_eq!(decayed, vec![(0, 2), (1, 1)]);
     let ids: Vec<NodeId> = top.iter().map(|r| r.0).collect();
     // c first (two admissions); a and b tie and order by node id.
@@ -234,4 +238,78 @@ fn dryrun_counts_hot_boundaries_without_acting() {
     assert_eq!(field("k1_digest"), fnv1a_words(&[4, 4, 2]));
     // Nothing changed.
     assert_eq!(before, format!("{:?}", tc.policy_stats_snapshot(16)));
+}
+
+#[test]
+fn fan_out_counts_only_distinct_continuations() {
+    let mut tc = core(true);
+    let leaf = insert(&mut tc, &[1, 2, 3, 4]);
+    tc.set_policy_clock(1.0);
+    // The same continuation, never inserted, arrives three times: one.
+    for _ in 0..3 {
+        let rec = admit(&mut tc, &[1, 2, 3, 4, 8, 8]).unwrap();
+        assert!(rec.continues);
+    }
+    let s = stats(&tc, leaf);
+    assert_eq!((s.fanout_seen, s.reuse_count, s.class), (1, 3, CLASS_UNKNOWN));
+    // A different first page is a second continuation.
+    let rec = admit(&mut tc, &[1, 2, 3, 4, 9, 8]).unwrap();
+    assert!(rec.distinct);
+    assert_eq!(stats(&tc, leaf).fanout_seen, 2);
+    assert_eq!(stats(&tc, leaf).class, CLASS_SHARED_BOUNDARY);
+    // Same first page, different later tokens: the same continuation.
+    let rec = admit(&mut tc, &[1, 2, 3, 4, 9, 7]).unwrap();
+    assert!(rec.continues && !rec.distinct);
+    assert_eq!(stats(&tc, leaf).fanout_seen, 2);
+    // Without the continuation (or with an anchor other than the KV-walk
+    // end) nothing is counted.
+    let (visited, best, _) = probe(&mut tc, &[1, 2, 3, 4, 6]);
+    let rec = tc.record_policy_admission(visited, best, 5, None).unwrap();
+    assert!(rec.continues && !rec.distinct);
+    let rec = tc.record_policy_admission(None, leaf, 5, Some((4, &[6][..]))).unwrap();
+    assert!(!rec.distinct);
+    // A continuation position that is not the anchor's end is not trusted.
+    let rec = tc.record_policy_admission(Some(leaf), leaf, 5, Some((3, &[4, 6][..]))).unwrap();
+    assert!(!rec.distinct);
+    assert_eq!(stats(&tc, leaf).fanout_seen, 2);
+}
+
+#[test]
+fn the_continuation_set_is_small_and_fixed() {
+    let mut tc = core(true);
+    let leaf = insert(&mut tc, &[1, 2]);
+    tc.set_policy_clock(1.0);
+    for t in 10..16 {
+        admit(&mut tc, &[1, 2, t]).unwrap();
+    }
+    let s = stats(&tc, leaf);
+    assert_eq!(s.fanout_seen, 6);
+    // Round-robin: 14 and 15 overwrote 10 and 11.
+    let h = |t: i64| continuation_hash(&[t]);
+    assert_eq!(s.fanout_hashes, [h(14), h(15), h(12), h(13)]);
+    // 13 is still remembered; 10 was overwritten and counts again.
+    assert!(!admit(&mut tc, &[1, 2, 13]).unwrap().distinct);
+    assert!(admit(&mut tc, &[1, 2, 10]).unwrap().distinct);
+    assert_eq!(stats(&tc, leaf).fanout_seen, 7);
+}
+
+#[test]
+fn a_split_remembers_the_suffix_as_the_prefix_continuation() {
+    let mut tc = core(true);
+    let leaf = insert(&mut tc, &[1, 2, 3, 4, 5, 6]);
+    tc.set_policy_clock(1.0);
+    let rec = admit(&mut tc, &[1, 2, 3, 9]).unwrap();
+    let prefix = rec.anchor;
+    let p = stats(&tc, prefix);
+    assert_eq!(p.fanout_seen, 2);
+    assert_eq!(p.fanout_hashes[0], continuation_hash(&[4]));
+    assert_eq!(p.fanout_hashes[1], continuation_hash(&[9]));
+    // A request whose continuation is the suffix's first page (as when the
+    // suffix is dead and the walk stops at the prefix) is not new there.
+    let rec = tc
+        .record_policy_admission(Some(prefix), prefix, 6, Some((3, &[4, 5][..])))
+        .unwrap();
+    assert!(rec.continues && !rec.distinct);
+    assert_eq!(stats(&tc, prefix).fanout_seen, 2);
+    let _ = leaf;
 }

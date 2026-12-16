@@ -106,7 +106,7 @@ def bench_backend(backend):
     m = match(cache, key + [999999])
 
     def admit():
-        req = SimpleNamespace(policy_admitted=False, policy_match=m.last_visited_node_id,
+        req = SimpleNamespace(policy_admitted=False, policy_match=m.last_visited_node_id, policy_match_len=m.full_kv_hit_length,
                               last_node=m.last_visited_node_id, origin_input_ids=key + [1, 2, 3, 4])
         rt.on_admit(req)
 

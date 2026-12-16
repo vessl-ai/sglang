@@ -8,6 +8,7 @@
 //! stamped once on attention-TP rank 0). Nothing iterates a `HashMap` to
 //! order or select; candidates sort by `(value, node id)`.
 
+use std::borrow::Cow;
 use std::collections::HashSet;
 
 use crate::components::{ComponentType, Family};
@@ -20,6 +21,26 @@ pub const CLASS_UNKNOWN: u8 = 0;
 pub const CLASS_SHARED_BOUNDARY: u8 = 1;
 /// `PolicyStats::class`: a finished request's prompt ended here.
 pub const CLASS_PROMPT_END: u8 = 2;
+
+/// Distinct continuations remembered per node (`PolicyStats::fanout_hashes`).
+/// Past this many, a continuation whose hash was overwritten counts again;
+/// the rules read fan-out thresholds of 2 or 3, well inside the set.
+pub const FANOUT_HASH_SLOTS: usize = 4;
+
+/// FNV-1a over a continuation's first-page token ids; never 0, which marks
+/// an empty `fanout_hashes` slot. The node fixes the namespace: every child
+/// edge is keyed by (namespace, page), so all continuations seen at one node
+/// share its namespace and the token ids alone tell them apart.
+pub fn continuation_hash(token_ids: &[i64]) -> u64 {
+    let mut h: u64 = 0xcbf2_9ce4_8422_2325;
+    for &t in token_ids {
+        for b in (t as u64).to_le_bytes() {
+            h ^= u64::from(b);
+            h = h.wrapping_mul(0x0000_0100_0000_01b3);
+        }
+    }
+    if h == 0 { 1 } else { h }
+}
 
 /// Reuse statistics of one node. Times are cache-clock seconds; NaN = never.
 #[derive(Clone, Copy, Debug)]
@@ -35,6 +56,9 @@ pub struct PolicyStats {
     pub reuse_count: u32,
     /// Distinct continuations seen at this node's end (never decreases).
     pub fanout_seen: u16,
+    /// First-page hashes of those continuations (0 = empty slot), filled
+    /// round-robin by `fanout_seen`.
+    pub fanout_hashes: [u64; FANOUT_HASH_SLOTS],
     /// Root-path length in tokens up to this node's end.
     pub depth: u32,
     /// One of the `CLASS_*` constants.
@@ -55,6 +79,7 @@ impl Default for PolicyStats {
             reuse_gap_ewma: f64::NAN,
             reuse_count: 0,
             fanout_seen: 0,
+            fanout_hashes: [0; FANOUT_HASH_SLOTS],
             depth: 0,
             class: CLASS_UNKNOWN,
             end_tail: 0,
@@ -91,8 +116,12 @@ pub struct AdmissionRecord {
     pub depth: u32,
     /// Nodes credited (the anchor's root path, the root excluded).
     pub credited: u32,
-    /// Whether the prompt continues past the anchor (fan-out counted).
+    /// Whether the prompt continues past the anchor.
     pub continues: bool,
+    /// Whether that continuation was new at the anchor (fan-out counted).
+    /// False for a continuation seen before and for one that could not be
+    /// identified (the anchor is not the match's KV-walk end).
+    pub distinct: bool,
     pub fanout_seen: u16,
     pub reuse_count: u32,
     /// The anchor's decayed count right after this credit.
@@ -129,6 +158,10 @@ impl Default for PolicyCore {
             evicted_cap: 65_536,
             evicted_dropped: 0,
         }
+        let slot = usize::from(self.fanout_seen) % FANOUT_HASH_SLOTS;
+        self.fanout_hashes[slot] = hash;
+        self.fanout_seen = self.fanout_seen.saturating_add(1);
+        true
     }
 }
 
@@ -289,6 +322,18 @@ impl<K: ChildKeyType> UnifiedTreeCore<K> {
         self.arena.node_mut(node_id).policy.depth = parent_depth.saturating_add(len);
     }
 
+    /// The continuation hash of a page that starts at the given raw token
+    /// ids (one page of atoms; a bigram page spans one more token); None when
+    /// they are shorter than a page.
+    pub(crate) fn policy_page_hash_(&self, token_ids: &[i64]) -> Option<u64> {
+        let key = K::key_from(Cow::Owned(token_ids.to_vec()));
+        let atoms: &[K::Atom] = key.as_ref().as_ref();
+        if atoms.len() < self.page_size {
+            return None;
+        }
+        Some(continuation_hash(&K::raw_token_ids(&atoms[..self.page_size])))
+    }
+
     /// A split: the new prefix node inherits the suffix's reuse history (every
     /// reuse of the old node was a reuse of its prefix); its only continuation
     /// is the suffix. The suffix keeps everything.
@@ -296,7 +341,10 @@ impl<K: ChildKeyType> UnifiedTreeCore<K> {
         if !self.policy.enabled {
             return;
         }
-        let src = self.arena.node(child_id).policy;
+        let child = self.arena.node(child_id);
+        let suffix_page = K::raw_token_ids(&child.key.as_ref()[..self.page_size]);
+        let suffix_hash = continuation_hash(&suffix_page);
+        let src = child.policy;
         let prefix = &mut self.arena.node_mut(new_node_id).policy;
         prefix.reuse_last_ts = src.reuse_last_ts;
         prefix.reuse_decayed = src.reuse_decayed;
@@ -304,6 +352,8 @@ impl<K: ChildKeyType> UnifiedTreeCore<K> {
         prefix.reuse_count = src.reuse_count;
         prefix.probe_ts = src.probe_ts;
         prefix.fanout_seen = 1;
+        prefix.fanout_hashes = [0; FANOUT_HASH_SLOTS];
+        prefix.fanout_hashes[0] = suffix_hash;
         prefix.class = CLASS_UNKNOWN;
         prefix.end_tail = 0;
         prefix.end_ts = f64::NAN;
@@ -329,20 +379,25 @@ impl<K: ChildKeyType> UnifiedTreeCore<K> {
 
     /// Credit one admitted request: the root path of the node its KV walk
     /// ended on (`last_visited`, else `fallback`), and fan-out at that node
-    /// when the prompt (`key_len` tokens, page-aligned) continues past it.
-    /// Call once per request; `None` when stats are off or nothing matched.
+    /// when the prompt (`key_len` tokens, page-aligned) continues past it
+    /// with a continuation not seen there before. `continuation` is the match's
+    /// KV hit length and the prompt's raw token ids from there (a page, plus
+    /// one token for a bigram key); it identifies the continuation only when
+    /// the anchor is `last_visited` and ends at that length. An unidentified
+    /// continuation counts no fan-out. Call once per request; `None` when
+    /// stats are off or nothing matched.
     pub fn record_policy_admission(
         &mut self,
         last_visited: Option<NodeId>,
         fallback: NodeId,
         key_len: usize,
+        continuation: Option<(usize, &[i64])>,
     ) -> Option<AdmissionRecord> {
         if !self.policy.enabled {
             return None;
         }
-        let anchor = last_visited
-            .and_then(|id| self.arena.resolve(id).ok())
-            .or_else(|| self.arena.resolve(fallback).ok())?;
+        let visited = last_visited.and_then(|id| self.arena.resolve(id).ok());
+        let anchor = visited.or_else(|| self.arena.resolve(fallback).ok())?;
         if self.arena.node(anchor).is_root() {
             return None;
         }
@@ -360,13 +415,18 @@ impl<K: ChildKeyType> UnifiedTreeCore<K> {
             cur = parent;
         }
         let now = self.policy.now;
-        let node = self.arena.node_mut(anchor);
-        let continues = aligned > node.policy.depth as usize;
-        if continues {
-            node.policy.fanout_seen = node.policy.fanout_seen.saturating_add(1);
-            if node.policy.fanout_seen >= 2 && node.policy.class == CLASS_UNKNOWN {
-                node.policy.class = CLASS_SHARED_BOUNDARY;
+        let depth = self.arena.node(anchor).policy.depth as usize;
+        let continues = aligned > depth;
+        let hash = match continuation {
+            Some((pos, token_ids)) if continues && visited == Some(anchor) && pos == depth => {
+                self.policy_page_hash_(token_ids)
             }
+            _ => None,
+        };
+        let node = self.arena.node_mut(anchor);
+        let distinct = hash.is_some_and(|h| node.policy.add_continuation(h));
+        if distinct && node.policy.fanout_seen >= 2 && node.policy.class == CLASS_UNKNOWN {
+            node.policy.class = CLASS_SHARED_BOUNDARY;
         }
         let stats = node.policy;
         Some(AdmissionRecord {
@@ -374,6 +434,7 @@ impl<K: ChildKeyType> UnifiedTreeCore<K> {
             depth: stats.depth,
             credited,
             continues,
+            distinct,
             fanout_seen: stats.fanout_seen,
             reuse_count: stats.reuse_count,
             decayed: stats.reuse_decayed,

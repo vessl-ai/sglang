@@ -422,6 +422,64 @@ class TestNodeStatistics(CustomTestCase):
                 self.assertEqual(cache.tree_core.take_policy_evicted_stats(), ([], 0))
 
 
+class TestDistinctContinuations(CustomTestCase):
+    """Stage 2-0: fan-out counts distinct continuations, not admissions."""
+
+    def _run(self, backend):
+        rt = reset_cache_policy_for_test(True)
+        cache, allocator, pool = _build(backend)
+        rt.attach(cache)
+        _intake(rt, 1.0)
+        a = _finish(cache, allocator, pool, A)
+        out = []
+        # The same continuation (never inserted) three times, then a new
+        # first page, then the same first page with other later tokens.
+        for tail in ([1, 1, 1, 1], [1, 1, 1, 1], [1, 1, 1, 1], [2, 2, 2, 2],
+                     [2, 2, 2, 2, 5, 5, 5, 5]):
+            req = _admit(cache, rt, A + tail)
+            out.append((req.policy_admission[3], req.policy_admission[10]))
+        s = _stats(cache, a.last_node)
+        # A diverging probe splits A's node at P: the prefix remembers the
+        # suffix, so a request continuing with A's next page is not new there.
+        _intake(rt, 2.0)
+        fork = _anchor(cache, PROBE)
+        prefix_fanout = _stats(cache, fork)[6]
+        req = _admit(cache, rt, PROBE + [3, 3, 3, 3])
+        # As when the suffix is dead and the walk stops at the prefix: a
+        # continuation that is the suffix's first page is not new there.
+        again = cache.tree_core.record_policy_admission(
+            fork, fork, len(A) + 4, (len(P), list(A[len(P) : len(P) + PAGE + 1]))
+        )
+        return (
+            out,
+            (s[5], s[6], s[7]),
+            prefix_fanout,
+            (req.policy_admission[10], again[3], again[10], again[4]),
+            dict(rt.counters),
+        )
+
+    def test_repeats_do_not_count_and_both_cores_agree(self):
+        results = {}
+        for backend in BACKENDS:
+            with self.subTest(backend=backend):
+                out, stats, prefix_fanout, probe_new, counters = self._run(backend)
+                self.assertEqual(
+                    out,
+                    [(True, True), (True, False), (True, False), (True, True), (True, False)],
+                )
+                # 5 admissions, fan-out 2, class "shared boundary".
+                self.assertEqual(stats, (5, 2, CLASS_SHARED_BOUNDARY))
+                self.assertEqual(prefix_fanout, 1)
+                # The probe's continuation was new (fan-out 2); the suffix's
+                # first page was not.
+                self.assertEqual(probe_new, (True, True, False, 2))
+                self.assertEqual(counters["admissions_continue"], 6)
+                self.assertEqual(counters["admissions_new_continuation"], 3)
+                results[backend] = (out, stats, prefix_fanout, probe_new)
+        if len(results) == 2:
+            self.assertEqual(results["python"], results["rust"])
+
+
 class TestParityAndOff(CustomTestCase):
     def _summary(self, cache):
         snap = cache.tree_core.policy_stats_snapshot(1000)

@@ -26,6 +26,10 @@ CLASS_UNKNOWN = 0
 CLASS_SHARED_BOUNDARY = 1
 CLASS_PROMPT_END = 2
 
+# Distinct continuations remembered per node; see FANOUT_HASH_SLOTS in
+# cache_policy.rs.
+FANOUT_HASH_SLOTS = 4
+
 DRYRUN_FIELDS = (
     "s1_candidates",
     "s1_pinned",
@@ -57,6 +61,7 @@ class PolicyStats:
         "reuse_gap_ewma",
         "reuse_count",
         "fanout_seen",
+        "fanout_hashes",
         "depth",
         "klass",
         "end_tail",
@@ -70,11 +75,32 @@ class PolicyStats:
         self.reuse_gap_ewma = NAN
         self.reuse_count = 0
         self.fanout_seen = 0
+        self.fanout_hashes = [0] * FANOUT_HASH_SLOTS
         self.depth = 0
         self.klass = CLASS_UNKNOWN
         self.end_tail = 0
         self.end_ts = NAN
         self.probe_ts = NAN
+
+    def add_continuation(self, h: int) -> bool:
+        """Count the continuation ``h`` at this node's end; False when it was
+        already counted."""
+        if h in self.fanout_hashes:
+            return False
+        self.fanout_hashes[self.fanout_seen % FANOUT_HASH_SLOTS] = h
+        self.fanout_seen = min(self.fanout_seen + 1, _U16_MAX)
+        return True
+
+
+def continuation_hash(token_ids) -> int:
+    """FNV-1a over a continuation's first-page token ids, never 0 (an empty
+    slot); see continuation_hash in cache_policy.rs."""
+    h = 0xCBF29CE484222325
+    for t in token_ids:
+        for b in (int(t) & _U64).to_bytes(8, "little"):
+            h ^= b
+            h = (h * 0x100000001B3) & _U64
+    return h or 1
 
 
 def fnv1a_words(words) -> int:
@@ -168,7 +194,11 @@ class PolicyCore:
         parent_depth = node.parent.policy.depth if node.parent is not None else 0
         node.policy.depth = min(parent_depth + len(node.key), _U32_MAX)
 
-    def on_split(self, prefix: "UnifiedTreeNode", child: "UnifiedTreeNode") -> None:
+    def on_split(
+        self, prefix: "UnifiedTreeNode", child: "UnifiedTreeNode", suffix_page
+    ) -> None:
+        """``suffix_page``: a zero-argument callable giving the raw token ids
+        of the suffix's first page (only called while enabled)."""
         if not self.enabled:
             return
         src, dst = child.policy, prefix.policy
@@ -178,6 +208,9 @@ class PolicyCore:
         dst.reuse_count = src.reuse_count
         dst.probe_ts = src.probe_ts
         dst.fanout_seen = 1
+        dst.fanout_hashes = [continuation_hash(suffix_page())] + [0] * (
+            FANOUT_HASH_SLOTS - 1
+        )
         dst.klass = CLASS_UNKNOWN
         dst.end_tail = 0
         dst.end_ts = NAN
@@ -224,8 +257,15 @@ class PolicyCore:
     # ---- operations ----
 
     def record_admission(
-        self, anchor: Optional["UnifiedTreeNode"], key_len: int, page_size: int
+        self,
+        anchor: Optional["UnifiedTreeNode"],
+        key_len: int,
+        page_size: int,
+        continuation_hash_: Optional[int] = None,
     ) -> Optional[tuple]:
+        """``continuation_hash_``: the hash of the prompt's first page past
+        the anchor, or None when the continuation is not identified (then no
+        fan-out is counted)."""
         if not self.enabled or anchor is None or anchor.parent is None:
             return None
         aligned = key_len // page_size * page_size
@@ -237,10 +277,13 @@ class PolicyCore:
             node = node.parent
         s = anchor.policy
         continues = aligned > s.depth
-        if continues:
-            s.fanout_seen = min(s.fanout_seen + 1, _U16_MAX)
-            if s.fanout_seen >= 2 and s.klass == CLASS_UNKNOWN:
-                s.klass = CLASS_SHARED_BOUNDARY
+        distinct = bool(
+            continues
+            and continuation_hash_ is not None
+            and s.add_continuation(continuation_hash_)
+        )
+        if distinct and s.fanout_seen >= 2 and s.klass == CLASS_UNKNOWN:
+            s.klass = CLASS_SHARED_BOUNDARY
         gap = None if math.isnan(s.end_ts) else max(self.now - s.end_ts, 0.0)
         return (
             anchor.id,
@@ -253,6 +296,7 @@ class PolicyCore:
             gap,
             s.end_tail,
             s.klass,
+            distinct,
         )
 
     def record_release(self, node: Optional["UnifiedTreeNode"], tail: int) -> bool:

@@ -13,8 +13,10 @@ the statistics, i.e. the unified radix cache's Rust or Python tree core):
   (``PrefillAdder._commit_prefill_admission``), along the root path of the
   node its last KV walk ended on. Matches are probes (SPF re-matches the
   whole queue every pass) and count nothing but ``probe_ts``.
-- fan-out: an admitted request whose prompt continues past that node is a new
-  continuation there (PD prefill below checkpoint level 3 never inserts it).
+- fan-out: an admitted request whose prompt continues past that node with a
+  first page not seen there before is a new continuation (PD prefill below
+  checkpoint level 3 never inserts it, so the node remembers a few first-page
+  hashes to tell a repeat from a new one).
 - release: a finished request stamps its prompt-end node with the cache clock
   and its prompt-tail class.
 
@@ -201,6 +203,7 @@ class CachePolicyRuntime:
         self.tree_core = None
         self.clock = 0.0
         self.export_evictions = False
+        self.page_size = 1
         self.counters: dict[str, int] = defaultdict(int)
         self.ns: dict[str, int] = defaultdict(int)
         self.gap_by_tail: dict[str, _Hist] = defaultdict(_Hist)
@@ -243,6 +246,7 @@ class CachePolicyRuntime:
             )
             return False
         self.tree_core = tree_core
+        self.page_size = max(1, int(getattr(tree_cache, "page_size", 1) or 1))
         self.enabled = True
         obs.summary_hooks.append(self.summary_blocks)
         logger.info(
@@ -278,6 +282,7 @@ class CachePolicyRuntime:
         if not self.enabled:
             return
         req.policy_match = match_result.last_visited_node_id
+        req.policy_match_len = int(match_result.full_kv_hit_length)
 
     def on_admit(self, req) -> None:
         """Once per request, at its first admission; retraction and
@@ -289,8 +294,14 @@ class CachePolicyRuntime:
         if not isinstance(fallback, int):
             return
         t0 = time.perf_counter_ns()
+        continuation = None
+        pos = req.policy_match_len
+        ids = req.origin_input_ids
+        if req.policy_match is not None and pos is not None and pos < len(ids):
+            # The first page past the KV hit, plus one token for a bigram key.
+            continuation = (pos, list(ids[pos : pos + self.page_size + 1]))
         rec = self._record_admission(
-            req.policy_match, fallback, len(req.origin_input_ids)
+            req.policy_match, fallback, len(ids), continuation
         )
         self.ns["admit"] += time.perf_counter_ns() - t0
         self.counters["admissions"] += 1
@@ -298,17 +309,21 @@ class CachePolicyRuntime:
             self.counters["admissions_no_match"] += 1
             return
         req.policy_admission = rec
-        (_, _, credited, continues, _, _, _, gap, end_tail, _) = rec
+        (_, _, credited, continues, _, _, _, gap, end_tail, _, distinct) = rec
         self.counters["credited_nodes"] += credited
         if continues:
             self.counters["admissions_continue"] += 1
+            if distinct:
+                self.counters["admissions_new_continuation"] += 1
         if gap is not None:
             self.counters["returns_to_prompt_end"] += 1
             self.gap_by_tail[tail_name(end_tail)].add(gap)
 
     @rank_consensus(same_params=True, same_results=True)
-    def _record_admission(self, last_visited, fallback, key_len):
-        return self.tree_core.record_policy_admission(last_visited, fallback, key_len)
+    def _record_admission(self, last_visited, fallback, key_len, continuation):
+        return self.tree_core.record_policy_admission(
+            last_visited, fallback, key_len, continuation
+        )
 
     def on_release(self, req) -> None:
         if not self.enabled or not req.finished():
@@ -453,12 +468,25 @@ class CachePolicyRuntime:
         rec = getattr(req, "policy_admission", None)
         if rec is None:
             return None
-        anchor, depth, credited, continues, fanout, count, decayed, gap, end_tail, klass = rec
+        (
+            anchor,
+            depth,
+            credited,
+            continues,
+            fanout,
+            count,
+            decayed,
+            gap,
+            end_tail,
+            klass,
+            distinct,
+        ) = rec
         return {
             "anchor": anchor,
             "depth": depth,
             "credited": credited,
             "continues": continues,
+            "new_continuation": distinct,
             "fanout": fanout,
             "count": count,
             "decayed": round(decayed, 3),
