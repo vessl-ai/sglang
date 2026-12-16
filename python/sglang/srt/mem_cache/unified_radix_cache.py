@@ -768,6 +768,18 @@ class UnifiedRadixCache(BasePrefixCache):
         ).page_aligned(self.page_size)
         return self.linker.skip_offload_prefix(len(skip_key))
 
+    def _linker_withhold_extra_state(self, req: Req, cache_len: int, is_finished: bool):
+        # INF-1099: the insert offloads its new nodes before
+        # `on_checkpoint_insert` marks an extra S2/S4 state, so name the
+        # checkpoint's end for the linker to leave that state out of L3.
+        if (
+            self.linker is None
+            or is_finished
+            or not get_cache_policy().extra_state_pending(req, cache_len)
+        ):
+            return nullcontext()
+        return self.linker.withhold_state_at(cache_len)
+
     def supports_fast_match_prefix(self) -> bool:
         return self.tree_core.supports_fast_match_prefix()
 
@@ -1719,7 +1731,10 @@ class UnifiedRadixCache(BasePrefixCache):
         if reuse_existing_mamba:
             insert_params.allow_missing_mamba = True
         try:
-            with self._linker_offload_skip_prefix(req, token_ids):
+            with (
+                self._linker_offload_skip_prefix(req, token_ids),
+                self._linker_withhold_extra_state(req, page_aligned_len, is_finished),
+            ):
                 result = self.insert(insert_params)
         finally:
             if reuse_existing_mamba:
