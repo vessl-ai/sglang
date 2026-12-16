@@ -1067,6 +1067,22 @@ class SharedHostKVState:
         info.done = True
         self.released_writes += 1
 
+    def on_write_failed(self, info: Optional[_SharedAckInfo]) -> None:
+        """The submission that ``on_write_submit`` marked raised: make its pages
+        even again. They move to a new value rather than back to the old one,
+        since copies queued before the raise may have changed bytes, so a load
+        that overlapped is still caught."""
+        if info is not None and not info.done:
+            self._release(info)
+
+    def on_reset(self) -> None:
+        """The controller dropped its pending acks (``HiCacheController.reset``):
+        the writer makes every odd word even, since no ack is left to release
+        it and a later load of that page would read as torn."""
+        if self.is_writer:
+            odd = (self.gens & 1) == 1
+            self.gens[odd] += 1
+
     # -- load side ----------------------------------------------------------
 
     def on_load_submit(

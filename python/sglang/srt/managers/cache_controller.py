@@ -1079,6 +1079,11 @@ class HiCacheController:
 
         self.write_queue.clear()
         self.load_queue.clear()
+        shared_host_kv = shared_host_kv_state(self)
+        if shared_host_kv is not None:
+            # The write acks dropped below would leave their pages marked
+            # mid-write (odd) for good.
+            shared_host_kv.on_reset()
         self.ack_write_queue.clear()
         self.ack_load_queue.clear()
         if self.enable_storage:
@@ -1144,7 +1149,13 @@ class HiCacheController:
             transfers, shared_host = shared_host_kv.on_write_submit(
                 transfers, op.host_indices
             )
-        completion = self.l2_transfer_engine.submit_device_to_host(transfers)
+        try:
+            completion = self.l2_transfer_engine.submit_device_to_host(transfers)
+        except BaseException:
+            if shared_host is not None:
+                # No ack will release the pages on_write_submit marked.
+                shared_host_kv.on_write_failed(shared_host)
+            raise
 
         if self.kv_storage is not None:
             self.kv_storage.record_host_transfer(
