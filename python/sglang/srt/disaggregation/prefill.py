@@ -1105,6 +1105,7 @@ class SchedulerDisaggregationPrefillMixin:
             self.enable_continuous_input_polling
             or polls_while_waiting
             or not torch.cuda.is_available()
+            or not hasattr(self, "forward_stream_ctx")
         ):
             logger.warning(
                 "Prefill late launch needs the regular overlap loop on CUDA; "
