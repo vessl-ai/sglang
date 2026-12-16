@@ -1,14 +1,15 @@
 """CPU-only tests for the cache placement policy's stage 2 (INF-1099): the
 rules that change cache decisions.
 
-- 2-0b: the decision config is identical on every rank or the server stops;
-  the compact parameter form.
+- 2-0b: the decision config is identical on every TP and PP rank or the
+  server stops; the compact parameter form.
 - S2 (kinds c, m, h) and S4: positions from role tokens and the interval;
   a non-final checkpoint at a position is published (and leases its slot)
   while the final insert still publishes the prompt end; the adder cuts a
   final extend at a branch point (c) or a position once per pass and refuses
-  a second chunked request; the S4 budget; extra states stay out of L3
-  unless asked.
+  a second chunked request (also with the policy off), keeping the chunk
+  alignment; the S4 budget, refunded on every exit that publishes nothing;
+  extra states stay out of L3 unless asked.
 - S1 (state pins): pinned states survive the Mamba walks that free unpinned
   ones; an all-pinned pool still frees (lowest value first, counted); the
   path cap keeps pinned states and forks; a pinned GPU-only state gets a DRAM
@@ -352,7 +353,39 @@ def _attach_worker(rank, rendezvous, on_by_rank, out):
         torch.distributed.destroy_process_group()
 
 
+def _grid_worker(rank, rendezvous, raw_by_rank, out):
+    """A TP 2 x PP 2 server: ranks {0, 1} and {2, 3} are the TP groups of
+    stages 0 and 1, {0, 2} and {1, 3} the PP groups. `attach` gets the two
+    groups of its rank, as the scheduler passes them
+    (`Scheduler.cache_policy_agreement_groups`)."""
+    torch.distributed.init_process_group(
+        "gloo",
+        init_method=f"file://{rendezvous}",
+        rank=rank,
+        world_size=4,
+        timeout=timedelta(seconds=60),
+    )
+    try:
+        # Every rank creates every group, in the same order.
+        tp_groups = [torch.distributed.new_group(r) for r in ([0, 1], [2, 3])]
+        pp_groups = [torch.distributed.new_group(r) for r in ([0, 2], [1, 3])]
+        groups = (tp_groups[rank // 2], pp_groups[rank % 2])
+        rt = reset_cache_policy_for_test(True, raw_params=raw_by_rank[rank])
+        tree_cache = SimpleNamespace(
+            tree_core=SimpleNamespace(set_policy_params=lambda *args: None),
+            page_size=PAGE,
+        )
+        try:
+            on = rt.attach(tree_cache, groups)
+            out.put((rank, "on" if on else "off"))
+        except RuntimeError as e:
+            out.put((rank, "mismatch" if "differs across ranks" in str(e) else repr(e)))
+    finally:
+        torch.distributed.destroy_process_group()
+
+
 def _run_two_ranks(arg_by_rank, worker=_agree_worker):
+    """One process per entry of ``arg_by_rank`` (two for most workers)."""
     ctx = mp.get_context("spawn")
     out = ctx.Queue()
     with tempfile.TemporaryDirectory() as tmp:
@@ -361,7 +394,7 @@ def _run_two_ranks(arg_by_rank, worker=_agree_worker):
                 target=worker,
                 args=(rank, os.path.join(tmp, "rdv"), arg_by_rank, out),
             )
-            for rank in range(2)
+            for rank in range(len(arg_by_rank))
         ]
         for p in procs:
             p.start()
@@ -465,6 +498,55 @@ class TestParamsAgreement(CustomTestCase):
         self.assertEqual(
             _run_two_ranks([(False, both), (False, both)], _attach_worker),
             {0: "off", 1: "off"},
+        )
+
+    def test_every_tp_and_pp_rank_takes_part_in_the_check(self):
+        """Review r3 F2: on a TP 2 x PP 2 server whose two stages read
+        different configs, each TP group agrees inside, so a check over the
+        TP group alone passed. Checked over the TP and the PP groups, every
+        rank of the grid stops."""
+        self.assertEqual(
+            _run_two_ranks(["y_on:3", "y_on:3", "y_on:4", "y_on:4"], _grid_worker),
+            {0: "mismatch", 1: "mismatch", 2: "mismatch", 3: "mismatch"},
+        )
+        # One rank off the others: every rank stops, not only its groups.
+        self.assertEqual(
+            _run_two_ranks(["y_on:3", "y_on:3", "y_on:3", "y_on:4"], _grid_worker),
+            {0: "mismatch", 1: "mismatch", 2: "mismatch", 3: "mismatch"},
+        )
+        self.assertEqual(
+            _run_two_ranks(["y_on:3"] * 4, _grid_worker),
+            {0: "on", 1: "on", 2: "on", 3: "on"},
+        )
+
+    def test_the_scheduler_checks_its_tp_and_pp_groups(self):
+        """Review r3 F2: the scheduler hands `attach` its TP and PP CPU
+        groups, and no group on an elastic-EP recover joiner (its groups'
+        other ranks are already serving and run no startup collective)."""
+        from sglang.srt.managers import scheduler as scheduler_module
+        from sglang.srt.managers.scheduler import Scheduler
+
+        tp, pp = object(), object()
+        sched = SimpleNamespace(tp_cpu_group=tp, pp_group=SimpleNamespace(cpu_group=pp))
+        cases = (
+            # (is_ep_joiner, is_ep_scale_joiner, groups)
+            (False, False, (tp, pp)),
+            (True, True, (tp, pp)),
+            (True, False, None),
+        )
+        for joiner, scale, expected in cases:
+            with self.subTest(joiner=joiner, scale=scale):
+                moe = SimpleNamespace(is_ep_joiner=joiner, is_ep_scale_joiner=scale)
+                with patch.object(
+                    scheduler_module, "get_exec", lambda: SimpleNamespace(moe=moe)
+                ):
+                    self.assertEqual(
+                        Scheduler.cache_policy_agreement_groups(sched), expected
+                    )
+        self.assertRegex(
+            inspect.getsource(Scheduler.__init__),
+            r"get_cache_policy\(\)\.attach\(\s*self\.tree_cache,\s*"
+            r"self\.cache_policy_agreement_groups\(\)\s*\)",
         )
 
 
@@ -970,6 +1052,60 @@ class TestBoundaryPositions(CustomTestCase):
         self.assertEqual(rt._s4_tokens, 0.0)
         self.assertEqual(fourth.policy_picked, {32: "s"})
         self.assertEqual(rt.counters["s2_truncations_s"], 1)
+
+    def test_every_no_slot_exit_refunds_the_picked_state(self):
+        """Review r3 F4: a running request's checkpoint at an S4 position
+        picks it (spending the state) in `_defers_checkpoint`, before the
+        slot allocation. Every exit that then publishes nothing gives the
+        state back and forgets the pick: the extra-buffer donate path, and
+        the host-only, quantized and non-extra-buffer paths."""
+        from sglang.srt.mem_cache.unified_cache.components.mamba import (
+            MambaComponent,
+        )
+
+        rt = self._rt("", mid_states=True, raw_params=json.dumps({"s4_interval": 32, "s4_burst": 1}))
+        rt.clock = 10.0
+        cases = (
+            # (exit, host-only, quantized, extra buffer)
+            ("host_only_no_source", True, False, False),
+            ("quantized_no_slot", False, True, True),
+            ("extra_buffer_no_slot", False, False, True),
+            ("copy_no_slot", False, False, False),
+        )
+        for name, host_only, quantized, extra in cases:
+            with self.subTest(exit=name):
+                rt._s4_clock = None  # a full bucket (1 state)
+                rt.counters.clear()
+                comp = SimpleNamespace(
+                    cache=SimpleNamespace(
+                        enable_mamba_extra_buffer=extra, is_swa_enabled=False
+                    ),
+                    checkpoints_level=2,
+                    quantizes_checkpoints=quantized,
+                    _mamba_host_only_checkpoint=lambda host_only=host_only: host_only,
+                    _try_alloc_mamba_slot=lambda req: None,
+                    _checkpoint_found_no_slot=MambaComponent._checkpoint_found_no_slot,
+                )
+                comp._defers_checkpoint = MethodType(
+                    MambaComponent._defers_checkpoint, comp
+                )
+                req = SimpleNamespace(
+                    rid=name,
+                    policy_bounds=((32, "s"),),
+                    mamba_branching_seqlen=None,
+                    origin_input_ids=list(range(64)),
+                    kv=SimpleNamespace(
+                        mamba_last_track_seqlen=32,
+                        mamba_pool_idx=torch.tensor([-1]),
+                    ),
+                )
+                cache_len = MambaComponent.prepare_for_caching_req(
+                    comp, req, SimpleNamespace(), 32, is_finished=False
+                )
+                self.assertEqual(cache_len, 0)
+                self.assertEqual(rt._s4_tokens, 1.0)
+                self.assertNotIn(32, req.policy_picked)
+                self.assertEqual(rt.counters["s2_skipped_no_slot"], 1)
 
 
 def _unfinished_checkpoint(
@@ -1524,6 +1660,82 @@ class TestBoundaryTruncation(CustomTestCase):
         self.assertIs(adder.add_chunked_req(req), req)
         self.assertEqual((req.prefix_len, req.extend_end), (200, 256))
         self.assertEqual(self.rt.counters["s2_truncations_s"], 1)
+
+    def test_a_continuation_cut_keeps_the_chunk_alignment(self):
+        """Review r3 F3: the continuing request's cut keeps the scheduler's
+        truncation_align_size, as the new-admission cuts do: the next chunk
+        starts at the cut. A cut off the alignment is skipped and counted;
+        the scheduler hands the adder its alignment before add_chunked_req."""
+        cases = (
+            # (align, returned unfinished, extend_end, cut, skipped)
+            (8, True, 256, 1, 0),  # 56 tokens, a multiple of 8
+            (16, False, 300, 0, 1),  # 56 % 16 = 8: no cut, the last chunk runs
+        )
+        for align, unfinished, end, cut, skipped in cases:
+            with self.subTest(align=align):
+                self.rt.counters.clear()
+                adder = self._adder()
+                req = self._req(f"align{align}", 300, ((256, "h"),))
+                req.prefix_len = 200
+                adder.continuation_align_size = align
+                result = adder.add_chunked_req(req)
+                self.assertIs(result, req if unfinished else None)
+                self.assertEqual(req.extend_end, end)
+                self.assertEqual(self.rt.counters["s2_truncations_h"], cut)
+                self.assertEqual(self.rt.counters["s2_skipped_unaligned_h"], skipped)
+                self.assertEqual(adder.s2_truncated_this_pass, bool(cut))
+                self.assertEqual(
+                    getattr(req, "policy_picked", None) or {}, {256: "h"} if cut else {}
+                )
+        from sglang.srt.managers import scheduler as scheduler_module
+
+        self.assertRegex(
+            inspect.getsource(scheduler_module),
+            r"adder\.continuation_align_size = self\.truncation_align_size\n"
+            r"\s*if adder\.add_chunked_req\(resumed_req\) is None:",
+        )
+
+    def test_off_refuses_a_second_new_chunked_request(self):
+        """Review r3 F1: the guard that keeps one new chunked request per
+        pass is behind no switch. With the policy off, a request the budget
+        chunked below rem_chunk_tokens leaves chunk budget open; a second
+        request that needs a chunk is refused (OTHER) instead of becoming
+        chunked and replacing new_chunked_req (the base would then run the
+        first request's unfinished prompt as its last chunk)."""
+        rt = reset_cache_policy_for_test(False)
+        self.assertFalse(rt.enabled)
+        self.assertFalse(rt.s2_truncate_allowed(1000))
+        adder = self._adder(rem_chunk_tokens=1000)
+        check = adder._check_prefill_budget
+
+        def check_capped(req, **kwargs):
+            # A budget that chunks at 256 (e.g. a window or memory cap),
+            # below the pass's 1000 chunk tokens.
+            can_admit, limit = check(req, **kwargs)
+            return can_admit, 256 if limit is None else min(limit, 256)
+
+        adder._check_prefill_budget = check_capped
+        first = self._req("first", 2000, ())
+        self.assertEqual(
+            adder.add_one_req(first, has_chunked_req=False, truncation_align_size=None),
+            AddReqResult.CONTINUE,
+        )
+        self.assertEqual(first.extend_len, 256)
+        self.assertIs(adder.new_chunked_req, first)
+        self.assertFalse(adder.s2_truncated_this_pass)
+        self.assertEqual(adder.rem_chunk_tokens, 1000 - 256)
+        second = self._req("second", 2000, ())
+        self.assertEqual(
+            adder.add_one_req(second, has_chunked_req=False, truncation_align_size=None),
+            AddReqResult.OTHER,
+        )
+        self.assertIs(adder.new_chunked_req, first)
+        self.assertEqual(adder.can_run_list, [first])
+        # A request that fits whole in the budget left is still admitted.
+        small = self._req("small", 100, ())
+        adder.add_one_req(small, has_chunked_req=False, truncation_align_size=None)
+        self.assertEqual(small.extend_len, 100)
+        self.assertIs(adder.new_chunked_req, first)
 
     def test_a_branch_point_cut_keeps_the_prompt_end(self):
         """S2 c: a single extend with a branch point inside is cut there."""
