@@ -854,10 +854,6 @@ class SharedHostKVTensorAllocator(HostTensorAllocator):
         charged = nbytes + shared_page_table_bytes(nbytes, self.group.world_size)
         self.budget_checks.append((charged, owner_budget_check(charged)))
 
-    @property
-    def is_owner(self) -> bool:
-        return self.group.is_owner
-
     def allocate(self, dims: tuple, dtype: torch.dtype, device: str) -> torch.Tensor:
         assert device == "cpu", (
             f"SharedHostKVTensorAllocator only supports CPU allocations; got {device!r}"
@@ -1071,9 +1067,6 @@ class SharedHostKVState:
         return state
 
     # -- helpers ------------------------------------------------------------
-
-    def is_shared_pool(self, pool: Any) -> bool:
-        return id(pool) in self._shared_pool_ids
 
     def _pages(self, host_indices: Optional[torch.Tensor]) -> Optional[np.ndarray]:
         if host_indices is None or host_indices.numel() == 0:
