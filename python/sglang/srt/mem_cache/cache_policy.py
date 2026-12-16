@@ -37,7 +37,7 @@ import logging
 import math
 import time
 from collections import defaultdict
-from typing import Any, Optional
+from typing import Any, NamedTuple, Optional
 
 import numpy as np
 
@@ -371,6 +371,16 @@ def stamp_cache_ts(recv_reqs) -> None:
             for sub in req.batch:
                 if sub.cache_ts is None:
                     sub.cache_ts = now
+
+
+class S2Cut(NamedTuple):
+    """A cut `CachePolicyRuntime.truncate_extend` proposes: the extend
+    length that ends the extend at ``position`` (of ``kind``). Nothing is
+    recorded or spent until the adder commits the request (`commit_cut`)."""
+
+    extend_len: int
+    position: int
+    kind: str
 
 
 class CachePolicyRuntime:
@@ -730,9 +740,11 @@ class CachePolicyRuntime:
 
     def _s4_budget_left(self) -> bool:
         """Whether the S4 bucket holds a state; refilled on the cache clock
-        (rank-identical), spent when an S4 position is picked (`_pick`) and
-        refunded when the pick publishes nothing, so the bucket never goes
-        below zero."""
+        (rank-identical), spent when an S4 position is picked (`_pick`: a
+        committed cut, a tracked position, a checkpoint at a position) and
+        refunded, with the pick forgotten, when it publishes nothing; so the
+        bucket never goes below zero and every spent state is either
+        published or given back once."""
         p = self.params
         if self._s4_clock is None:
             self._s4_clock, self._s4_tokens = self.clock, p.s4_burst
@@ -770,7 +782,8 @@ class CachePolicyRuntime:
     def _pick(self, req, b: int, kind: str) -> None:
         """Record position ``b`` for the request. A new S4 position spends
         its state from the bucket now (callers pick one only while the bucket
-        holds one), so several requests in one pass cannot overspend it."""
+        holds one and nothing was picked since they checked), so several
+        requests in one pass cannot overspend it."""
         picked = getattr(req, "policy_picked", None)
         if picked is None:
             picked = req.policy_picked = {}
@@ -779,18 +792,15 @@ class CachePolicyRuntime:
             self._s4_tokens -= 1.0
         picked[b] = kind
 
-    def _refund(self, kind: Optional[str]) -> None:
+    def _unpick(self, req, b: int) -> Optional[str]:
+        """Forget the pick at ``b``, refunding an S4 state; its kind, or None
+        when ``b`` was not picked (nothing to refund)."""
+        picked = getattr(req, "policy_picked", None)
+        kind = picked.pop(b, None) if picked else None
         if kind == "s":
             self._s4_budget_left()
             self._s4_tokens = min(self.params.s4_burst, self._s4_tokens + 1.0)
-
-    def cancel_cut(self, req, b: int) -> None:
-        """The adder took back a cut at ``b`` (`truncate_extend`) because the
-        request waits this pass: forget the pick (refunding an S4 state)."""
-        picked = getattr(req, "policy_picked", None)
-        kind = picked.pop(b, None) if picked else None
-        self._refund(kind)
-        req.policy_cut_kind = None
+        return kind
 
     def boundary_in_extend(
         self, req, prefix_len: int, track_seqlen: int, chunk: int
@@ -832,12 +842,15 @@ class CachePolicyRuntime:
 
     def truncate_extend(
         self, req, prefix_len: int, extend_len: int, aligns, busy: bool
-    ) -> Optional[int]:
-        """Voluntary truncation: the extend length that ends this final
-        extend at its first position (c, m, h or S4), or None. Refused
-        (counted once per request and reason) when another chunked request
-        exists or was made in this pass (only one unfinished chunked request
-        can be tracked) or when the cut would leave the grids."""
+    ) -> Optional[S2Cut]:
+        """Voluntary truncation: the cut that ends this final extend at its
+        first position (c, m, h or S4), or None. Refused (counted once per
+        request and reason) when another chunked request exists or was made
+        in this pass (only one unfinished chunked request can be tracked) or
+        when the cut would leave the grids. Records nothing: an admission
+        rejected after this, or a shape chosen again, leaves no pick and
+        spends no S4 state; the adder calls `commit_cut` once the request
+        runs with the cut."""
         if not self.boundary_truncate:
             return None
         cands = self._candidates(req, prefix_len, prefix_len + extend_len)
@@ -856,9 +869,15 @@ class CachePolicyRuntime:
                 req.policy_s2_skip = key
                 self.counters[key] += 1
             return None
-        self._pick(req, b, kind)
-        req.policy_cut_kind = kind
-        return cut
+        return S2Cut(cut, b, kind)
+
+    def commit_cut(self, req, cut: S2Cut) -> None:
+        """The adder committed a cut `truncate_extend` proposed: pick its
+        position (spending an S4 state) and count it. Between the proposal
+        and this call nothing else picks, so an S4 state the proposal saw is
+        still in the bucket."""
+        self._pick(req, cut.position, cut.kind)
+        self.counters[f"s2_truncations_{cut.kind}"] += 1
 
     def count(self, name: str, n: int = 1) -> None:
         if self.enabled:
@@ -866,25 +885,13 @@ class CachePolicyRuntime:
 
     def on_no_slot(self, req, checkpoint_len: int) -> None:
         """A picked position's checkpoint found no free state slot, so it
-        publishes nothing: count it and refund an S4 state."""
+        publishes nothing: count it, forget the pick and refund an S4 state.
+        A later checkpoint at the position picks (and spends) again through
+        `is_boundary`, so each spent state is refunded at most once."""
         if not self.enabled or not self.boundary_states:
             return
-        picked = getattr(req, "policy_picked", None)
-        kind = picked.get(checkpoint_len) if picked else None
-        if kind is None:
-            return
-        self.counters["s2_skipped_no_slot"] += 1
-        # Once per position, however often the slot is asked for.
-        refunded = getattr(req, "policy_refunded", None)
-        if refunded is None:
-            refunded = req.policy_refunded = set()
-        if checkpoint_len not in refunded:
-            refunded.add(checkpoint_len)
-            self._refund(kind)
-
-    def on_truncated(self, req) -> None:
-        """The adder committed a cut made by `truncate_extend`."""
-        self.counters[f"s2_truncations_{getattr(req, 'policy_cut_kind', '?')}"] += 1
+        if self._unpick(req, checkpoint_len) is not None:
+            self.counters["s2_skipped_no_slot"] += 1
 
     def on_checkpoint_insert(
         self, req, tree_cache, node_id, cache_len: int, existed: bool
@@ -901,7 +908,7 @@ class CachePolicyRuntime:
             return
         if existed:
             self.counters[f"s2_skipped_exists_{kind}"] += 1
-            self._refund(kind)
+            self._unpick(req, cache_len)
             return
         self.counters[f"s2_published_{kind}"] += 1
         if kind != "c":
