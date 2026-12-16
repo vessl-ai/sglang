@@ -44,9 +44,10 @@ is refused with the flag.
 
 The flag is for a prefill (or non-disaggregated) server only: a PD decode
 server is refused, since its retraction backup and host receive paths write
-host KV without the single-writer protocol. Attention DP is refused too: each
-attention-TP group would hold its own buffer, each charged against the whole
-host.
+host KV without the single-writer protocol. So is ``--enable-pd-role-switch``,
+which can turn a prefill server into a decode server at run time, after the
+start-up checks have passed. Attention DP is refused too: each attention-TP
+group would hold its own buffer, each charged against the whole host.
 
 Page placement (``SGLANG_HICACHE_SHARED_HOST_KV_PLACEMENT``). A shmem page lands
 on the NUMA node of the task that first touches it, unless an mbind policy is
@@ -267,6 +268,12 @@ def validate_shared_host_kv_server_args(
         problems.append(
             "--disaggregation-mode is 'decode'; the flag is for a prefill or "
             "non-disaggregated server only"
+        )
+    if getattr(cfg, "enable_pd_role_switch", False):
+        problems.append(
+            "--enable-pd-role-switch is set; the server may switch to decode at "
+            "run time, and the flag is for a prefill or non-disaggregated server "
+            "only"
         )
     if getattr(cfg, "hicache_host_memory_fraction", None) is not None:
         # Resolved to None by an explicit --hicache-ratio or --hicache-size.

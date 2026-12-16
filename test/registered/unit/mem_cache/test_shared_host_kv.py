@@ -1834,6 +1834,12 @@ class TestBudgetAndConditions(unittest.TestCase):
                     "server only",
                 ),
                 (
+                    "enable_pd_role_switch",
+                    True,
+                    "--enable-pd-role-switch is set; the server may switch to "
+                    "decode at run time",
+                ),
+                (
                     "hicache_host_memory_fraction",
                     0.8,
                     "auto-sizing is on .* pass --hicache-ratio or --hicache-size",
@@ -2432,6 +2438,30 @@ class TestServerArgResolution(unittest.TestCase):
         # The flag off resolves both as before.
         self.resolve(False, model="mha", hicache_ratio=3.0)
         self.resolve(False, hicache_ratio=3.0, nnodes=2)
+
+    def test_pd_role_switch_is_refused(self):
+        """A prefill server with --enable-pd-role-switch may become a decode
+        server at run time, whatever its retraction backup backend."""
+        prefill = {"hicache_ratio": 3.0, "disaggregation_mode": "prefill"}
+        self.resolve(True, **prefill)
+        for backup in (None, "cpu_tensor", "host_pool"):
+            fields = {**prefill, "enable_pd_role_switch": True}
+            if backup is not None:
+                fields["disaggregation_decode_retraction_backup"] = backup
+            with self.subTest(backup=backup):
+                with self.assertRaisesRegex(
+                    ValueError, "--enable-pd-role-switch is set"
+                ):
+                    self.resolve(True, **fields)
+                if backup == "host_pool":
+                    # Refused on a prefill server without the flag as well.
+                    with self.assertRaisesRegex(
+                        ValueError, "host_pool is only supported on a PD decode"
+                    ):
+                        self.resolve(False, **fields)
+                else:
+                    # The flag off resolves it as before.
+                    self.resolve(False, **fields)
 
 
 if __name__ == "__main__":
