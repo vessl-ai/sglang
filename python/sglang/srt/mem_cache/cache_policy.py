@@ -244,7 +244,8 @@ def agree_across_ranks(digest_hex: str, cpu_groups) -> bool:
             "off and SGLANG_MAMBA_KEEP_FORK_STATES and "
             "SGLANG_HICACHE_GUARD_LOADED_SPAN unset); every rank must read the "
             "same SGLANG_CACHE_POLICY*, SGLANG_MAMBA_KEEP_FORK_STATES and "
-            "SGLANG_HICACHE_GUARD_LOADED_SPAN env, files and tokenizer"
+            "SGLANG_HICACHE_GUARD_LOADED_SPAN env, files and tokenizer, and "
+            "load the same TreeCore module"
         )
     return True
 
@@ -464,6 +465,9 @@ class CachePolicyRuntime:
         self._s4_clock: Optional[float] = None
         self._last_pin_clock: Optional[float] = None
         self.last_pins: Optional[tuple] = None
+        # Why this rank's tree core could not take the S1/`p` rules
+        # (`_apply_rules`); None when it took them or none were asked for.
+        self.rules_error: Optional[str] = None
         self.dryrun_on = dryrun_on and stats_on
         self.params = (
             load_cache_policy_params(raw_params) if stats_on else CachePolicyParams()
@@ -500,6 +504,9 @@ class CachePolicyRuntime:
                 "role_tokens": list(self.role_tokens or ()),
                 "s2_grid": self.s2_grid,
                 "s2_chunk": self.s2_chunk,
+                # Whether the tree core took the S1/`p` rules: a fact of the
+                # module this rank loaded, not of its env (`_apply_rules`).
+                "tree_core_rules": self.rules_error is None,
                 **env_decision_switches(),
             },
         }
@@ -542,39 +549,29 @@ class CachePolicyRuntime:
         stays off (it offers `off_digest`: ``OFF_DIGEST`` unless a switch of
         `env_decision_switches` is set), so ranks that disagree on whether
         the policy is on, or on one of those switches, stop the server
-        instead of blocking in the collective or diverging later."""
+        instead of blocking in the collective or diverging later. S1 and the
+        `p` kind are handed to the tree core before the check
+        (`_apply_rules`); a core that cannot take them stops the server
+        instead of running without them."""
         on = self._prepare(tree_cache)
         # Before any decision: every rank must hold the same config (the
-        # resolved role tokens and checkpoint grid included), or be off.
+        # resolved role tokens and checkpoint grid, and whether the tree core
+        # took the rules, included), or be off.
         agreed = agree_across_ranks(
             self.decision_digest() if on else off_digest(), cpu_groups
         )
         if not on:
             return False
-        tree_core = self.tree_core
+        if self.rules_error is not None:
+            # The check passed, so every rank it covered failed here too and
+            # raises with this one: none runs without the rules it was given.
+            raise RuntimeError(
+                "SGLANG_CACHE_POLICY_STATE_PIN=1 or SGLANG_CACHE_POLICY_BOUNDARY_STATES "
+                "with p is set, but the tree core cannot apply these rules "
+                f"({self.rules_error}). Overlay the matching TreeCore module "
+                "or unset them."
+            )
         p = self.params
-        if self.state_pin or "p" in self.boundary_kinds:
-            try:
-                tree_core.set_policy_rules(
-                    self.state_pin,
-                    "p" in self.boundary_kinds,
-                    p.x_s,
-                    p.y_on,
-                    p.y_off,
-                    p.f_on,
-                    p.f_off,
-                    p.state_pin_slots,
-                    p.pin_cost_bonus,
-                )
-            except (AttributeError, NotImplementedError) as e:
-                # Every rank loads the same module, so every rank lands here.
-                logger.warning(
-                    "A stage-2 rule is on but the tree core lacks the rules (%s); "
-                    "S1 and S2 off. Overlay the matching TreeCore module.",
-                    e,
-                )
-                self.state_pin = False
-                self.boundary_kinds = self.boundary_kinds - {"p"}
         self.enabled = True
         from sglang.srt.mem_cache.cache_observer import get_cache_observer
 
@@ -624,7 +621,42 @@ class CachePolicyRuntime:
         self.page_size = max(1, int(getattr(tree_cache, "page_size", 1) or 1))
         if self.boundary_states:
             self._setup_boundaries(tree_cache)
+        # After _setup_boundaries, which can drop the `p` kind.
+        self._apply_rules(tree_core)
         return True
+
+    def _apply_rules(self, tree_core) -> None:
+        """Hand S1 and the `p` kind to the tree core (``set_policy_rules``)
+        before the agreement check. Whether the loaded TreeCore module has the
+        rules is a fact of this rank: each node loads its own module. So the
+        outcome goes into `decision_config` (``tree_core_rules``) instead of
+        turning the rules off on this rank alone: ranks whose modules differ
+        stop at the check, and when every rank failed, `attach` raises on
+        every rank. Any error is kept for the check, not raised here, where
+        it would leave the other ranks waiting in the collective."""
+        self.rules_error = None
+        if not (self.state_pin or "p" in self.boundary_kinds):
+            return
+        p = self.params
+        try:
+            tree_core.set_policy_rules(
+                self.state_pin,
+                "p" in self.boundary_kinds,
+                p.x_s,
+                p.y_on,
+                p.y_off,
+                p.f_on,
+                p.f_off,
+                p.state_pin_slots,
+                p.pin_cost_bonus,
+            )
+        except Exception as e:
+            self.rules_error = f"{type(e).__name__}: {e}"
+            logger.error(
+                "The tree core cannot apply the S1/p rules (%s); the startup "
+                "check stops the server",
+                self.rules_error,
+            )
 
     # ---- hooks (scheduler thread, every rank, same order) ----
 
