@@ -989,9 +989,10 @@ def owner_budget_check(nbytes: int) -> int:
     divided by the local rank count); returns the available bytes.
 
     No rank may fail before the rendezvous, or its peers would wait in the
-    broadcast until the gloo timeout, so every rank reports nothing for a
-    shared pool in ``host_memory_preflight`` and the owner charges here,
-    inside the rendezvous, where a refusal stops every rank together.
+    rendezvous's first collective (the all-gather) until the gloo timeout, so
+    every rank reports nothing for a shared pool in ``host_memory_preflight``
+    and the owner charges here, inside the rendezvous, where a refusal stops
+    every rank together.
     """
     from sglang.srt.mem_cache.host_memory import available_host_memory_bytes
     from sglang.srt.mem_cache.pool_host.base import HICACHE_HOST_MEMORY_RESERVE_BYTES
