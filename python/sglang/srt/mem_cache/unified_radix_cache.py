@@ -4409,6 +4409,12 @@ class UnifiedRadixCache(BasePrefixCache):
             return
 
         if finish_count is None:
+            # The shared host KV protocol updates its generation words at the
+            # count sync of _sync_hicache_ready_counts, which this one skips.
+            assert self._shared_host_kv() is None, (
+                "writing_check without finish_count bypasses the shared host KV "
+                "sync; pass the counts from _sync_hicache_ready_counts"
+            )
             # Every rank must enter the all_reduce below; ongoing_write_through can
             # diverge across ranks (e.g. write_backup returning 0 on a subset).
             finish_count = 0
@@ -4450,6 +4456,12 @@ class UnifiedRadixCache(BasePrefixCache):
         if cc is None:
             return
         if finish_count is None:
+            # Same as writing_check: this sync carries no allocation digest and
+            # checks no generation words.
+            assert self._shared_host_kv() is None, (
+                "loading_check without finish_count bypasses the shared host KV "
+                "sync; pass the counts from _sync_hicache_ready_counts"
+            )
             # Every rank must enter the all_reduce below; ongoing_load_back can
             # diverge across ranks.
             finish_count = 0

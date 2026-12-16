@@ -1348,6 +1348,19 @@ class TestSingleWriter(unittest.TestCase):
         state.on_ready_counts([], 0, [load], 1)
         self.assertEqual(state.torn_reads, 0)
 
+    def test_count_less_checks_refuse_the_shared_state(self):
+        """writing_check()/loading_check() without counts would pop acks past
+        the generation words and the allocation digest; shared mode never may."""
+        cache = _radix_stub(_controller([], _local_state(writer=True)))
+        with self.assertRaisesRegex(
+            AssertionError, "writing_check without finish_count"
+        ):
+            cache.writing_check()
+        with self.assertRaisesRegex(
+            AssertionError, "loading_check without finish_count"
+        ):
+            cache.loading_check()
+
     def test_reset_leaves_every_generation_even(self):
         state, cc = self._run_write(writer=True)
         self.assertEqual(state.gens[[2, 5]].tolist(), [1, 1])  # ack still pending
