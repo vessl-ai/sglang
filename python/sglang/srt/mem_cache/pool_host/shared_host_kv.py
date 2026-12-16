@@ -66,7 +66,7 @@ import os
 import platform
 import time
 from dataclasses import dataclass
-from typing import Any, Iterable, Optional, Sequence
+from typing import Any, Optional, Sequence
 
 import numpy as np
 import torch
@@ -545,27 +545,37 @@ def rendezvous_memfd(
     """Create (group rank 0) or attach (the others) one shared memfd mapping.
 
     Every rank of ``group`` must call this at the same point with the same
-    ``nbytes``, ``fingerprint`` and ``placement``. It issues one broadcast and
-    one all-reduce on the group's gloo group (``interleave`` adds an
-    all-gather before them, ``ranks`` a second all-reduce after the per-rank
-    prefault), so a failure on any rank fails all of them.
+    ``nbytes``, ``fingerprint`` and ``placement``. It issues one all-gather,
+    one broadcast and one all-reduce on the group's gloo group (``ranks``
+    adds a second all-reduce after the per-rank prefault), so a failure on
+    any rank fails all of them.
     """
     group = group or sharing_group()
-    placement = parse_placement(placement)
     label = pool_label or name
     alloc_bytes = max(math.ceil(nbytes / mmap.PAGESIZE), 1) * mmap.PAGESIZE
     local_error: Optional[BaseException] = None
     mapping: Optional[SharedMapping] = None
     payload: dict
+    # The first collective carries every rank's placement and the NUMA nodes
+    # of its CPU binding (its GPU's node), so the ranks agree on the placement
+    # before any step that depends on it, and interleave covers their union
+    # only (all online nodes would put pages on other GPUs' nodes).
+    gathered: list = [None] * group.world_size
+    torch.distributed.all_gather_object(
+        gathered,
+        (str(placement).strip().lower(), cpu_numa_nodes()),
+        group=group.cpu_group,
+    )
+    placements = [rank_placement for rank_placement, _ in gathered]
+    if any(rank_placement != placements[0] for rank_placement in placements):
+        raise SharedHostKVError(
+            f"shared host buffer {name!r}: the TP ranks disagree on "
+            f"{SHARED_HOST_KV_PLACEMENT_ENV} (per group rank: {placements})"
+        )
+    placement = parse_placement(placements[0])
     interleave_nodes: Optional[list[int]] = None
     if placement == PLACEMENT_INTERLEAVE:
-        # Each rank's CPU binding names its GPU's node; interleave over their
-        # union only (all online nodes would put pages on other GPUs' nodes).
-        gathered: list = [None] * group.world_size
-        torch.distributed.all_gather_object(
-            gathered, cpu_numa_nodes(), group=group.cpu_group
-        )
-        interleave_nodes = sorted({node for nodes in gathered for node in nodes})
+        interleave_nodes = sorted({node for _, nodes in gathered for node in nodes})
     if group.is_owner:
         fd = None
         try:
@@ -802,9 +812,8 @@ class SharedHostKVTensorAllocator(HostTensorAllocator):
     def __init__(self):
         super().__init__()
         self.group = sharing_group()
-        # Read by host_memory_preflight: the owner books the whole buffer
-        # against the host, the attaching ranks book nothing.
-        self.shared_host_kv_owner = self.group.is_owner
+        # Read once; rendezvous_memfd checks that every rank has the same value.
+        self.placement = envs.SGLANG_HICACHE_SHARED_HOST_KV_PLACEMENT.get()
         # Set by the pool before allocate(); it joins the layout fingerprint.
         self.layout_tag: tuple = ()
         self.mappings: list[SharedMapping] = []
@@ -812,7 +821,8 @@ class SharedHostKVTensorAllocator(HostTensorAllocator):
         self.budget_checks: list[tuple[int, int]] = []
 
     def _budget_check(self, nbytes: int) -> None:
-        self.budget_checks.append((nbytes, owner_budget_check(nbytes)))
+        charged = nbytes + shared_page_table_bytes(nbytes, self.group.world_size)
+        self.budget_checks.append((charged, owner_budget_check(charged)))
 
     @property
     def is_owner(self) -> bool:
@@ -834,7 +844,7 @@ class SharedHostKVTensorAllocator(HostTensorAllocator):
             fingerprint=fingerprint,
             name=f"sglang_shared_host_kv_{label}",
             group=self.group,
-            placement=shared_host_kv_placement(),
+            placement=self.placement,
             owner_precheck=self._budget_check,
             pool_label=label,
         )
@@ -860,22 +870,22 @@ def is_shared_host_pool(pool: Any) -> bool:
     return isinstance(getattr(pool, "allocator", None), SharedHostKVTensorAllocator)
 
 
-def shared_host_kv_preflight(mapping_lengths: Iterable[int], *, owner: bool):
-    """What ``host_memory_preflight`` reports for a shared pool: nothing.
-
-    No rank may fail before the rendezvous, or its peers would wait in the
-    broadcast until the gloo timeout. The owner charges the whole buffer once
-    against the host inside the rendezvous (``owner_budget_check``) and every
-    rank stops together when it does not fit; the other ranks charge 0.
-    """
-    from sglang.srt.mem_cache.pool_host.base import HostMemoryPreflight
-
-    return HostMemoryPreflight(0, 0)
+def shared_page_table_bytes(nbytes: int, world_size: int) -> int:
+    """Last-level page tables of ``world_size`` processes that each map all of
+    an ``nbytes`` buffer with base pages: 8 B per page per process (about 0.2%
+    of the buffer per rank with 4 KiB pages; less where huge pages map it)."""
+    return world_size * (nbytes // mmap.PAGESIZE) * 8
 
 
 def owner_budget_check(nbytes: int) -> int:
     """Charge the shared buffer once against the host's available memory (not
-    divided by the local rank count); returns the available bytes."""
+    divided by the local rank count); returns the available bytes.
+
+    No rank may fail before the rendezvous, or its peers would wait in the
+    broadcast until the gloo timeout, so every rank reports nothing for a
+    shared pool in ``host_memory_preflight`` and the owner charges here,
+    inside the rendezvous, where a refusal stops every rank together.
+    """
     from sglang.srt.mem_cache.host_memory import available_host_memory_bytes
     from sglang.srt.mem_cache.pool_host.base import HICACHE_HOST_MEMORY_RESERVE_BYTES
 
@@ -897,9 +907,10 @@ def owner_budget_check(nbytes: int) -> int:
 # Allocation digest
 # ---------------------------------------------------------------------------
 
-_OP_ALLOC = 0xA11C
-_OP_FREE = 0xF4EE
-_OP_CLEAR = 0xC1EA
+# Op tags that HostKVCache folds into its allocation digest.
+OP_ALLOC = 0xA11C
+OP_FREE = 0xF4EE
+OP_CLEAR = 0xC1EA
 
 
 def _mix64(x: int) -> int:

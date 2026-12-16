@@ -27,6 +27,7 @@ from sglang.srt.mem_cache.pool_host.common import (
     get_allocator_from_storage,
     make_kernel_ptr_table,
 )
+from sglang.srt.mem_cache.pool_host.shared_host_kv import is_shared_host_pool
 from sglang.srt.platforms import current_platform
 from sglang.srt.utils import is_cuda, is_hip, is_mps, is_npu, is_xpu
 
@@ -227,7 +228,7 @@ class DSAIndexerPoolHost(HostKVCache):
         return self._device_to_host_layer[layer_id]
 
     def init_kv_buffer(self):
-        if hasattr(self.allocator, "layout_tag"):
+        if is_shared_host_pool(self):
             # Shared host KV: the ranks compare this before mapping one buffer.
             self.allocator.layout_tag = (
                 "indexer",
