@@ -29,6 +29,7 @@ from sglang.srt.mem_cache.pool_host.shared_host_kv import (
     OP_FREE,
     SharedHostKVTensorAllocator,
     fold_alloc_digest,
+    host_pool_log_size,
 )
 from sglang.srt.mem_cache.storage.mmap.mmap_allocator import (
     HUGEPAGE_MODE_OFF,
@@ -522,25 +523,28 @@ class HostKVCache(abc.ABC):
                 f"size of the hierarchical cache."
             )
         else:
+            log_bytes, shared_note = host_pool_log_size(self, allocation_bytes)
             draft_layer_num = self.layer_num - self.target_layer_num
             if draft_layer_num > 0:
                 logger.info(
                     "Allocating %s hierarchical KV host pool: %d tokens, "
-                    "%.2f GB host memory, packed MTP KV layers: "
+                    "%.2f GB host memory%s, packed MTP KV layers: "
                     "target_layers=%d, draft_layers=%d, total_layers=%d.",
                     self.pool_label,
                     self.size,
-                    allocation_bytes / 1e9,
+                    log_bytes / 1e9,
+                    shared_note,
                     self.target_layer_num,
                     draft_layer_num,
                     self.layer_num,
                 )
             else:
                 logger.info(
-                    "Allocating %s hierarchical KV host pool: %d tokens, %.2f GB host memory.",
+                    "Allocating %s hierarchical KV host pool: %d tokens, %.2f GB host memory%s.",
                     self.pool_label,
                     self.size,
-                    allocation_bytes / 1e9,
+                    log_bytes / 1e9,
+                    shared_note,
                 )
 
         self.kv_buffer = self.init_kv_buffer()

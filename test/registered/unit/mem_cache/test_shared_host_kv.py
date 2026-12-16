@@ -481,6 +481,8 @@ def _t_real_pools(rank, world, group):
         mock.patch.object(
             dsa_module, "host_memory_preflight", side_effect=recording_preflight
         ),
+        _ListHandler(base.logger) as kv_logs,
+        _ListHandler(dsa_module.logger) as index_logs,
     ):
         kv_bytes = (tokens // PAGE + 1) * PAGE * MLA_WIDTH * 2 * 2
         # Enough for the KV and index-K buffers once, not for a quarter share
@@ -526,6 +528,9 @@ def _t_real_pools(rank, world, group):
         "kv_bytes": kv_bytes,
         "kv_budget": kv.allocator.budget_checks,
         "index_budget": index.allocator.budget_checks,
+        "alloc_logs": [
+            line for line in kv_logs.lines + index_logs.lines if "Allocating" in line
+        ],
     }
 
 
@@ -868,15 +873,15 @@ def _set_preferred_node(node):
 class _ListHandler:
     """Collects shk.logger records in a worker process."""
 
-    def __init__(self):
+    def __init__(self, logger=None):
         import logging
 
         self.lines = []
         handler = logging.Handler()
         handler.emit = lambda record: self.lines.append(record.getMessage())
         self.handler = handler
-        self.logger = shk.logger
-        self.level = shk.logger.level
+        self.logger = logger or shk.logger
+        self.level = self.logger.level
 
     def __enter__(self):
         import logging
@@ -1101,6 +1106,13 @@ class TestSharedBufferAcrossRanks(unittest.TestCase):
                 value["private_refused"], "per-rank pool was not held to its share"
             )
             self.assertEqual(value["registered"], 2)  # each rank pins its own mapping
+            # Every rank logs both shared pools as shared (their preflight is 0).
+            logs = value["alloc_logs"]
+            self.assertEqual(
+                [shk.SHARED_POOL_LOG_NOTE in line for line in logs],
+                [True, True],
+                logs,
+            )
 
 
 @_LINUX_ONLY
@@ -1492,6 +1504,20 @@ class TestBudgetAndConditions(unittest.TestCase):
                 shk.SharedHostKVError, "Not enough host memory"
             ):
                 allocator._budget_check(64 * GiB + mmap.PAGESIZE)
+
+    def test_allocation_log_reports_the_shared_buffer(self):
+        shared = SimpleNamespace(
+            allocator=object.__new__(shk.SharedHostKVTensorAllocator),
+            get_mapping_lengths=lambda: [3 * GiB, GiB],
+        )
+        self.assertEqual(
+            shk.host_pool_log_size(shared, 0), (4 * GiB, shk.SHARED_POOL_LOG_NOTE)
+        )
+        private = SimpleNamespace(
+            allocator=common.HostTensorAllocator(),
+            get_mapping_lengths=lambda: [3 * GiB],
+        )
+        self.assertEqual(shk.host_pool_log_size(private, 5 * GiB), (5 * GiB, ""))
 
     def test_stand_in_allocators_keep_the_per_rank_path(self):
         # A mock or another allocator that happens to answer any attribute

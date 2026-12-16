@@ -27,7 +27,10 @@ from sglang.srt.mem_cache.pool_host.common import (
     get_allocator_from_storage,
     make_kernel_ptr_table,
 )
-from sglang.srt.mem_cache.pool_host.shared_host_kv import is_shared_host_pool
+from sglang.srt.mem_cache.pool_host.shared_host_kv import (
+    host_pool_log_size,
+    is_shared_host_pool,
+)
 from sglang.srt.platforms import current_platform
 from sglang.srt.utils import is_cuda, is_hip, is_mps, is_npu, is_xpu
 
@@ -171,13 +174,15 @@ class DSAIndexerPoolHost(HostKVCache):
                 f"Requesting {allocation_bytes / 1e9:.2f} GB but only have "
                 f"{available_bytes / 1e9:.2f} GB free."
             )
+        log_bytes, shared_note = host_pool_log_size(self, allocation_bytes)
         draft_layer_num = self.layer_num - self.target_layer_num
         if draft_layer_num > 0:
             logger.info(
-                "Allocating %.2f GB host memory for DSA indexer (layout=%s), "
+                "Allocating %.2f GB host memory%s for DSA indexer (layout=%s), "
                 "packed MTP layers: "
                 "target_layers=%d, draft_layers=%d, total_layers=%d.",
-                allocation_bytes / 1e9,
+                log_bytes / 1e9,
+                shared_note,
                 self.layout,
                 self.target_layer_num,
                 draft_layer_num,
@@ -185,8 +190,9 @@ class DSAIndexerPoolHost(HostKVCache):
             )
         else:
             logger.info(
-                "Allocating %.2f GB host memory for DSA indexer (layout=%s).",
-                allocation_bytes / 1e9,
+                "Allocating %.2f GB host memory%s for DSA indexer (layout=%s).",
+                log_bytes / 1e9,
+                shared_note,
                 self.layout,
             )
         self.init_kv_buffer()

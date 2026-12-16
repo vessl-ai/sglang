@@ -896,6 +896,18 @@ def is_shared_host_pool(pool: Any) -> bool:
     return isinstance(getattr(pool, "allocator", None), SharedHostKVTensorAllocator)
 
 
+SHARED_POOL_LOG_NOTE = " (one buffer shared by the TP ranks, charged once by TP rank 0)"
+
+
+def host_pool_log_size(pool: Any, allocation_bytes: int) -> tuple[int, str]:
+    """(bytes, note) for a host pool's allocation log line. A shared pool's
+    preflight books 0 bytes on every rank, so its line reports the size of the
+    shared buffer instead and says that it is shared."""
+    if not is_shared_host_pool(pool):
+        return allocation_bytes, ""
+    return sum(pool.get_mapping_lengths()), SHARED_POOL_LOG_NOTE
+
+
 def shared_page_table_bytes(nbytes: int, world_size: int) -> int:
     """Last-level page tables of ``world_size`` processes that each map all of
     an ``nbytes`` buffer with base pages: 8 B per page per process (about 0.2%
