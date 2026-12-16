@@ -1005,14 +1005,18 @@ class Envs:
     # lock: the Mamba walks take pinned states, lowest value first, only when
     # nothing else is left) and back up each pinned GPU-only state to DRAM.
     # Thresholds in SGLANG_CACHE_POLICY (x_s, y_on/y_off, f_on/f_off,
-    # state_pin_slots, pin_period_s). Turns the statistics on. Off: unchanged.
+    # state_pin_slots, pin_period_s). Turns the statistics on. Needs a tree
+    # core that takes the rules; with one that cannot, the server stops at
+    # startup. Off: unchanged.
     SGLANG_CACHE_POLICY_STATE_PIN = EnvBool(False)
     # Stage 2, S2: boundary states, a comma list of kinds (w23 names):
     # c = cut a final extend at its branch point, so its state and the prompt
     # end are both published and the whole prompt is inserted; m = a state at
     # the newest message's start; h = a state at the end of the system part
     # (shared harness), both found by role tokens; p = keep S2/S4 states out
-    # of the per-path state cap. Empty: off, unchanged. Turns the stats on.
+    # of the per-path state cap (like S1, needs a tree core that takes the
+    # rules, or the server stops at startup). Empty: off, unchanged. Turns
+    # the stats on.
     SGLANG_CACHE_POLICY_BOUNDARY_STATES = EnvStr("")
     # S2/S4: a position inside a request's final extend may cut the extend
     # there (one more scheduling round for that request; at most one cut per
