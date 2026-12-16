@@ -844,6 +844,11 @@ class Envs:
     SGLANG_ENABLE_DISAGG_PREFILL_CONTINUOUS_INPUT_POLLING = EnvBool(False)
     # Opt-in: retire finished prefill KV transfers while a forward result is pending.
     SGLANG_DISAGG_PREFILL_POLL_TRANSFERS_WHILE_WAITING = EnvBool(False)
+    # Opt-in (INF-1217): take prefill requests and select the second in-flight forward
+    # shortly before the first one is expected to end instead of right after it starts.
+    SGLANG_HC_PREFILL_LATE_LAUNCH = EnvBool(False)
+    # Milliseconds before the expected end of the in-flight forward to select the next one.
+    SGLANG_HC_PREFILL_LATE_LAUNCH_LEAD_MS = EnvFloat(80.0)
     # Opt-in: drain HiCache L3 events while a prefill forward result is pending.
     SGLANG_DISAGG_PREFILL_POLL_HICACHE_WHILE_WAITING = EnvBool(False)
     # Override NVML Confidential Computing autodetection. None = autodetect.

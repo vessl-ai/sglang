@@ -44,6 +44,7 @@ from sglang.srt.disaggregation.common.staging_buffer import (
     staging_grid_tokens,
 )
 from sglang.srt.disaggregation.minimax import minimax_index_transfer_pages
+from sglang.srt.disaggregation.late_launch import PrefillLateLaunchPacer
 from sglang.srt.disaggregation.mode import FAKE_BOOTSTRAP_HOST, DisaggregationMode
 from sglang.srt.disaggregation.utils import (
     ABORT_REASON_PEER,
@@ -1095,6 +1096,31 @@ class SchedulerDisaggregationPrefillMixin:
             # bootstrap, transfer and cache workers reacquire the GIL.
             time.sleep(PREFILL_INPUT_POLL_INTERVAL_S)
 
+    def _make_late_launch_pacer(
+        self: Scheduler, polls_while_waiting: bool
+    ) -> Optional[PrefillLateLaunchPacer]:
+        if not envs.SGLANG_HC_PREFILL_LATE_LAUNCH.get():
+            return None
+        if (
+            self.enable_continuous_input_polling
+            or polls_while_waiting
+            or not torch.cuda.is_available()
+        ):
+            logger.warning(
+                "Prefill late launch needs the regular overlap loop on CUDA; "
+                "launching the second forward right after the first."
+            )
+            return None
+        lead_ms = envs.SGLANG_HC_PREFILL_LATE_LAUNCH_LEAD_MS.get()
+        logger.info("Prefill late launch enabled, lead %.0f ms", lead_ms)
+        return PrefillLateLaunchPacer(lead_s=lead_ms / 1000.0)
+
+    def _record_forward_stream_event(self: Scheduler) -> torch.cuda.Event:
+        event = torch.cuda.Event(enable_timing=True)
+        with self.forward_stream_ctx:
+            event.record()
+        return event
+
     @torch.no_grad()
     def event_loop_overlap_disagg_prefill(self: Scheduler) -> None:
         """Run intake while pending copies finish, keeping at most two forwards.
@@ -1110,6 +1136,9 @@ class SchedulerDisaggregationPrefillMixin:
         poll_transfers_while_waiting = self._is_transfer_wait_polling_enabled()
         poll_hicache_while_waiting = self._is_hicache_wait_polling_enabled()
         self.result_queue = deque()
+        late_launch = self._make_late_launch_pacer(
+            poll_transfers_while_waiting or poll_hicache_while_waiting
+        )
         batch_result_completion_status = torch.empty(1, dtype=torch.int32, device="cpu")
         # True when intake repeats while the oldest batch result is unfinished.
         waiting_for_batch_result = False
@@ -1123,6 +1152,14 @@ class SchedulerDisaggregationPrefillMixin:
             if self.gracefully_exit:
                 break
             self.increment_scheduler_iterations()
+
+            # The newest forward is selected late, so it takes the requests that
+            # arrive while the in-flight one runs. Only the sleep depends on timing;
+            # which ranks launch and what they run does not.
+            if late_launch is not None and len(self.result_queue) == 1:
+                copy_done = self.result_queue[0][1].copy_done
+                if copy_done is not None:
+                    late_launch.wait(copy_done.query)
 
             # A result wait takes new work only with continuous input polling.
             should_ingest_requests = (
@@ -1180,7 +1217,16 @@ class SchedulerDisaggregationPrefillMixin:
                 if batch:
                     if self.enable_staging:
                         self.maybe_prefetch_staging_for_batch(batch)
+                    if late_launch is not None:
+                        extend_tokens = batch.extend_num_tokens
+                        start_event = self._record_forward_stream_event()
                     batch_result = self.run_batch(batch)
+                    if late_launch is not None:
+                        late_launch.on_launch(
+                            extend_tokens,
+                            start_event,
+                            self._record_forward_stream_event(),
+                        )
                     if self._war_barrier_is_coarse():
                         # Defer a whole-forward barrier past result processing: it and
                         # the transfer queue mutate no request in this forward (a
@@ -1230,6 +1276,12 @@ class SchedulerDisaggregationPrefillMixin:
                         continue
                 # Process the oldest batch result.
                 oldest_batch, oldest_batch_result = self.result_queue.popleft()
+                if late_launch is not None:
+                    copy_done = oldest_batch_result.copy_done
+                    blocked = copy_done is not None and not copy_done.query()
+                    if copy_done is not None:
+                        copy_done.synchronize()
+                    late_launch.on_result(blocked)
                 self.process_batch_result(oldest_batch, oldest_batch_result)
             elif batch is None:
                 # When the server is idle, do self-check and re-init some states
