@@ -7,6 +7,7 @@ from typing import TYPE_CHECKING, Callable, Optional, Sequence
 
 import torch
 
+from sglang.srt.mem_cache.cache_policy import get_cache_policy
 from sglang.srt.mem_cache.base_prefix_cache import (
     DecLockRefParams,
     EvictParams,
@@ -1037,6 +1038,9 @@ class MambaComponent(TreeComponent):
         branching_seqlen = req.mamba_branching_seqlen
         if branching_seqlen is not None and checkpoint_len == branching_seqlen:
             return False
+        # S2 (INF-1099): a structural boundary state is published too.
+        if get_cache_policy().is_boundary(req, checkpoint_len):
+            return False
         return not (
             get_disagg().disaggregation_mode == "prefill"
             and token_ids_len >= len(req.origin_input_ids)
@@ -1120,6 +1124,8 @@ class MambaComponent(TreeComponent):
             elif self.cache.enable_mamba_extra_buffer:
                 new_slot = self._try_alloc_mamba_slot(req)
                 if new_slot is None:
+                    if get_cache_policy().is_boundary(req, cache_len):
+                        get_cache_policy().count("s2_skipped_no_slot")
                     return 0
                 storage, sub_pool = self._state()
                 mamba_value_donated = storage.donate_tracking_slot(

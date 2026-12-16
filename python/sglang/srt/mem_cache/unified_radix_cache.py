@@ -64,6 +64,7 @@ from sglang.srt.mem_cache.buffer_mode.storage_existence_cache import (
     default_belief_policy,
 )
 from sglang.srt.mem_cache.cache_observer import get_cache_observer
+from sglang.srt.mem_cache.cache_policy import get_cache_policy
 from sglang.srt.mem_cache.capacity import owner_rows_ready
 from sglang.srt.mem_cache.common import RetractionBackup
 from sglang.srt.mem_cache.hicache_storage import (
@@ -1981,6 +1982,12 @@ class UnifiedRadixCache(BasePrefixCache):
             get_cache_observer().on_fork_publish(
                 req, self, new_last_node, page_aligned_len
             )
+        if not is_finished:
+            # S2/S4 (INF-1099): count and mark a boundary or mid state this
+            # checkpoint published (no-op unless a rule is on).
+            get_cache_policy().on_checkpoint_insert(
+                req, self, new_last_node, page_aligned_len, bool(result.mamba_exist)
+            )
 
         # cleanup
         for comp in self._components_tuple:
@@ -2889,15 +2896,24 @@ class UnifiedRadixCache(BasePrefixCache):
         if spec is None:
             return
 
+        comp_xfers = spec.comp_xfers
+        if ComponentType.MAMBA in comp_xfers and get_cache_policy().skip_l3_state(
+            self.tree_core, node_id
+        ):
+            # INF-1099: an extra S2/S4 state stays in GPU/DRAM; the node's KV
+            # still goes to L3.
+            comp_xfers = {
+                ct: x for ct, x in comp_xfers.items() if ct != ComponentType.MAMBA
+            }
         kv_xfer = PoolTransfer(
             name=PoolName.KV,
             host_indices=spec.host_value,
             keys=spec.hash_value,
         )
         sidecar_xfers = self._build_sidecar_transfers(
-            CacheTransferPhase.BACKUP_STORAGE, kv_xfer, spec.comp_xfers
+            CacheTransferPhase.BACKUP_STORAGE, kv_xfer, comp_xfers
         )
-        aux_xfers = [x for xfers in spec.comp_xfers.values() for x in xfers]
+        aux_xfers = [x for xfers in comp_xfers.values() for x in xfers]
         aux_xfers.extend(sidecar_xfers)
 
         # Passed only when this shard publishes, keeping every other call shape.
