@@ -41,6 +41,12 @@ past the re-issue cap, so recomputed).
 On decode the line carries finish (stop/length/abort), output length and
 whether the output holds the tool-call token; join with prefill by ``room``.
 
+With SGLANG_CACHE_POLICY_STATS=1 (INF-1099 stage 1) the prefill req line has
+a ``reuse`` block (the admission's credit: anchor node, its depth, nodes
+credited, whether the prompt continued past it, fan-out, admission count,
+decayed count, and the gap since an earlier prompt ended there) and the
+summary has ``nodestats`` and ``policy`` blocks; see mem_cache/cache_policy.py.
+
 Host eviction (summary ``evict``): for every node whose host KV is freed,
 size (tokens), age (s since its pages reached DRAM), idle (s since their last
 DRAM -> GPU load or arrival) and host_loads (DRAM -> GPU loads), as log2
@@ -136,6 +142,9 @@ class CacheObserver:
         # rid -> its L3 prefetch outcome, until the request is released.
         self._pending_pf: "OrderedDict[str, dict]" = OrderedDict()
         self.prefetch_stats_fn = None
+        # Callables returning extra summary blocks (the cache policy's
+        # nodestats/policy blocks, INF-1099 stage 1).
+        self.summary_hooks: list = []
 
     # ---- setup ----
 
@@ -376,6 +385,8 @@ class CacheObserver:
             return
         adm = getattr(req, "obs_admit", None)
         tail = self.classify_tail(req.origin_input_ids)
+        # The cache policy's release hook reads it instead of classifying again.
+        req.obs_tail = tail
         if adm is not None:
             reused = adm["reused"]
             rec.update(
@@ -413,6 +424,11 @@ class CacheObserver:
                     0, (pf["l3_kv_pages"] - pf["l3_restorable_pages"]) * self.page_size
                 )
                 self.counters["l3_state_miss_tokens"] += rec["l3_state_miss"]
+        reuse = getattr(req, "policy_admission", None)
+        if reuse is not None:
+            from sglang.srt.mem_cache.cache_policy import CachePolicyRuntime
+
+            rec["reuse"] = CachePolicyRuntime.req_block(req)
         leaf = getattr(req, "last_node", None)
         rec["leaf"] = leaf
         rec["tail"] = tail
@@ -517,6 +533,13 @@ class CacheObserver:
                 rec["prefetch"] = dict(self.prefetch_stats_fn())
             except Exception:
                 pass
+        for hook in self.summary_hooks:
+            try:
+                rec.update(hook())
+            except Exception:
+                self.counters["obs_errors"] += 1
+                if self.counters["obs_errors"] == 1:
+                    logger.exception("CACHEOBS summary hook failed")
         self.emit(rec)
 
 
