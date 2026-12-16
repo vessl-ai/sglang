@@ -905,7 +905,9 @@ class UnifiedTreeCoreInterface(ABC):
         raise NotImplementedError
 
     def record_policy_release(self, node_id: NodeId, tail: int) -> bool:
-        """Stamp a finished request's prompt-end node (end time, tail class)."""
+        """Stamp the node a finished request's release insert ended on (end
+        time, tail class, `CLASS_PROMPT_END`); the end of the inserted span,
+        not the prompt end."""
         raise NotImplementedError
 
     def policy_stats_of(self, node_id: NodeId) -> Optional[tuple]:

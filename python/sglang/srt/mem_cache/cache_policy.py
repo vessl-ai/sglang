@@ -17,8 +17,13 @@ the statistics, i.e. the unified radix cache's Rust or Python tree core):
   first page not seen there before is a new continuation (PD prefill below
   checkpoint level 3 never inserts it, so the node remembers a few first-page
   hashes to tell a repeat from a new one).
-- release: a finished request stamps its prompt-end node with the cache clock
-  and its prompt-tail class.
+- release: a finished request stamps ``req.last_node`` after its release
+  insert with the cache clock and its prompt-tail class. That is the end of
+  the inserted span (prompt plus output, cut back to where every component
+  stores a state; with the Mamba extra buffer, the last tracked state, often
+  inside the output), not the prompt end; with nothing inserted, the node set
+  before. The class this stamps is named ``CLASS_PROMPT_END`` (``prompt_end``
+  in the output) for history.
 
 Output, with SGLANG_CACHE_OBS=1, on the observer's writer rank: a ``reuse``
 block on each prefill ``kind=req`` line and ``nodestats``/``policy`` blocks
@@ -250,7 +255,7 @@ def agree_across_ranks(digest_hex: str, cpu_groups) -> bool:
     return True
 
 
-# ---- prompt tail class (stored in the prompt-end node, u8) ----
+# ---- prompt tail class (stored in the node a release stamps, u8) ----
 
 _TAIL_ROLES = {None: 0, "user": 1, "observation": 2, "system": 3, "assistant": 4}
 _TAIL_NAMES = {v: k or "unknown" for k, v in _TAIL_ROLES.items()}
@@ -749,6 +754,11 @@ class CachePolicyRuntime:
         )
 
     def on_release(self, req) -> None:
+        """A finished request, after its release insert: stamp
+        ``req.last_node``, the end of the inserted span (or, with nothing
+        inserted, the node set before), with the clock and the prompt-tail
+        class (module docstring, "release"). Output only: the stamp feeds the
+        return gaps and the class counts, no decision."""
         if not self.enabled or not req.finished():
             return
         node = req.last_node
@@ -1142,6 +1152,7 @@ class CachePolicyRuntime:
             "nodes": nodes,
             "reused": with_reuse,
             "fanout": dict(zip(("0", "1", "2", "3-4", "5-8", "9+"), fanout_hist)),
+            # "prompt_end" = a release stamped the node (CLASS_PROMPT_END).
             "class": dict(zip(("unknown", "shared", "prompt_end", "other"), class_hist)),
             "decayed_log2": {str(b): n for b, n in decayed},
             "top": [

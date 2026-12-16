@@ -428,7 +428,10 @@ def release_kv_cache(req: Req, tree_cache: BasePrefixCache, *, checkpoint: bool)
         req, owned_kv_len, req.kv.kv_allocated_len, tree_cache
     )
     tree_cache.on_release(req, checkpointed=checkpoint)
-    # After the insert: req.last_node is the prompt-end node (INF-1099).
+    # INF-1099: req.last_node is now the node this release's insert ended on,
+    # the end of the inserted span (prompt plus output, cut back to where every
+    # component stores a state), not the prompt end; with nothing inserted, the
+    # node set before (at admission or by an earlier chunk's insert).
     get_cache_policy().on_release(req)
 
     kv_storage_of(
