@@ -192,6 +192,16 @@ def env_decision_switches() -> dict[str, bool]:
     }
 
 
+_L3_SKIPPED_PRUNE_MIN = 4096
+
+
+def _has_boundary_mark(tree_core, node_id) -> bool:
+    """Whether ``node_id`` is live and holds an extra S2/S4 state
+    (``PIN_BOUNDARY``)."""
+    flags = tree_core.policy_pin_flags(node_id)
+    return flags is not None and bool(flags & 2)  # PIN_BOUNDARY
+
+
 def off_digest() -> str:
     """The digest a rank whose policy stays off offers: `OFF_DIGEST` with
     every `env_decision_switches` switch unset (the default), else a digest
@@ -473,6 +483,9 @@ class CachePolicyRuntime:
         # Why this rank's tree core could not take the S1/`p` rules
         # (`_apply_rules`); None when it took them or none were asked for.
         self.rules_error: Optional[str] = None
+        # Nodes whose left-out L3 state was counted (`count_l3_skip`).
+        self._l3_skipped_nodes: set = set()
+        self._l3_skipped_prune_at = _L3_SKIPPED_PRUNE_MIN
         self.dryrun_on = dryrun_on and stats_on
         self.params = (
             load_cache_policy_params(raw_params) if stats_on else CachePolicyParams()
@@ -1025,11 +1038,28 @@ class CachePolicyRuntime:
         Its KV is written as before."""
         if not self.enabled or not self.boundary_states or self.extra_states_l3:
             return False
-        flags = tree_core.policy_pin_flags(node_id)
-        if flags is not None and flags & 2:  # PIN_BOUNDARY
-            self.counters["l3_state_skipped"] += 1
+        if _has_boundary_mark(tree_core, node_id):
+            self.count_l3_skip(tree_core, node_id)
             return True
         return False
+
+    def count_l3_skip(self, tree_core, node_id) -> None:
+        """Count ``l3_state_skipped`` once per node whose state is left out,
+        on every write path. Buffer mode asks again at each hit that queues
+        the node, because a state left out is never believed stored; the
+        cache-mode write and the linker ask once per write or offload of the
+        node. Output only. A node id is never reused; ids whose boundary mark
+        is gone (the state left the node) are dropped whenever the set
+        doubles, so it holds about the marked nodes."""
+        seen = self._l3_skipped_nodes
+        if node_id in seen:
+            return
+        if len(seen) >= self._l3_skipped_prune_at:
+            seen = {n for n in seen if _has_boundary_mark(tree_core, n)}
+            self._l3_skipped_nodes = seen
+            self._l3_skipped_prune_at = max(_L3_SKIPPED_PRUNE_MIN, 2 * len(seen))
+        seen.add(node_id)
+        self.counters["l3_state_skipped"] += 1
 
     def extra_state_pending(self, req, cache_len: int) -> bool:
         """Whether the running request's checkpoint at ``cache_len``, about
