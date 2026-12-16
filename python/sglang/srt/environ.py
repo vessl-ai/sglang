@@ -1045,7 +1045,7 @@ class Envs:
     # admission the base gets right changes.
     # Statistics-driven cache placement policy (INF-1099), stage 1: per-node
     # reuse statistics in the tree core (decayed admission count, gap EWMA,
-    # fan-out, prompt-end stamps), a cache clock stamped once on attention-TP
+    # fan-out, release stamps), a cache clock stamped once on attention-TP
     # rank 0, and with SGLANG_CACHE_OBS=1 a "nodestats"/"policy" block in the
     # CACHEOBS summary. Changes no cache decision. Off: no field is touched.
     SGLANG_CACHE_POLICY_STATS = EnvBool(False)

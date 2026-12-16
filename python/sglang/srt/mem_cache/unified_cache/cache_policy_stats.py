@@ -24,6 +24,8 @@ NAN = float("nan")
 
 CLASS_UNKNOWN = 0
 CLASS_SHARED_BOUNDARY = 1
+# A finished request's release stamped the node: the end of its inserted span
+# (prompt plus output), so usually past the prompt end. The name is historical.
 CLASS_PROMPT_END = 2
 CLASS_POLICY_BOUNDARY = 3
 

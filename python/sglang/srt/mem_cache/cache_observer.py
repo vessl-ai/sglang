@@ -80,7 +80,7 @@ so an idle server writes none.
 With SGLANG_CACHE_POLICY_STATS=1 (INF-1099 stage 1) the prefill req line has
 a ``reuse`` block (the admission's credit: anchor node, its depth, nodes
 credited, whether the prompt continued past it, fan-out, admission count,
-decayed count, and the gap since an earlier prompt ended there) and the
+decayed count, and the gap since an earlier release stamped it) and the
 summary has ``nodestats`` and ``policy`` blocks; see mem_cache/cache_policy.py.
 
 Host eviction (summary ``evict``): for every node whose host KV is freed,

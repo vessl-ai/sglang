@@ -19,7 +19,7 @@ use crate::unified_tree_core::UnifiedTreeCore;
 pub const CLASS_UNKNOWN: u8 = 0;
 /// `PolicyStats::class`: two or more distinct continuations were seen here.
 pub const CLASS_SHARED_BOUNDARY: u8 = 1;
-/// `PolicyStats::class`: a finished request's prompt ended here.
+/// `PolicyStats::class`: a release insert ended here (often past the prompt).
 pub const CLASS_PROMPT_END: u8 = 2;
 
 /// `PolicyStats::class`: an S2 boundary state was published here.
@@ -90,7 +90,7 @@ pub struct PolicyStats {
     pub pin_flags: u8,
     /// One of the `CLASS_*` constants.
     pub class: u8,
-    /// Tail class of the last finished request whose prompt ended here.
+    /// Tail class of the last finished request whose release stamped here.
     pub end_tail: u8,
     /// Cache-clock time that request was released; NaN = never.
     pub end_ts: f64,
@@ -154,7 +154,7 @@ pub struct AdmissionRecord {
     pub reuse_count: u32,
     /// The anchor's decayed count right after this credit.
     pub decayed: f64,
-    /// now - end_ts of the anchor when an earlier prompt ended there.
+    /// now - end_ts of the anchor when an earlier release stamped it.
     pub gap_since_end: Option<f64>,
     pub end_tail: u8,
     pub class: u8,
@@ -578,8 +578,8 @@ impl<K: ChildKeyType> UnifiedTreeCore<K> {
         })
     }
 
-    /// A finished request whose prompt ended at `node_id`: stamp the end time,
-    /// its tail class, and mark the node a prompt end.
+    /// A finished request whose release insert ended at `node_id` (often past
+    /// the prompt end): stamp the end time and tail class, `CLASS_PROMPT_END`.
     pub fn record_policy_release(&mut self, node_id: NodeId, tail: u8) -> bool {
         if !self.policy.enabled {
             return false;
