@@ -795,9 +795,13 @@ class CachePolicyRuntime:
         """Whether the S4 bucket holds a state; refilled on the cache clock
         (rank-identical), spent when an S4 position is picked (`_pick`: a
         committed cut, a tracked position, a checkpoint at a position) and
-        refunded, with the pick forgotten, when it publishes nothing; so the
-        bucket never goes below zero and every spent state is either
-        published or given back once."""
+        refunded once, with the pick forgotten, when its checkpoint publishes
+        nothing (no free state slot, `on_no_slot`; the state exists already,
+        `on_checkpoint_insert`). The bucket never goes below zero and never
+        over-spends. It can under-spend: a picked position whose request
+        ends (finishes, aborts) or moves on before the checkpoint at it is
+        taken is not refunded, since the finished insert does not report
+        which picks it published."""
         p = self.params
         if self._s4_clock is None:
             self._s4_clock, self._s4_tokens = self.clock, p.s4_burst
@@ -937,10 +941,12 @@ class CachePolicyRuntime:
             self.counters[name] += n
 
     def on_no_slot(self, req, checkpoint_len: int) -> None:
-        """A picked position's checkpoint found no free state slot, so it
-        publishes nothing: count it, forget the pick and refund an S4 state.
-        A later checkpoint at the position picks (and spends) again through
-        `is_boundary`, so each spent state is refunded at most once."""
+        """A picked position's checkpoint publishes nothing (no free state
+        slot, or no source slot for a host-only copy;
+        `MambaComponent._checkpoint_found_no_slot`): count it, forget the
+        pick and refund an S4 state. A later checkpoint at the position picks
+        (and spends) again through `is_boundary`, so each spent state is
+        refunded at most once."""
         if not self.enabled or not self.boundary_states:
             return
         if self._unpick(req, checkpoint_len) is not None:
