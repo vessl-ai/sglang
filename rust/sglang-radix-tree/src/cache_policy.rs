@@ -32,6 +32,21 @@ pub const PIN_STATE: u8 = 1;
 /// boundary.
 pub const PIN_BOUNDARY: u8 = 2;
 
+/// The node's S2/S4 state left both tiers: the mark said "this node's state
+/// is an extra state", so it goes with it (a later state landing here, such
+/// as a fork state, is an ordinary one: written to L3 and under the path
+/// cap). The class the mark replaced is restored from the fan-out.
+pub(crate) fn clear_boundary_mark(s: &mut PolicyStats) {
+    s.pin_flags &= !PIN_BOUNDARY;
+    if s.class == CLASS_POLICY_BOUNDARY {
+        s.class = if s.fanout_seen >= 2 {
+            CLASS_SHARED_BOUNDARY
+        } else {
+            CLASS_UNKNOWN
+        };
+    }
+}
+
 /// Distinct continuations remembered per node (`PolicyStats::fanout_hashes`).
 /// Past this many, a continuation whose hash was overwritten counts again;
 /// the rules read fan-out thresholds of 2 or 3, well inside the set.
@@ -715,14 +730,22 @@ impl<K: ChildKeyType> UnifiedTreeCore<K> {
         if device_tokens == 0 && host_tokens == 0 {
             return;
         }
-        if self.arena.node(node_id).policy.pin_flags & PIN_STATE != 0
-            && Some(component_type) == self.slot_of_family(Family::State)
-        {
+        let is_state = Some(component_type) == self.slot_of_family(Family::State);
+        if is_state && self.arena.node(node_id).policy.pin_flags & PIN_STATE != 0 {
             if device_tokens > 0 {
                 self.policy.counters.pin_evicted_device += 1;
             }
             if host_tokens > 0 {
                 self.policy.counters.pin_evicted_host += 1;
+            }
+        }
+        if is_state {
+            let node = self.arena.node(node_id);
+            if node.policy.pin_flags & PIN_BOUNDARY != 0
+                && !node.has_device_value(component_type)
+                && !node.has_host_value(component_type)
+            {
+                clear_boundary_mark(&mut self.arena.node_mut(node_id).policy);
             }
         }
         if !self.policy.export_evictions {
