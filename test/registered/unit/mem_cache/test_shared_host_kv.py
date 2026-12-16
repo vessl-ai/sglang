@@ -9,6 +9,7 @@ four processes.
 
 import contextlib
 import datetime
+import errno
 import mmap
 import os
 import queue as queue_module
@@ -787,6 +788,38 @@ def _t_placement_disagree(rank, world, group):
     return ("no error", "")
 
 
+class _NoMemPopulate(mmap.mmap):
+    """A mapping whose MADV_POPULATE_WRITE fails with ENOMEM (memory taken by
+    another consumer after the owner's budget check)."""
+
+    def madvise(self, option, *args):
+        if option == shk._MADV_POPULATE_WRITE:
+            raise OSError(errno.ENOMEM, os.strerror(errno.ENOMEM))
+        return super().madvise(option, *args)
+
+
+def _t_populate_error(rank, world, group, placement, bad_rank):
+    """MADV_POPULATE_WRITE fails with ENOMEM on one rank: no rank falls back
+    to faulting the pages another way; every rank stops at the rendezvous."""
+    patch = (
+        mock.patch.object(shk.mmap, "mmap", _NoMemPopulate)
+        if rank == bad_rank
+        else contextlib.nullcontext()
+    )
+    with patch:
+        try:
+            shk.rendezvous_memfd(
+                nbytes=world * shk.PLACEMENT_CHUNK_BYTES,
+                fingerprint=("enomem",),
+                name=f"t_enomem_{placement}",
+                group=group,
+                placement=placement,
+            )
+        except shk.SharedHostKVError as error:
+            return ("raised", str(error))
+    return ("no error", "")
+
+
 # --- NUMA placement helpers -------------------------------------------------
 
 CHUNK = shk.PLACEMENT_CHUNK_BYTES
@@ -981,6 +1014,8 @@ _WORLDS = {
         ("real_pools", _t_real_pools, ()),
         ("budget_refused", _t_budget_refused, ()),
         ("placement_disagree", _t_placement_disagree, ()),
+        ("populate_enomem_ranks", _t_populate_error, ("ranks", 2)),
+        ("populate_enomem_owner", _t_populate_error, ("owner", 0)),
     ],
     "sync": [
         ("digest_same", _t_digest_sync, (-1,)),
@@ -1070,6 +1105,22 @@ class TestSharedBufferAcrossRanks(unittest.TestCase):
                 "disagree on SGLANG_HICACHE_SHARED_HOST_KV_PLACEMENT", message
             )
             self.assertIn("['ranks', 'ranks', 'ranks', 'owner']", message)
+
+    def test_populate_error_stops_every_rank(self):
+        enomem = f"errno {errno.ENOMEM} (ENOMEM"
+        # ranks: rank 2 fails to prefault its own chunks.
+        values = _assert_all_ok(self, _scenario("populate_enomem_ranks"))
+        for rank, (outcome, message) in values.items():
+            self.assertEqual(outcome, "raised", f"rank {rank} did not stop")
+            if rank == 2:
+                self.assertIn(enomem, message)
+            else:
+                self.assertIn("another TP rank failed to create or attach", message)
+        # owner: rank 0 fails to populate the buffer; every rank reports its errno.
+        values = _assert_all_ok(self, _scenario("populate_enomem_owner"))
+        for rank, (outcome, message) in values.items():
+            self.assertEqual(outcome, "raised", f"rank {rank} did not stop")
+            self.assertIn(enomem, message, f"rank {rank}")
 
     def test_layout_mismatch_stops_every_rank(self):
         for mode, bad_rank in (("fingerprint", 2), ("size", 3), ("owner", 0)):
@@ -1878,6 +1929,30 @@ class TestPlacementUnits(unittest.TestCase):
         if pages is None:
             self.skipTest("no /proc/self/numa_maps")
         self.assertEqual(sum(pages.values()), 2 * CHUNK_PAGES)  # chunks 1 and 5 of 8
+
+    def test_populate_falls_back_only_when_unsupported(self):
+        class Failing(mmap.mmap):
+            code = errno.EINVAL
+
+            def madvise(self, *args):
+                raise OSError(self.code, os.strerror(self.code))
+
+        mm = Failing(-1, 4 * mmap.PAGESIZE)
+        self.assertFalse(shk._populate_write(mm))  # EINVAL: kernel < 5.14
+        for code in (errno.ENOMEM, errno.EFAULT, errno.EINTR):
+            with self.subTest(errno=errno.errorcode[code]):
+                Failing.code = code
+                with self.assertRaisesRegex(
+                    shk.SharedHostKVError, f"errno {code} \\({errno.errorcode[code]}"
+                ):
+                    shk.prefault_ranges(mm, [(0, mmap.PAGESIZE)])
+                with self.assertRaises(shk.SharedHostKVError):
+                    shk._populate(-1, mm, len(mm))
+        Failing.code = errno.EINVAL
+        mm = Failing(-1, 4 * mmap.PAGESIZE)
+        populated = shk._populate(-1, mm, len(mm))  # MAP_POPULATE fallback
+        self.assertIsNot(populated, mm)
+        self.assertTrue(mm.closed)
 
     def test_prefault_falls_back_to_writing_zeros(self):
         class NoPopulate(mmap.mmap):

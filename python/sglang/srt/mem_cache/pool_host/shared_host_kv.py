@@ -60,6 +60,7 @@ from __future__ import annotations
 
 import ctypes
 import ctypes.util
+import errno
 import itertools
 import logging
 import math
@@ -410,6 +411,36 @@ def own_chunk_ranges(
     ]
 
 
+def _populate_write(
+    mm: mmap.mmap, offset: int = 0, length: Optional[int] = None
+) -> bool:
+    """MADV_POPULATE_WRITE ``length`` bytes of ``mm`` from ``offset`` (default:
+    the whole mapping). False when the kernel does not support it (EINVAL,
+    kernels < 5.14) or this Python's mmap has no madvise; the caller then
+    faults the pages another way.
+
+    Any other error (ENOMEM, EFAULT, EINTR, EHWPOISON, ...) is raised, and
+    the rendezvous stops every rank on it: the other ways cannot report it
+    (an mmap with MAP_POPULATE succeeds without the pages it could not fault
+    in, and a memset has no error to return).
+    """
+    try:
+        if length is None:
+            mm.madvise(_MADV_POPULATE_WRITE)
+        else:
+            mm.madvise(_MADV_POPULATE_WRITE, offset, length)
+        return True
+    except AttributeError:
+        return False
+    except OSError as error:
+        if error.errno == errno.EINVAL:
+            return False
+        raise SharedHostKVError(
+            f"MADV_POPULATE_WRITE failed with errno {error.errno} "
+            f"({errno.errorcode.get(error.errno, '?')}: {error.strerror})"
+        ) from error
+
+
 def prefault_ranges(mm: mmap.mmap, ranges: Sequence[tuple[int, int]]) -> None:
     """Write-fault the pages of ``ranges`` in this thread.
 
@@ -421,12 +452,10 @@ def prefault_ranges(mm: mmap.mmap, ranges: Sequence[tuple[int, int]]) -> None:
     base_address = None
     for offset, length in ranges:
         if use_madvise:
-            try:
-                mm.madvise(_MADV_POPULATE_WRITE, offset, length)
+            if _populate_write(mm, offset, length):
                 continue
-            except (OSError, ValueError, AttributeError):
-                # Kernels without MADV_POPULATE_WRITE (< 5.14): write zeros.
-                use_madvise = False
+            # Kernels without MADV_POPULATE_WRITE (< 5.14): write zeros.
+            use_madvise = False
         if base_address is None:
             base_address = _mm_address(mm)
         ctypes.memset(base_address + offset, 0, length)
@@ -525,11 +554,8 @@ def _populate(fd: int, mm: mmap.mmap, nbytes: int) -> mmap.mmap:
     allocates it (on this thread's node); where it exists (another rank faulted
     it) this only fills this process's page tables.
     """
-    try:
-        mm.madvise(_MADV_POPULATE_WRITE)
+    if _populate_write(mm):
         return mm
-    except (OSError, ValueError, AttributeError):
-        pass
     # Kernels without MADV_POPULATE_WRITE (< 5.14): map again with MAP_POPULATE.
     # The shmem object keeps any mbind policy set on the first mapping.
     populated = mmap.mmap(
