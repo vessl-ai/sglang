@@ -83,8 +83,10 @@ PLACEMENT_RANKS = "ranks"
 PLACEMENT_OWNER = "owner"
 PLACEMENT_INTERLEAVE = "interleave"
 PLACEMENTS = (PLACEMENT_RANKS, PLACEMENT_OWNER, PLACEMENT_INTERLEAVE)
-# The unit of the per-rank prefault; also the shmem huge page size, so a
-# transparent huge page never straddles two ranks' chunks.
+# The unit of the per-rank first touch. 2 MiB is the PMD size with 4 KiB base
+# pages (x86-64), so where shmem THP is on there (shmem_enabled is "never" by
+# default) a huge page does not straddle two ranks' chunks; with 64 KiB base
+# pages (some aarch64 kernels) the PMD size is 512 MiB and it may.
 PLACEMENT_CHUNK_BYTES = 2 << 20
 # Storage backends whose L3 reads are proven safe with a shared host buffer.
 SHARED_HOST_KV_STORAGE_BACKENDS = ("file",)
@@ -934,7 +936,9 @@ def fold_alloc_digest(state: int, op: int, indices: Optional[torch.Tensor]) -> i
 
 
 def combine_digest(base: int, alloc_digest: int) -> int:
-    """A non-negative 62-bit value equal on all ranks iff both inputs are."""
+    """A non-negative 62-bit value: equal on all ranks when both inputs are,
+    and different with high probability when either differs (a hash: it can
+    collide, and the top two bits of ``base`` are dropped)."""
     return ((base & _MASK62) * 0x9E3779B97F4A7C15 ^ alloc_digest) & _MASK62
 
 

@@ -2941,7 +2941,11 @@ class UnifiedRadixCache(BasePrefixCache):
         insertion order). The admission polls retire per request, so a rank
         that left the loop earlier than its peers (#30760) is caught here, in
         the same tick on every rank, instead of hanging in a vote of a
-        different length. Fits int64: 42-bit digest * 1000003 + crc32."""
+        different length. Fits int64: 42-bit digest * 1000003 + crc32.
+
+        With SGLANG_HICACHE_SHARED_HOST_KV it also covers the host KV
+        allocator's alloc/free order (``SharedHostKVState.combine_digest``),
+        and the value is a non-negative 62-bit hash of both."""
         digest = self.tree_core.write_back_duplicate_reclaim_digest
         if (
             self.enable_storage
@@ -4410,11 +4414,6 @@ class UnifiedRadixCache(BasePrefixCache):
             finish_count = 0
             if self.pp_rank == 0:
                 finish_count = self._count_ready_acks(cc.ack_write_queue)
-                shared_host_kv = self._shared_host_kv()
-                if shared_host_kv is not None:
-                    shared_host_kv.on_ready_counts(
-                        cc.ack_write_queue, finish_count, (), 0
-                    )
             finish_count_tensor = torch.tensor(
                 finish_count, dtype=torch.int, device="cpu"
             )
@@ -4456,11 +4455,6 @@ class UnifiedRadixCache(BasePrefixCache):
             finish_count = 0
             if self.pp_rank == 0:
                 finish_count = self._count_ready_acks(cc.ack_load_queue)
-                shared_host_kv = self._shared_host_kv()
-                if shared_host_kv is not None:
-                    shared_host_kv.on_ready_counts(
-                        (), 0, cc.ack_load_queue, finish_count
-                    )
             # Piggybacked TP check: [digest, -digest] MIN-reduces to [min, -max],
             # equal iff reclaim victim order matched on every rank.
             digest = self.tree_core.write_back_duplicate_reclaim_digest
