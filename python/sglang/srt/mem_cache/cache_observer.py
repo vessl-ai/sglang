@@ -49,6 +49,23 @@ Per request (``kind=req``):
   tail            prompt tail: role of the last message (observation = a
                   tool result, user, ...) and whether the assistant message
                   before it called a tool
+  fork            requests with a branch only: at the last match before
+                  admission, whether the node the KV walk ended on (anchor)
+                  held a GPU state (dev) or a DRAM-only state (host), and
+                  whether that node ends at the branch depth (at_branch)
+  branch_tracked  the branch depth an extend tracked instead of its own
+                  checkpoint (`branch_checkpoint`), if any
+  fork_pub        a request that tracked its branch: the node its insert put
+                  the branch state on, its depth, and whether that state has
+                  a GPU copy (dev) and a DRAM copy (host) right after the
+                  insert; dev without host means the insert skipped the
+                  incremental backup (the node's write-through was pending)
+                  and the state will not reach L3 unless
+                  SGLANG_MAMBA_KEEP_FORK_STATES backs it up at the ack
+Summary counters added by INF-1099 N1/N2: late_state_backup (fork states
+backed up at a write-through ack), loaded_span_requery (L3-loaded spans looked
+up again after their host nodes were evicted), loaded_span_lost (the same,
+past the re-issue cap, so recomputed).
 On decode the line carries finish (stop/length/abort), output length and
 whether the output holds the tool-call token; join with prefill by ``room``.
 tail and tool_call read GLM chat tokens (<|user|>, <|observation|>,
@@ -319,13 +336,67 @@ class CacheObserver:
     # ---- request hooks ----
 
     @_never_raises
-    def on_match(self, req, match_result) -> None:
+    def count(self, name: str, n: int = 1) -> None:
+        if not self.enabled:
+            return
+        self.counters[name] += n
+
+    @_never_raises
+    def on_match(self, req, match_result, tree_cache=None) -> None:
         if not self.enabled:
             return
         req.obs_kv_tree = int(match_result.full_kv_hit_length)
         req.obs_validated = int(
             match_result.device_prefix_len + match_result.host_hit_length
         )
+        branch = match_result.mamba_branching_seqlen
+        anchor = match_result.last_visited_node_id
+        if branch is None or anchor is None or tree_cache is None:
+            req.obs_fork = None
+            return
+        from sglang.srt.mem_cache.unified_cache.component_type import ComponentType
+
+        tree_core = tree_cache.tree_core
+        mamba = ComponentType.MAMBA
+        req.obs_fork = {
+            "dev": tree_core.get_component_device_value(anchor, mamba) is not None,
+            "host": bool(tree_core.component_has_host_value_only(anchor, mamba)),
+            "at_branch": int(match_result.full_kv_hit_length) == int(branch),
+        }
+
+    @_never_raises
+    def on_branch_track(self, req, branch: int) -> None:
+        if not self.enabled:
+            return
+        req.obs_branch_tracked = int(branch)
+
+    @_never_raises
+    def on_fork_publish(self, req, tree_cache, node_id, depth: int) -> None:
+        """After a branch-tracking request's insert: where its branch state
+        went and whether it has a DRAM copy."""
+        if not self.enabled or getattr(req, "obs_branch_tracked", None) is None:
+            return
+        from sglang.srt.mem_cache.unified_cache.component_type import ComponentType
+
+        tree_core = tree_cache.tree_core
+        mamba = ComponentType.MAMBA
+        dev = tree_core.get_component_device_value(node_id, mamba) is not None
+        if dev:
+            # The backup spec carries a Mamba transfer only while the state has
+            # no host copy.
+            _, comp_xfers = tree_core.build_backup_spec(node_id)
+            host = mamba not in comp_xfers
+        else:
+            host = bool(tree_core.component_has_host_value_only(node_id, mamba))
+        req.obs_fork_pub = {
+            "node": node_id,
+            "depth": int(depth),
+            "dev": dev,
+            "host": host,
+        }
+        self.counters["fork_pub"] += 1
+        if dev and not host:
+            self.counters["fork_pub_without_host"] += 1
 
     @_never_raises
     def on_admit(self, req) -> None:
@@ -354,6 +425,7 @@ class CacheObserver:
             "branch": req.mamba_branching_seqlen,
             "prompt_key": keys[-1] if keys else None,
             "pf": self._pending_pf.get(req.rid),
+            "fork": getattr(req, "obs_fork", None),
             "prev": (
                 None
                 if prev is None
@@ -438,6 +510,14 @@ class CacheObserver:
                     "readmitted": bool(getattr(req, "retracted_stain", False)),
                 }
             )
+            if adm.get("fork") is not None:
+                rec["fork"] = adm["fork"]
+            tracked = getattr(req, "obs_branch_tracked", None)
+            if tracked is not None:
+                rec["branch_tracked"] = tracked
+            fork_pub = getattr(req, "obs_fork_pub", None)
+            if fork_pub is not None:
+                rec["fork_pub"] = fork_pub
             self.counters["input_tokens"] += adm["input"]
             self.counters["state_miss_tokens"] += rec["state_miss"]
             self.counters["loadback_miss_tokens"] += rec["loadback_miss"]

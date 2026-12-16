@@ -576,6 +576,9 @@ class Req(ReqDllmMixin):
         # Device/host prefix used to plan the latest L3 lookup. Admission uses
         # it to detect newly exposed storage demand after queue-time eviction.
         self.storage_prefetch_last_match_len: Optional[int] = None
+        # End of the L3-loaded span when SGLANG_HICACHE_GUARD_LOADED_SPAN raised
+        # the lookup match above to it; read once by the admission shrink check.
+        self.storage_prefetch_guarded_end: Optional[int] = None
         # Logical-page KV sharding: rotation base of the chain this request
         # extends (owner of position-page P is (base + P) % shard_size).
         # Refreshed at every sharded alloc — read through last_node, or drawn
@@ -1166,7 +1169,7 @@ class Req(ReqDllmMixin):
                 max_prefix_len=key_limit,
             )
             self.mamba_branching_seqlen = match_result.mamba_branching_seqlen
-            get_cache_observer().on_match(self, match_result)
+            get_cache_observer().on_match(self, match_result, tree_cache)
             if match_result.cache_protected_len is None:
                 self.kv.protect_prefix(self.prefix_len)
 

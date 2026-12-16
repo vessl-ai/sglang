@@ -370,6 +370,7 @@ from sglang.srt.managers.utils import (
 )
 from sglang.srt.mem_cache import kv_cache_builder
 from sglang.srt.mem_cache.allocator.page_interleave import page_interleave_shard_size
+from sglang.srt.mem_cache.cache_observer import get_cache_observer
 from sglang.srt.mem_cache.capacity import shares_memory
 from sglang.srt.mem_cache.common import checkpoint_kv_cache, storage_prefetch_end
 from sglang.srt.mem_cache.events import KvEventLoraNames
@@ -526,6 +527,20 @@ def _accumulate_decode_moment(
 
 _is_npu = is_npu()
 _is_hip = is_hip()
+
+
+def guard_loaded_span(req: Req, loaded_tokens: int, loaded_start: int) -> None:
+    """SGLANG_HICACHE_GUARD_LOADED_SPAN: make the admission shrink check
+    (`_prefetch_after_device_hit_loss`) compare with the end of the L3-loaded
+    span, not with the match length before the L3 read, so a loaded span whose
+    host nodes are evicted before admission is looked up in L3 again instead
+    of being recomputed. Both values are rank-agreed."""
+    if loaded_tokens <= 0 or not envs.SGLANG_HICACHE_GUARD_LOADED_SPAN.get():
+        return
+    loaded_end = loaded_start + loaded_tokens
+    if loaded_end > (req.storage_prefetch_last_match_len or 0):
+        req.storage_prefetch_last_match_len = loaded_end
+        req.storage_prefetch_guarded_end = loaded_end
 
 
 class Scheduler(
@@ -4168,15 +4183,23 @@ class Scheduler(
         ):
             return False
         current_match_len = req.prefix_len + req.host_hit_length
+        guarded_end = req.storage_prefetch_guarded_end
+        req.storage_prefetch_guarded_end = None
         if current_match_len >= previous_match_len:
             return False
+        # The lost part of an L3-loaded span (SGLANG_HICACHE_GUARD_LOADED_SPAN).
+        lost_loaded = guarded_end == previous_match_len
         if (
             req.storage_prefetch_retry_attempts
             >= get_memory().hicache_storage_prefetch_retry_max_attempts
         ):
             # Past the re-issue cap the shorter live match is admitted as is.
             req.storage_prefetch_last_match_len = current_match_len
+            if lost_loaded:
+                get_cache_observer().count("loaded_span_lost")
             return False
+        if lost_loaded:
+            get_cache_observer().count("loaded_span_requery")
         logger.warning(
             "HiCache device prefix shrank before admission req=%s "
             "lookup_match=%d current_match=%d; reissuing storage lookup",
@@ -5166,6 +5189,7 @@ class Scheduler(
                 loaded_tokens, loaded_start = self.tree_cache.pop_prefetch_loaded_span(
                     req.cache_request_handle
                 )
+                guard_loaded_span(req, loaded_tokens, loaded_start)
                 if loaded_tokens > 0:
                     req.storage_hit_length = loaded_tokens
                     req.storage_hit_start = loaded_start

@@ -1195,6 +1195,7 @@ class ScheduleBatch(ScheduleBatchDisaggregationDecodeMixin):
                 cache_chunk_size,
             )
             if branch is not None:
+                get_cache_observer().on_branch_track(req, branch)
                 # We want to track mamba_track_seqlen_aligned, and it's not the last position,
                 # so we need to add 1 to the seqlen to retrieve the correct mamba state from h.
                 # See _force_track_h() for more details.
