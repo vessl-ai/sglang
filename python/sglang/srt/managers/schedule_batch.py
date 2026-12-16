@@ -125,6 +125,7 @@ from sglang.srt.mem_cache.base_prefix_cache import (
     TreeLock,
 )
 from sglang.srt.mem_cache.cache_observer import get_cache_observer
+from sglang.srt.mem_cache.cache_policy import get_cache_policy
 from sglang.srt.mem_cache.capacity import capacity_decision
 from sglang.srt.mem_cache.common import (
     RetractionBackup,
@@ -685,6 +686,12 @@ class Req(ReqDllmMixin):
         # End of the L3-loaded span when SGLANG_HICACHE_GUARD_LOADED_SPAN raised
         # the lookup match above to it; read once by the admission shrink check.
         self.storage_prefetch_guarded_end: Optional[int] = None
+        # Cache-policy statistics (INF-1099): the node the last match's KV walk
+        # ended on, whether this request's admission was credited (once, even
+        # across retraction), and that credit for the observer.
+        self.policy_match: Optional[int] = None
+        self.policy_admitted = False
+        self.policy_admission: Optional[tuple] = None
         # Logical-page KV sharding: rotation base of the chain this request
         # extends (owner of position-page P is (base + P) % shard_size).
         # Refreshed at every sharded alloc — read through last_node, or drawn
@@ -1226,6 +1233,7 @@ class Req(ReqDllmMixin):
             )
             self.mamba_branching_seqlen = match_result.mamba_branching_seqlen
             get_cache_observer().on_match(self, match_result, tree_cache)
+            get_cache_policy().on_match(self, match_result)
             if match_result.cache_protected_len is None:
                 self.kv.protect_prefix(self.prefix_len)
 

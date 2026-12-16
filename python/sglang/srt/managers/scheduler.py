@@ -351,6 +351,7 @@ from sglang.srt.managers.utils import (
 from sglang.srt.mem_cache import kv_cache_builder
 from sglang.srt.mem_cache.allocator.page_interleave import page_interleave_shard_size
 from sglang.srt.mem_cache.cache_observer import get_cache_observer
+from sglang.srt.mem_cache.cache_policy import get_cache_policy
 from sglang.srt.mem_cache.capacity import shares_memory
 from sglang.srt.mem_cache.common import checkpoint_kv_cache, storage_prefetch_end
 from sglang.srt.mem_cache.events import KvEventLoraNames
@@ -699,6 +700,8 @@ class Scheduler(
         )
         self.disable_radix_cache = result.disable_radix_cache
         self.tree_cache = result.tree_cache
+        # INF-1099 stage 1: node reuse statistics; no behaviour change.
+        get_cache_policy().attach(self.tree_cache)
         if self.enable_hierarchical_cache:
             cache_controller = self.tree_cache.cache_controller
             if cache_controller is not None:
@@ -3391,6 +3394,9 @@ class Scheduler(
         # request, session request, or session-not-found abort all read
         # sampling_params off this same recv_req).
         apply_repetition_detection_gate(self.server_args, recv_req.sampling_params)
+        # Advance the cache-policy clock from the rank-0 stamp (same order on
+        # every rank).
+        get_cache_policy().on_intake(recv_req)
 
         # Route: normal request / session request / session-not-found
         session_id = (

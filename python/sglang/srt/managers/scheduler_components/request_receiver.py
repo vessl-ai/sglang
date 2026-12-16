@@ -29,6 +29,7 @@ from sglang.srt.managers.io_struct import (
     TokenizedGenerateReqInput,
     sock_recv,
 )
+from sglang.srt.mem_cache.cache_policy import stamp_cache_ts
 from sglang.srt.managers.mm_utils import (
     discard_shm_features,
     has_shm_features,
@@ -121,6 +122,8 @@ class SchedulerRequestReceiver:
 
     def _recv_and_broadcast(self, local_reqs: Optional[List[AbortReq]]) -> List:
         recv_reqs = self._pull_raw_reqs()
+        # Rank-identical cache-policy clock: stamp once here, before broadcast.
+        stamp_cache_ts(recv_reqs)
 
         if self.input_blocker is not None:
             recv_reqs = self.input_blocker.handle(recv_reqs)

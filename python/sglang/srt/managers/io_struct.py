@@ -1317,6 +1317,11 @@ class TokenizedGenerateReqInput(BaseReq, kw_only=True):
     # scheduler (encoder disaggregation). A defaulted tail field, so older
     # IPC senders decode as None.
     mm_routing_labels: Optional[Dict[str, List[str]]] = None
+    # Cache-policy clock stamp (time.monotonic() on attention-TP rank 0, set
+    # just before the request is broadcast to the other ranks, INF-1099), so
+    # every rank reads the same value. A defaulted tail field: None unless
+    # SGLANG_CACHE_POLICY_STATS=1.
+    cache_ts: Optional[float] = None
 
     def wrap_pickle_fields(self):
         self.mm_inputs = wrap_object_fields_as_pickle(self.mm_inputs)

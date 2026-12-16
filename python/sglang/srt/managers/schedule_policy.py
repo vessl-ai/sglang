@@ -66,6 +66,7 @@ from sglang.srt.mem_cache.base_prefix_cache import (
     MatchPrefixParams,
     zero_match_result,
 )
+from sglang.srt.mem_cache.cache_policy import get_cache_policy
 from sglang.srt.mem_cache.capacity import capacity_decision, create_prefill_budget
 from sglang.srt.mem_cache.common import match_kv_cache, touch_waiting_prefix
 from sglang.srt.mem_cache.radix_cache import RadixCache, RadixKey, TreeNode
@@ -2224,6 +2225,8 @@ class PrefillAdder:
         req.extend_end = admission.prefix_len + admission.extend_len
         req.lock = self.tree_cache.lock(req.last_node)
         self.can_run_list.append(req)
+        # The reuse event of the cache-policy statistics, once per request.
+        get_cache_policy().on_admit(req)
         if admission.is_chunked:
             self.new_chunked_req = req
         self._update_prefill_budget(
