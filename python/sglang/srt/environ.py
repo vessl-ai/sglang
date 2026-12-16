@@ -1009,8 +1009,9 @@ class Envs:
     SGLANG_CACHE_POLICY_BOUNDARY_STATES = EnvStr("")
     # S2/S4: a position inside a request's final extend may cut the extend
     # there (one more scheduling round for that request; at most one cut per
-    # pass and never beside another chunked request). 0: positions are taken
-    # only where an extend already crosses them.
+    # pass and never beside another chunked request; needs chunked prefill,
+    # without which nothing is cut). 0: positions are taken only where an
+    # extend already crosses them.
     SGLANG_CACHE_POLICY_BOUNDARY_TRUNCATE = EnvBool(True)
     # S2 role tokens: comma-separated ids, the user role token first; empty =
     # the GLM <|user|>,<|observation|> ids from the model's tokenizer.json.
@@ -1020,7 +1021,8 @@ class Envs:
     # Turns the stats on. Off: unchanged.
     SGLANG_CACHE_POLICY_MID_STATES = EnvBool(False)
     # Also write the extra states (S2 m and h, S4) to L3. Off (default): they
-    # stay in GPU/DRAM and their nodes' L3 files carry KV only.
+    # stay in GPU/DRAM and their nodes' L3 files carry KV only (HiCache in
+    # cache or buffer mode, and the external cache linker).
     SGLANG_CACHE_POLICY_EXTRA_STATES_L3 = EnvBool(False)
     SGLANG_HICACHE_FILE_BACKEND_STORAGE_DIR = EnvStr(None)
     # File-backend LRU eviction (opt-in; sizes accept SI/IEC suffixes, "0" disables).

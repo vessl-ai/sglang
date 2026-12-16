@@ -168,6 +168,10 @@ def load_cache_policy_params(raw: Optional[str]) -> CachePolicyParams:
     return CachePolicyParams(**data)
 
 
+# The digest a rank offers when the policy stays off on it (`attach`).
+OFF_DIGEST = "0" * 64
+
+
 def agree_across_ranks(digest_hex: str, cpu_group) -> None:
     """Abort unless every rank of ``cpu_group`` computed the same decision
     config digest (design Q7): MIN and MAX of its first 60 bits, all-reduced
@@ -192,8 +196,9 @@ def agree_across_ranks(digest_hex: str, cpu_group) -> None:
         raise RuntimeError(
             "SGLANG_CACHE_POLICY decision config differs across ranks "
             f"(this rank {digest_hex[:15]}, min {int(lo.item()):015x}, "
-            f"max {int(hi.item()):015x}); every rank must read the same "
-            "SGLANG_CACHE_POLICY* env, files and tokenizer"
+            f"max {int(hi.item()):015x}; all zeros = a rank with the policy "
+            "off); every rank must read the same SGLANG_CACHE_POLICY* env, "
+            "files and tokenizer"
         )
 
 
@@ -397,6 +402,7 @@ class CachePolicyRuntime:
         self.role_tokens = role_tokens
         self.s2_grid = 1
         self.s2_chunk = 1
+        self._warned_no_chunking = False
         self._s4_tokens = 0.0
         self._s4_clock: Optional[float] = None
         self._last_pin_clock: Optional[float] = None
@@ -443,6 +449,26 @@ class CachePolicyRuntime:
     def s2_truncate_on(self) -> bool:
         return self.enabled and self.boundary_truncate
 
+    def s2_truncate_allowed(self, rem_chunk_tokens: Optional[int]) -> bool:
+        """Whether the adder may cut an extend: the rule is on and chunked
+        prefill is on (``rem_chunk_tokens`` is None without it, and a cut
+        request is a chunked request whose next chunk the budget sizes from
+        ``rem_chunk_tokens``). Without chunked prefill no extend is cut, so
+        S2/S4 publish nothing; warned once."""
+        if not self.s2_truncate_on:
+            return False
+        if rem_chunk_tokens is None:
+            if not self._warned_no_chunking:
+                self._warned_no_chunking = True
+                logger.warning(
+                    "SGLANG_CACHE_POLICY_BOUNDARY_STATES/MID_STATES cut extends, "
+                    "which needs chunked prefill; it is off "
+                    "(--chunked-prefill-size <= 0 or a backend override), so no "
+                    "extend is cut and no boundary or mid state is published"
+                )
+            return False
+        return True
+
     def decision_digest(self) -> str:
         blob = json.dumps(self.decision_config(), sort_keys=True, separators=(",", ":"))
         return hashlib.sha256(blob.encode()).hexdigest()
@@ -452,7 +478,59 @@ class CachePolicyRuntime:
         without statistics (another cache type, an old extension) stays off.
         ``cpu_group``: the TP CPU group whose ranks must agree on the decision
         config (``agree_across_ranks``); None skips the check (one rank,
-        tests)."""
+        tests). Every rank takes part in the check, also one where the policy
+        stays off (it offers ``OFF_DIGEST``), so ranks that disagree on
+        whether the policy is on stop the server instead of blocking in the
+        collective."""
+        on = self._prepare(tree_cache)
+        # Before any decision: every rank must hold the same config (the
+        # resolved role tokens and checkpoint grid included), or be off.
+        agree_across_ranks(self.decision_digest() if on else OFF_DIGEST, cpu_group)
+        if not on:
+            return False
+        tree_core = self.tree_core
+        p = self.params
+        if self.state_pin or "p" in self.boundary_kinds:
+            try:
+                tree_core.set_policy_rules(
+                    self.state_pin,
+                    "p" in self.boundary_kinds,
+                    p.x_s,
+                    p.y_on,
+                    p.y_off,
+                    p.f_on,
+                    p.f_off,
+                    p.state_pin_slots,
+                    p.pin_cost_bonus,
+                )
+            except (AttributeError, NotImplementedError) as e:
+                # Every rank loads the same module, so every rank lands here.
+                logger.warning(
+                    "A stage-2 rule is on but the tree core lacks the rules (%s); "
+                    "S1 and S2 off. Overlay the matching TreeCore module.",
+                    e,
+                )
+                self.state_pin = False
+                self.boundary_kinds = self.boundary_kinds - {"p"}
+        self.enabled = True
+        from sglang.srt.mem_cache.cache_observer import get_cache_observer
+
+        get_cache_observer().summary_hooks.append(self.summary_blocks)
+        logger.info(
+            "Cache policy statistics on: params %s digest %s decision digest %s "
+            "(agreed across ranks: %s) dryrun=%s export_evictions=%s",
+            p.canonical_json(),
+            p.digest(),
+            self.decision_digest()[:16],
+            cpu_group is not None,
+            self.dryrun_on,
+            self.export_evictions,
+        )
+        return True
+
+    def _prepare(self, tree_cache) -> bool:
+        """The rank-local part of `attach`: whether the policy can be on here,
+        with the tree core's statistics on and the S2/S4 inputs resolved."""
         if not self.stats_on or tree_cache is None:
             return False
         tree_core = getattr(tree_cache, "tree_core", None)
@@ -483,43 +561,6 @@ class CachePolicyRuntime:
         self.page_size = max(1, int(getattr(tree_cache, "page_size", 1) or 1))
         if self.boundary_states:
             self._setup_boundaries(tree_cache)
-        # Before any decision: every rank must hold the same config (the
-        # resolved role tokens and checkpoint grid included).
-        agree_across_ranks(self.decision_digest(), cpu_group)
-        if self.state_pin or "p" in self.boundary_kinds:
-            try:
-                tree_core.set_policy_rules(
-                    self.state_pin,
-                    "p" in self.boundary_kinds,
-                    p.x_s,
-                    p.y_on,
-                    p.y_off,
-                    p.f_on,
-                    p.f_off,
-                    p.state_pin_slots,
-                    p.pin_cost_bonus,
-                )
-            except (AttributeError, NotImplementedError) as e:
-                # Every rank loads the same module, so every rank lands here.
-                logger.warning(
-                    "A stage-2 rule is on but the tree core lacks the rules (%s); "
-                    "S1 and S2 off. Overlay the matching TreeCore module.",
-                    e,
-                )
-                self.state_pin = False
-                self.boundary_kinds = self.boundary_kinds - {"p"}
-        self.enabled = True
-        obs.summary_hooks.append(self.summary_blocks)
-        logger.info(
-            "Cache policy statistics on: params %s digest %s decision digest %s "
-            "(agreed across ranks: %s) dryrun=%s export_evictions=%s",
-            p.canonical_json(),
-            p.digest(),
-            self.decision_digest()[:16],
-            cpu_group is not None,
-            self.dryrun_on,
-            self.export_evictions,
-        )
         return True
 
     # ---- hooks (scheduler thread, every rank, same order) ----
@@ -572,6 +613,9 @@ class CachePolicyRuntime:
             self.counters["admissions_no_match"] += 1
             return
         req.policy_admission = rec
+        self._output_only(self._count_admission, rec)
+
+    def _count_admission(self, rec) -> None:
         (_, _, credited, continues, _, _, _, gap, end_tail, _, distinct) = rec
         self.counters["credited_nodes"] += credited
         if continues:
@@ -581,6 +625,27 @@ class CachePolicyRuntime:
         if gap is not None:
             self.counters["returns_to_prompt_end"] += 1
             self.gap_by_tail[tail_name(end_tail)].add(gap)
+
+    def _output_only(self, fn, *args) -> None:
+        """Run bookkeeping that only feeds the observer's output (counters,
+        histograms, the writer rank's eviction drain), never a decision. An
+        error there is logged once and counted (``policy_errors``) instead of
+        raised: the drain runs on the writer rank only, so raising would stop
+        that rank alone and leave the others blocked in the next collective.
+        The tree-core calls (rank-replicated state) stay unguarded: their
+        inputs are rank-identical, so an error there raises on every rank and
+        stops the server, where swallowing it on some ranks would leave the
+        ranks' trees different."""
+        try:
+            fn(*args)
+        except Exception:
+            self.counters["policy_errors"] += 1
+            if self.counters["policy_errors"] == 1:
+                logger.exception(
+                    "Cache policy output hook %s failed; counted in "
+                    "policy_errors from now on",
+                    getattr(fn, "__name__", fn),
+                )
 
     @rank_consensus(same_params=True, same_results=True)
     def _record_admission(self, last_visited, fallback, key_len, continuation):
@@ -608,7 +673,7 @@ class CachePolicyRuntime:
         if not ok:
             self.counters["releases_unrecorded"] += 1
         if self.export_evictions and self.counters["releases"] % 64 == 0:
-            self.drain_evictions()
+            self._output_only(self.drain_evictions)
 
     @rank_consensus(same_params=True, same_results=True)
     def _record_release(self, node_id, tail):
@@ -665,7 +730,9 @@ class CachePolicyRuntime:
 
     def _s4_budget_left(self) -> bool:
         """Whether the S4 bucket holds a state; refilled on the cache clock
-        (rank-identical), spent when an S4 state is published."""
+        (rank-identical), spent when an S4 position is picked (`_pick`) and
+        refunded when the pick publishes nothing, so the bucket never goes
+        below zero."""
         p = self.params
         if self._s4_clock is None:
             self._s4_clock, self._s4_tokens = self.clock, p.s4_burst
@@ -701,10 +768,29 @@ class CachePolicyRuntime:
         return out
 
     def _pick(self, req, b: int, kind: str) -> None:
+        """Record position ``b`` for the request. A new S4 position spends
+        its state from the bucket now (callers pick one only while the bucket
+        holds one), so several requests in one pass cannot overspend it."""
         picked = getattr(req, "policy_picked", None)
         if picked is None:
             picked = req.policy_picked = {}
+        if kind == "s" and b not in picked:
+            self._s4_budget_left()
+            self._s4_tokens -= 1.0
         picked[b] = kind
+
+    def _refund(self, kind: Optional[str]) -> None:
+        if kind == "s":
+            self._s4_budget_left()
+            self._s4_tokens = min(self.params.s4_burst, self._s4_tokens + 1.0)
+
+    def cancel_cut(self, req, b: int) -> None:
+        """The adder took back a cut at ``b`` (`truncate_extend`) because the
+        request waits this pass: forget the pick (refunding an S4 state)."""
+        picked = getattr(req, "policy_picked", None)
+        kind = picked.pop(b, None) if picked else None
+        self._refund(kind)
+        req.policy_cut_kind = None
 
     def boundary_in_extend(
         self, req, prefix_len: int, track_seqlen: int, chunk: int
@@ -778,6 +864,24 @@ class CachePolicyRuntime:
         if self.enabled:
             self.counters[name] += n
 
+    def on_no_slot(self, req, checkpoint_len: int) -> None:
+        """A picked position's checkpoint found no free state slot, so it
+        publishes nothing: count it and refund an S4 state."""
+        if not self.enabled or not self.boundary_states:
+            return
+        picked = getattr(req, "policy_picked", None)
+        kind = picked.get(checkpoint_len) if picked else None
+        if kind is None:
+            return
+        self.counters["s2_skipped_no_slot"] += 1
+        # Once per position, however often the slot is asked for.
+        refunded = getattr(req, "policy_refunded", None)
+        if refunded is None:
+            refunded = req.policy_refunded = set()
+        if checkpoint_len not in refunded:
+            refunded.add(checkpoint_len)
+            self._refund(kind)
+
     def on_truncated(self, req) -> None:
         """The adder committed a cut made by `truncate_extend`."""
         self.counters[f"s2_truncations_{getattr(req, 'policy_cut_kind', '?')}"] += 1
@@ -797,11 +901,9 @@ class CachePolicyRuntime:
             return
         if existed:
             self.counters[f"s2_skipped_exists_{kind}"] += 1
+            self._refund(kind)
             return
         self.counters[f"s2_published_{kind}"] += 1
-        if kind == "s":
-            self._s4_budget_left()
-            self._s4_tokens -= 1.0
         if kind != "c":
             self._mark_boundary(node_id)
 
@@ -820,6 +922,17 @@ class CachePolicyRuntime:
             self.counters["l3_state_skipped"] += 1
             return True
         return False
+
+    def extra_state_pending(self, req, cache_len: int) -> bool:
+        """Whether the running request's checkpoint at ``cache_len``, about
+        to be inserted, publishes an extra state (m, h, S4) that stays out of
+        L3. For a writer that offloads during the insert, before
+        `on_checkpoint_insert` marks the node (the external linker)."""
+        if not self.enabled or not self.boundary_states or self.extra_states_l3:
+            return False
+        picked = getattr(req, "policy_picked", None)
+        kind = picked.get(cache_len) if picked else None
+        return kind is not None and kind != "c"
 
     # ---- stage-2 rules (scheduler loop, every rank, same step) ----
 
