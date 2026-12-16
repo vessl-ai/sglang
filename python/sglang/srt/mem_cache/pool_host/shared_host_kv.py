@@ -19,10 +19,23 @@ through ``/proc/<pid>/fd/<fd>``. The rest of HiCache keeps running per rank:
   even once its copy has finished (before the ack count leaves the rank); a
   loading rank records the words when it submits a load and compares them when
   its copy has finished (again before its ack count leaves the rank). A changed
-  or odd word is a torn read, counted in ``torn_reads`` and logged; with
-  ``SGLANG_HICACHE_SHARED_HOST_KV_STRICT=1`` it raises.
+  or odd word is a torn read: it raises ``SharedHostKVError`` and stops the
+  server, like a digest mismatch. ``SGLANG_HICACHE_SHARED_HOST_KV_STRICT=0``
+  only counts it in ``torn_reads`` and logs it.
 
 Per-rank pools (the Mamba/KDA state pool, which is TP-sharded) are untouched.
+
+Sizing. ``--hicache-size`` (GB) is split over a rank's host pools in
+proportion to their device sizes, as without the flag. The share of the shared
+pools (MLA KV and index-K) is then the size of the one buffer the whole server
+holds, not a per-rank copy; the per-rank state pool keeps its share on every
+rank. ``--hicache-ratio`` sizes each pool from its device pool the same way
+(the shared pools once). The default auto-sizing (neither flag given) budgets
+one copy of every pool per rank, so it is refused with the flag.
+
+The flag is for a prefill (or non-disaggregated) server only: a PD decode
+server is refused, since its retraction backup and host receive paths write
+host KV without the single-writer protocol.
 
 Page placement (``SGLANG_HICACHE_SHARED_HOST_KV_PLACEMENT``). A shmem page lands
 on the NUMA node of the task that first touches it, unless an mbind policy is
@@ -198,6 +211,17 @@ def validate_shared_host_kv_server_args(cfg: Any) -> None:
     problems = []
     if not cfg.enable_hierarchical_cache:
         problems.append("--enable-hierarchical-cache is not set")
+    if getattr(cfg, "disaggregation_mode", None) == "decode":
+        problems.append(
+            "--disaggregation-mode is 'decode'; the flag is for the prefill server only"
+        )
+    if getattr(cfg, "hicache_host_memory_fraction", None) is not None:
+        # Resolved to None by an explicit --hicache-ratio or --hicache-size.
+        problems.append(
+            "HiCache auto-sizing is on (neither --hicache-ratio nor --hicache-size "
+            "is set) and it assumes one host copy per rank; pass --hicache-ratio "
+            "or --hicache-size (with the flag it sizes the one shared buffer)"
+        )
     if getattr(cfg, "enable_unified_cache_external_linker", False):
         problems.append("--enable-unified-cache-external-linker is set")
     if cfg.pp_size != 1:
