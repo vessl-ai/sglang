@@ -1036,6 +1036,18 @@ class Envs:
     # loaded span, so the lost span is looked up in L3 again (counted in the
     # CACHEOBS summary as loaded_span_requery). Off: unchanged.
     SGLANG_HICACHE_GUARD_LOADED_SPAN = EnvBool(False)
+    # Statistics-driven cache placement policy (INF-1099), stage 1: per-node
+    # reuse statistics in the tree core (decayed admission count, gap EWMA,
+    # fan-out, prompt-end stamps), a cache clock stamped once on attention-TP
+    # rank 0, and with SGLANG_CACHE_OBS=1 a "nodestats"/"policy" block in the
+    # CACHEOBS summary. Changes no cache decision. Off: no field is touched.
+    SGLANG_CACHE_POLICY_STATS = EnvBool(False)
+    # Policy parameters: inline JSON or "@/path.json" (cache_policy.py,
+    # CachePolicyParams); empty keeps the defaults.
+    SGLANG_CACHE_POLICY = EnvStr("")
+    # Also log what the stage-2/3 rules (S1 state pins, K1 KV pins, S2
+    # boundary states) would do, as counts and digests; acts on nothing.
+    SGLANG_CACHE_POLICY_DRYRUN = EnvBool(False)
     SGLANG_HICACHE_FILE_BACKEND_STORAGE_DIR = EnvStr(None)
     # File-backend LRU eviction (opt-in; sizes accept SI/IEC suffixes, "0" disables).
     SGLANG_HICACHE_FILE_BACKEND_MAX_SIZE = EnvStr(None)

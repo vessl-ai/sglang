@@ -23,6 +23,7 @@ from sglang.srt.mem_cache.base_prefix_cache import (
     MatchResult,
     zero_match_result,
 )
+from sglang.srt.mem_cache.cache_policy import get_cache_policy
 from sglang.srt.mem_cache.hicache_storage import PoolTransfer
 from sglang.srt.mem_cache.memory_pool import ReqToTokenPool
 from sglang.srt.mem_cache.radix_cache import RadixKey
@@ -448,6 +449,8 @@ def release_kv_cache(req: Req, tree_cache: BasePrefixCache, *, checkpoint: bool)
         req, owned_kv_len, req.kv.kv_allocated_len, tree_cache
     )
     tree_cache.on_release(req, checkpointed=checkpoint)
+    # After the insert: req.last_node is the prompt-end node (INF-1099).
+    get_cache_policy().on_release(req)
 
     kv_storage_of(
         tree_cache.req_to_token_pool, tree_cache.token_to_kv_pool_allocator
