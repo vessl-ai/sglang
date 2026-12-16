@@ -25,6 +25,19 @@ NAN = float("nan")
 CLASS_UNKNOWN = 0
 CLASS_SHARED_BOUNDARY = 1
 CLASS_PROMPT_END = 2
+CLASS_POLICY_BOUNDARY = 3
+
+# pin_flags bits; see PIN_* in cache_policy.rs.
+PIN_STATE = 1
+PIN_BOUNDARY = 2
+
+RULE_COUNTER_FIELDS = (
+    "pin_forced_evictions",
+    "pin_evicted_device",
+    "pin_evicted_host",
+    "cap_exempt_skips",
+    "pin_recomputes",
+)
 
 # Distinct continuations remembered per node; see FANOUT_HASH_SLOTS in
 # cache_policy.rs.
@@ -63,6 +76,7 @@ class PolicyStats:
         "fanout_seen",
         "fanout_hashes",
         "depth",
+        "pin_flags",
         "klass",
         "end_tail",
         "end_ts",
@@ -77,6 +91,7 @@ class PolicyStats:
         self.fanout_seen = 0
         self.fanout_hashes = [0] * FANOUT_HASH_SLOTS
         self.depth = 0
+        self.pin_flags = 0
         self.klass = CLASS_UNKNOWN
         self.end_tail = 0
         self.end_ts = NAN
@@ -123,6 +138,54 @@ def _fanout_bucket(f: int) -> int:
     return 5
 
 
+class PolicyRules:
+    """S1/S2 rule settings; see PolicyRules in cache_policy.rs."""
+
+    __slots__ = (
+        "state_pin",
+        "boundary_states",
+        "x_s",
+        "y_on",
+        "y_off",
+        "f_on",
+        "f_off",
+        "state_pin_slots",
+        "pin_cost_bonus",
+    )
+
+    def __init__(
+        self,
+        state_pin: bool = False,
+        boundary_states: bool = False,
+        x_s: float = 900.0,
+        y_on: float = 4.0,
+        y_off: float = 2.0,
+        f_on: int = 2,
+        f_off: int = 2,
+        state_pin_slots: int = 256,
+        pin_cost_bonus: float = 1e12,
+    ):
+        if not (
+            x_s >= 0.0
+            and 0.0 <= y_off <= y_on
+            and 1 <= f_off <= f_on
+            and pin_cost_bonus >= 0.0
+        ):
+            raise ValueError(
+                f"invalid policy rules: x_s={x_s} y_on={y_on} y_off={y_off} "
+                f"f_on={f_on} f_off={f_off} pin_cost_bonus={pin_cost_bonus}"
+            )
+        self.state_pin = bool(state_pin)
+        self.boundary_states = bool(boundary_states)
+        self.x_s = float(x_s)
+        self.y_on = float(y_on)
+        self.y_off = float(y_off)
+        self.f_on = int(f_on)
+        self.f_off = int(f_off)
+        self.state_pin_slots = int(state_pin_slots)
+        self.pin_cost_bonus = float(pin_cost_bonus)
+
+
 class PolicyCore:
     """Settings, the cache clock and the eviction export buffer."""
 
@@ -135,6 +198,13 @@ class PolicyCore:
         self.evicted: list[tuple] = []
         self.evicted_cap = 65_536
         self.evicted_dropped = 0
+        # Stage-2 rules, their counters, the S1 pin set (best first, node ids)
+        # and the device Mamba walk's pass state.
+        self.rules = PolicyRules()
+        self.counters = dict.fromkeys(RULE_COUNTER_FIELDS, 0)
+        self.pinned: list[int] = []
+        self.walk_skipped = False
+        self.walk_pass2: Optional[int] = None
 
     def set_params(
         self,
@@ -230,8 +300,16 @@ class PolicyCore:
         component_type: int,
         device_tokens: int,
         host_tokens: int,
+        is_state: bool = False,
     ) -> None:
-        if not self.export_evictions or (device_tokens == 0 and host_tokens == 0):
+        if device_tokens == 0 and host_tokens == 0:
+            return
+        if is_state and node.policy.pin_flags & PIN_STATE:
+            if device_tokens:
+                self.counters["pin_evicted_device"] += 1
+            if host_tokens:
+                self.counters["pin_evicted_host"] += 1
+        if not self.export_evictions:
             return
         if len(self.evicted) >= self.evicted_cap:
             self.evicted_dropped += 1
@@ -445,6 +523,33 @@ class PolicyCore:
             s2_tokens,
             fnv1a_words(s2_words),
         ]
+
+    # ---- stage 2 (S1 pins, S2 boundaries) ----
+
+    def state_pinned(self, node: "UnifiedTreeNode") -> bool:
+        return self.rules.state_pin and bool(node.policy.pin_flags & PIN_STATE)
+
+    def cap_exempt(self, node: "UnifiedTreeNode") -> bool:
+        """See policy_cap_exempt_ in cache_policy.rs."""
+        r, s = self.rules, node.policy
+        exempt = (
+            r.state_pin
+            and (bool(s.pin_flags & PIN_STATE) or s.fanout_seen >= r.f_on)
+        ) or (r.boundary_states and bool(s.pin_flags & PIN_BOUNDARY))
+        if exempt:
+            self.counters["cap_exempt_skips"] += 1
+        return exempt
+
+    def next_pinned(self, arena, pos: int, usable) -> tuple[Optional["UnifiedTreeNode"], int]:
+        """The next pinned node, lowest value first, that ``usable`` accepts,
+        and the advanced position (counting down)."""
+        pos = min(pos, len(self.pinned))
+        while pos > 0:
+            pos -= 1
+            node = arena.get(self.pinned[pos])
+            if node is not None and node.policy.pin_flags & PIN_STATE and usable(node):
+                return node, pos
+        return None, pos
 
     def take_evicted(self) -> tuple[list[tuple], int]:
         rows, dropped = self.evicted, self.evicted_dropped

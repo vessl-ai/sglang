@@ -994,6 +994,12 @@ class Envs:
     # Also log what the stage-2/3 rules (S1 state pins, K1 KV pins, S2
     # boundary states) would do, as counts and digests; acts on nothing.
     SGLANG_CACHE_POLICY_DRYRUN = EnvBool(False)
+    # Stage 2, S1: pin the states of hot boundaries (an eviction class, not a
+    # lock: the Mamba walks take pinned states, lowest value first, only when
+    # nothing else is left) and back up each pinned GPU-only state to DRAM.
+    # Thresholds in SGLANG_CACHE_POLICY (x_s, y_on/y_off, f_on/f_off,
+    # state_pin_slots, pin_period_s). Turns the statistics on. Off: unchanged.
+    SGLANG_CACHE_POLICY_STATE_PIN = EnvBool(False)
     SGLANG_HICACHE_FILE_BACKEND_STORAGE_DIR = EnvStr(None)
     # File-backend LRU eviction (opt-in; sizes accept SI/IEC suffixes, "0" disables).
     SGLANG_HICACHE_FILE_BACKEND_MAX_SIZE = EnvStr(None)

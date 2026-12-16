@@ -1351,6 +1351,42 @@ class RustUnifiedTreeCore(UnifiedTreeCoreInterface):
             int(s2_min_fanout),
         )
 
+    def set_policy_rules(
+        self,
+        state_pin: bool,
+        boundary_states: bool,
+        x_s: float,
+        y_on: float,
+        y_off: float,
+        f_on: int,
+        f_off: int,
+        state_pin_slots: int,
+        pin_cost_bonus: float,
+    ) -> None:
+        self._binding.set_policy_rules(
+            bool(state_pin),
+            bool(boundary_states),
+            float(x_s),
+            float(y_on),
+            float(y_off),
+            int(f_on),
+            int(f_off),
+            int(state_pin_slots),
+            float(pin_cost_bonus),
+        )
+
+    def policy_recompute_state_pins(self) -> tuple:
+        return self._binding.policy_recompute_state_pins()
+
+    def policy_rule_counters(self) -> list[int]:
+        return self._binding.policy_rule_counters()
+
+    def policy_pin_flags(self, node_id: NodeId) -> Optional[int]:
+        return self._binding.policy_pin_flags(node_id)
+
+    def policy_mark_boundary(self, node_id: NodeId) -> bool:
+        return self._binding.policy_mark_boundary(node_id)
+
     def commit_hicache_transfers(
         self,
         node_id: NodeId,

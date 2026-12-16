@@ -945,6 +945,7 @@ impl HostEvictionResultBinding {
 type TreePathNodeInfoTuple = (NodeId, NodeId, usize, usize, Option<usize>, usize);
 /// (anchor, depth, credited, continues, fanout_seen, reuse_count, decayed,
 /// gap_since_end, end_tail, class, distinct).
+type PolicyPinTuple = (u32, u32, u32, u32, Vec<NodeId>, u32, u64);
 type PolicyAdmissionTuple = (NodeId, u32, u32, bool, u16, u32, f64, Option<f64>, u8, u8, bool);
 /// (depth, len, reuse_last_ts, reuse_decayed, reuse_gap_ewma, reuse_count,
 /// fanout_seen, class, end_tail, end_ts, probe_ts).
@@ -2008,6 +2009,71 @@ macro_rules! tree_core_methods {
                     s2_min_fanout,
                 };
                 py.detach(|| self.core().policy_dryrun(&params))
+            }
+
+            #[allow(clippy::too_many_arguments)]
+            fn set_policy_rules(
+                &self,
+                py: Python<'_>,
+                state_pin: bool,
+                boundary_states: bool,
+                x_s: f64,
+                y_on: f64,
+                y_off: f64,
+                f_on: u16,
+                f_off: u16,
+                state_pin_slots: usize,
+                pin_cost_bonus: f64,
+            ) -> PyResult<()> {
+                if !(x_s >= 0.0)
+                    || !(0.0..=y_on).contains(&y_off)
+                    || f_off < 1
+                    || f_off > f_on
+                    || !(pin_cost_bonus >= 0.0)
+                {
+                    return Err(PyValueError::new_err(format!(
+                        "invalid policy rules: x_s={x_s} y_on={y_on} y_off={y_off} \
+                         f_on={f_on} f_off={f_off} pin_cost_bonus={pin_cost_bonus}"
+                    )));
+                }
+                self.core_attached(py)
+                    .set_policy_rules(crate::cache_policy::PolicyRules {
+                        state_pin,
+                        boundary_states,
+                        x_s,
+                        y_on,
+                        y_off,
+                        f_on,
+                        f_off,
+                        state_pin_slots,
+                        pin_cost_bonus,
+                    });
+                Ok(())
+            }
+
+            fn policy_recompute_state_pins(&self, py: Python<'_>) -> PolicyPinTuple {
+                let r = self.core_attached(py).policy_recompute_state_pins();
+                (
+                    r.candidates,
+                    r.pinned,
+                    r.newly,
+                    r.unpinned,
+                    r.need_host,
+                    r.without_host,
+                    r.digest,
+                )
+            }
+
+            fn policy_rule_counters(&self, py: Python<'_>) -> Vec<u64> {
+                self.core_attached(py).policy_rule_counters()
+            }
+
+            fn policy_pin_flags(&self, py: Python<'_>, node_id: NodeId) -> Option<u8> {
+                self.core_attached(py).policy_pin_flags(node_id)
+            }
+
+            fn policy_mark_boundary(&self, py: Python<'_>, node_id: NodeId) -> bool {
+                self.core_attached(py).policy_mark_boundary(node_id)
             }
 
             /// Commit each component's HiCache transfers; returns the new cache actions.
@@ -3523,6 +3589,55 @@ macro_rules! tree_core_binding {
                         s2_min_fanout,
                     ))
                 })
+            }
+
+            /// Stage-2 rules (S1 pins, S2 boundary path-cap exemption).
+            #[allow(clippy::too_many_arguments)]
+            fn set_policy_rules(
+                &self,
+                py: Python<'_>,
+                state_pin: bool,
+                boundary_states: bool,
+                x_s: f64,
+                y_on: f64,
+                y_off: f64,
+                f_on: u16,
+                f_off: u16,
+                state_pin_slots: usize,
+                pin_cost_bonus: f64,
+            ) -> PyResult<()> {
+                catch_native_panic(|| {
+                    self.inner.set_policy_rules(
+                        py,
+                        state_pin,
+                        boundary_states,
+                        x_s,
+                        y_on,
+                        y_off,
+                        f_on,
+                        f_off,
+                        state_pin_slots,
+                        pin_cost_bonus,
+                    )
+                })
+            }
+
+            /// S1: recompute the pin set; (candidates, pinned, newly,
+            /// unpinned, need_host node ids, without_host, digest).
+            fn policy_recompute_state_pins(&self, py: Python<'_>) -> PyResult<PolicyPinTuple> {
+                catch_native_panic(|| Ok(self.inner.policy_recompute_state_pins(py)))
+            }
+
+            fn policy_rule_counters(&self, py: Python<'_>) -> PyResult<Vec<u64>> {
+                catch_native_panic(|| Ok(self.inner.policy_rule_counters(py)))
+            }
+
+            fn policy_pin_flags(&self, py: Python<'_>, node_id: NodeId) -> PyResult<Option<u8>> {
+                catch_native_panic(|| Ok(self.inner.policy_pin_flags(py, node_id)))
+            }
+
+            fn policy_mark_boundary(&self, py: Python<'_>, node_id: NodeId) -> PyResult<bool> {
+                catch_native_panic(|| Ok(self.inner.policy_mark_boundary(py, node_id)))
             }
 
             /// Commit each component's HiCache transfers; returns the new cache actions.

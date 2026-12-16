@@ -2447,6 +2447,54 @@ class UnifiedRadixCache(BasePrefixCache):
                 get_cache_observer().count("late_state_backup")
         return backed_up
 
+    def policy_back_up_pinned_states(self, node_ids: list[NodeId]) -> tuple[int, int, int]:
+        """S1 (INF-1099): give each pinned GPU-only Mamba state a DRAM copy
+        through the backup call an insert uses (as the N1 late-state backup
+        does). Returns (issued, pending, failed): pending = the node's KV is
+        not in DRAM yet or its write-through is in flight (its ack, with
+        SGLANG_MAMBA_KEEP_FORK_STATES=1, carries the state) or the cache
+        backs up only at eviction (write-back); failed = no copy could be
+        issued (no host pool, or the write found no room). Every rank runs it
+        at the same step over the same tree, so the backups match."""
+        n = len(node_ids)
+        if (
+            self.cache_controller is None
+            or self.buffer_pipeline is not None
+            or self.linker is not None
+            or not self.supports_mamba()
+        ):
+            return 0, 0, n
+        if self.is_write_back:
+            return 0, n, 0
+        tree_core = self.tree_core
+        state = self.slot_id(TREE_STATE)
+        issued = pending = failed = 0
+        for node_id in node_ids:
+            # A backup can evict host leaves to make room; skip a node gone since.
+            if tree_core.policy_pin_flags(node_id) is None:
+                continue
+            if tree_core.get_component_device_value(node_id, state) is None:
+                continue
+            if (
+                tree_core.get_component_device_value(node_id, BASE_COMPONENT_TYPE) is None
+                or not tree_core.is_backuped(node_id)
+                or any(
+                    node_id in pending_wt.publish_node_ids
+                    for pending_wt in self.ongoing_write_through.values()
+                )
+            ):
+                pending += 1
+                continue
+            _, comp_xfers = tree_core.build_backup_spec(node_id)
+            if state not in comp_xfers:
+                continue  # the state already has a host copy
+            self._execute_and_commit_kv_backup(BackupKV(node_ids=[node_id]))
+            if node_id in self.ongoing_write_through:
+                issued += 1
+            else:
+                failed += 1
+        return issued, pending, failed
+
     def load_back(
         self,
         node_id: NodeId,

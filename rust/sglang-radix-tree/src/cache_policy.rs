@@ -22,6 +22,16 @@ pub const CLASS_SHARED_BOUNDARY: u8 = 1;
 /// `PolicyStats::class`: a finished request's prompt ended here.
 pub const CLASS_PROMPT_END: u8 = 2;
 
+/// `PolicyStats::class`: an S2 boundary state was published here.
+pub const CLASS_POLICY_BOUNDARY: u8 = 3;
+
+/// `PolicyStats::pin_flags`: S1 pins this node's state (an eviction class,
+/// never a lock).
+pub const PIN_STATE: u8 = 1;
+/// `PolicyStats::pin_flags`: S2 published this node's state at a structural
+/// boundary.
+pub const PIN_BOUNDARY: u8 = 2;
+
 /// Distinct continuations remembered per node (`PolicyStats::fanout_hashes`).
 /// Past this many, a continuation whose hash was overwritten counts again;
 /// the rules read fan-out thresholds of 2 or 3, well inside the set.
@@ -61,6 +71,8 @@ pub struct PolicyStats {
     pub fanout_hashes: [u64; FANOUT_HASH_SLOTS],
     /// Root-path length in tokens up to this node's end.
     pub depth: u32,
+    /// `PIN_*` bits; written only by the stage-2 rules.
+    pub pin_flags: u8,
     /// One of the `CLASS_*` constants.
     pub class: u8,
     /// Tail class of the last finished request whose prompt ended here.
@@ -81,6 +93,7 @@ impl Default for PolicyStats {
             fanout_seen: 0,
             fanout_hashes: [0; FANOUT_HASH_SLOTS],
             depth: 0,
+            pin_flags: 0,
             class: CLASS_UNKNOWN,
             end_tail: 0,
             end_ts: f64::NAN,
@@ -144,6 +157,97 @@ pub struct PolicyCore {
     pub evicted: Vec<EvictedNodeStat>,
     pub evicted_cap: usize,
     pub evicted_dropped: u64,
+    /// Stage-2 rule switches and thresholds.
+    pub rules: PolicyRules,
+    /// Stage-2 rule counters.
+    pub counters: PolicyRuleCounters,
+    /// The S1 pin set, best first (`(score desc, node id)`); handles may be
+    /// stale after a node is deleted.
+    pub pinned: Vec<NodeId>,
+    /// Device Mamba walk: whether pass 1 skipped a pinned state, and the
+    /// pass-2 cursor into `pinned` (counting down; None = pass 1).
+    pub walk_skipped: bool,
+    pub walk_pass2: Option<usize>,
+}
+
+/// S1/S2 rule settings (`set_policy_rules`); all off by default.
+#[derive(Clone, Copy, Debug)]
+pub struct PolicyRules {
+    /// S1: pin hot states (eviction class).
+    pub state_pin: bool,
+    /// S2: boundary states are exempt from the per-path state cap.
+    pub boundary_states: bool,
+    /// S1 candidates were reused within this many seconds.
+    pub x_s: f64,
+    /// S1 hysteresis on the decayed count: pin at >= y_on, keep at >= y_off.
+    pub y_on: f64,
+    pub y_off: f64,
+    /// S1 hysteresis on distinct continuations: pin at >= f_on, keep at >= f_off.
+    pub f_on: u16,
+    pub f_off: u16,
+    /// S1 budget: at most this many pinned states.
+    pub state_pin_slots: usize,
+    /// state_cost walk: priority added to a pinned state.
+    pub pin_cost_bonus: f64,
+}
+
+impl Default for PolicyRules {
+    fn default() -> Self {
+        PolicyRules {
+            state_pin: false,
+            boundary_states: false,
+            x_s: 900.0,
+            y_on: 4.0,
+            y_off: 2.0,
+            f_on: 2,
+            f_off: 2,
+            state_pin_slots: 256,
+            pin_cost_bonus: 1e12,
+        }
+    }
+}
+
+/// Stage-2 rule counters (`policy_rule_counters`, field order of
+/// `RULE_COUNTER_FIELDS`).
+#[derive(Clone, Copy, Debug, Default)]
+pub struct PolicyRuleCounters {
+    /// Pinned states evicted because only pinned states were left (pass 2 of
+    /// the Mamba walks, or a pinned state popped by the state_cost walk).
+    pub pin_forced_evictions: u64,
+    /// Every eviction of a pinned state from a tier, by any path (also Full
+    /// leaf demotes and host leaf deletions).
+    pub pin_evicted_device: u64,
+    pub pin_evicted_host: u64,
+    /// The path cap kept a state because of a pin, a fork or a boundary.
+    pub cap_exempt_skips: u64,
+    pub pin_recomputes: u64,
+}
+
+pub const RULE_COUNTER_FIELDS: [&str; 5] = [
+    "pin_forced_evictions",
+    "pin_evicted_device",
+    "pin_evicted_host",
+    "cap_exempt_skips",
+    "pin_recomputes",
+];
+
+/// The result of one S1 pin recomputation.
+#[derive(Clone, Debug, Default, PartialEq)]
+pub struct PinRecompute {
+    /// Nodes holding a state that qualified (before the budget).
+    pub candidates: u32,
+    pub pinned: u32,
+    /// Pinned now, not pinned before.
+    pub newly: u32,
+    /// Pinned before, not pinned now.
+    pub unpinned: u32,
+    /// Pinned states with a GPU copy only, best first: the cache backs
+    /// them up to DRAM.
+    pub need_host: Vec<NodeId>,
+    /// Pinned states with no DRAM copy at this recomputation.
+    pub without_host: u32,
+    /// FNV-1a over (depth, length) of the pin set in order.
+    pub digest: u64,
 }
 
 impl Default for PolicyCore {
@@ -157,6 +261,21 @@ impl Default for PolicyCore {
             evicted: Vec::new(),
             evicted_cap: 65_536,
             evicted_dropped: 0,
+            rules: PolicyRules::default(),
+            counters: PolicyRuleCounters::default(),
+            pinned: Vec::new(),
+            walk_skipped: false,
+            walk_pass2: None,
+        }
+    }
+}
+
+impl PolicyStats {
+    /// Count the continuation `hash` at this node's end; false when it was
+    /// already counted.
+    pub fn add_continuation(&mut self, hash: u64) -> bool {
+        if self.fanout_hashes.contains(&hash) {
+            return false;
         }
         let slot = usize::from(self.fanout_seen) % FANOUT_HASH_SLOTS;
         self.fanout_hashes[slot] = hash;
@@ -488,10 +607,11 @@ impl<K: ChildKeyType> UnifiedTreeCore<K> {
         ))
     }
 
-    /// Bits: 1 state on GPU, 2 state in DRAM, 4 KV on GPU, 8 KV in DRAM.
+    /// Bits: 1 state on GPU, 2 state in DRAM, 4 KV on GPU, 8 KV in DRAM,
+    /// 16 state pinned (S1), 32 S2 boundary state.
     fn policy_presence_flags_(&self, idx: NodeIdx_) -> u8 {
         let node = self.arena.node(idx);
-        let mut flags = 0u8;
+        let mut flags = (node.policy.pin_flags & (PIN_STATE | PIN_BOUNDARY)) << 4;
         if let Some(state) = self.slot_of_family(Family::State) {
             if node.has_device_value(state) {
                 flags |= 1;
@@ -592,7 +712,20 @@ impl<K: ChildKeyType> UnifiedTreeCore<K> {
         device_tokens: usize,
         host_tokens: usize,
     ) {
-        if !self.policy.export_evictions || (device_tokens == 0 && host_tokens == 0) {
+        if device_tokens == 0 && host_tokens == 0 {
+            return;
+        }
+        if self.arena.node(node_id).policy.pin_flags & PIN_STATE != 0
+            && Some(component_type) == self.slot_of_family(Family::State)
+        {
+            if device_tokens > 0 {
+                self.policy.counters.pin_evicted_device += 1;
+            }
+            if host_tokens > 0 {
+                self.policy.counters.pin_evicted_host += 1;
+            }
+        }
+        if !self.policy.export_evictions {
             return;
         }
         if self.policy.evicted.len() >= self.policy.evicted_cap {
@@ -708,6 +841,217 @@ impl<K: ChildKeyType> UnifiedTreeCore<K> {
             s2_tokens,
             fnv1a_words(&s2_words),
         ]
+    }
+}
+
+
+/// Stage 2 (INF-1099): S1 state pins as an eviction class. Never a lock: the
+/// Mamba walks skip pinned states in a first pass and take them, lowest
+/// value first, only when nothing else is left, so an allocation always
+/// makes progress.
+impl<K: ChildKeyType> UnifiedTreeCore<K> {
+    /// Set the S1/S2 rules. Turning S1 off clears every pin.
+    pub fn set_policy_rules(&mut self, rules: PolicyRules) {
+        assert!(rules.x_s >= 0.0, "x_s must be >= 0");
+        assert!(
+            rules.y_off <= rules.y_on && rules.y_off >= 0.0,
+            "need 0 <= y_off <= y_on"
+        );
+        assert!(
+            rules.f_off >= 1 && rules.f_off <= rules.f_on,
+            "need 1 <= f_off <= f_on"
+        );
+        assert!(rules.pin_cost_bonus >= 0.0, "pin_cost_bonus must be >= 0");
+        if !rules.state_pin {
+            for id in std::mem::take(&mut self.policy.pinned) {
+                if let Ok(idx) = self.arena.resolve(id) {
+                    self.arena.node_mut(idx).policy.pin_flags &= !PIN_STATE;
+                }
+            }
+        }
+        self.policy.rules = rules;
+    }
+
+    pub fn policy_rules(&self) -> PolicyRules {
+        self.policy.rules
+    }
+
+    /// Counters in `RULE_COUNTER_FIELDS` order.
+    pub fn policy_rule_counters(&self) -> Vec<u64> {
+        let c = &self.policy.counters;
+        vec![
+            c.pin_forced_evictions,
+            c.pin_evicted_device,
+            c.pin_evicted_host,
+            c.cap_exempt_skips,
+            c.pin_recomputes,
+        ]
+    }
+
+    /// A node's `pin_flags`, or None for a stale handle.
+    pub fn policy_pin_flags(&self, node_id: NodeId) -> Option<u8> {
+        let idx = self.arena.resolve(node_id).ok()?;
+        Some(self.arena.node(idx).policy.pin_flags)
+    }
+
+    /// Whether S1 pins this node's state.
+    pub(crate) fn policy_state_pinned_(&self, idx: NodeIdx_) -> bool {
+        self.policy.rules.state_pin && self.arena.node(idx).policy.pin_flags & PIN_STATE != 0
+    }
+
+    /// Whether the per-path state cap must keep this node's state: S1 keeps
+    /// pinned states and forks (at least `f_on` distinct continuations); S2
+    /// keeps the boundary states it published. Best effort like the cap
+    /// itself: the global walks still reach these states.
+    pub(crate) fn policy_cap_exempt_(&mut self, idx: NodeIdx_) -> bool {
+        let rules = self.policy.rules;
+        let s = &self.arena.node(idx).policy;
+        let exempt = (rules.state_pin
+            && (s.pin_flags & PIN_STATE != 0 || s.fanout_seen >= rules.f_on))
+            || (rules.boundary_states && s.pin_flags & PIN_BOUNDARY != 0);
+        if exempt {
+            self.policy.counters.cap_exempt_skips += 1;
+        }
+        exempt
+    }
+
+    /// Mark a node whose state S2 published at a structural boundary.
+    pub fn policy_mark_boundary(&mut self, node_id: NodeId) -> bool {
+        if !self.policy.enabled {
+            return false;
+        }
+        let Ok(idx) = self.arena.resolve(node_id) else {
+            return false;
+        };
+        if self.arena.node(idx).is_root() {
+            return false;
+        }
+        let s = &mut self.arena.node_mut(idx).policy;
+        s.pin_flags |= PIN_BOUNDARY;
+        if s.class != CLASS_PROMPT_END {
+            s.class = CLASS_POLICY_BOUNDARY;
+        }
+        true
+    }
+
+    /// Tokens a node's state saves: back to the nearest shallower node that
+    /// holds a state on either tier, or to the root.
+    fn policy_state_span_(&self, idx: NodeIdx_, state: ComponentType) -> u32 {
+        let depth = self.arena.node(idx).policy.depth;
+        let mut cur = self.arena.node(idx).try_parent();
+        while let Some(p) = cur {
+            let n = self.arena.node(p);
+            if n.is_root() {
+                break;
+            }
+            if n.has_device_value(state) || n.has_host_value(state) {
+                return depth.saturating_sub(n.policy.depth);
+            }
+            cur = n.try_parent();
+        }
+        depth
+    }
+
+    /// The pass-2 victim of a Mamba walk: the next pinned state, lowest value
+    /// first, that `usable` accepts; advances `pos` (counting down).
+    pub(crate) fn policy_next_pinned_(
+        &self,
+        pos: &mut usize,
+        usable: impl Fn(&Self, NodeIdx_) -> bool,
+    ) -> Option<NodeIdx_> {
+        *pos = (*pos).min(self.policy.pinned.len());
+        while *pos > 0 {
+            *pos -= 1;
+            let Ok(idx) = self.arena.resolve(self.policy.pinned[*pos]) else {
+                continue;
+            };
+            if self.arena.node(idx).policy.pin_flags & PIN_STATE != 0 && usable(self, idx) {
+                return Some(idx);
+            }
+        }
+        None
+    }
+
+    /// S1: recompute the pin set. Candidates hold a state on either tier,
+    /// were reused within `x_s`, and have a decayed count >= `y_on` or
+    /// >= `f_on` distinct continuations (`y_off`/`f_off` for a state pinned
+    /// now). The best `state_pin_slots` by (decayed count x span tokens,
+    /// node id) are pinned. Rank-identical: tree, clock and params only, in
+    /// slot order, sorted; no map iteration.
+    pub fn policy_recompute_state_pins(&mut self) -> PinRecompute {
+        let mut out = PinRecompute::default();
+        if !self.policy.enabled || !self.policy.rules.state_pin {
+            return out;
+        }
+        let Some(state) = self.slot_of_family(Family::State) else {
+            return out;
+        };
+        self.policy.counters.pin_recomputes += 1;
+        let rules = self.policy.rules;
+        let root = self.arena.root();
+        let ids: Vec<NodeIdx_> = self.arena.live_ids().filter(|&idx| idx != root).collect();
+        let mut candidates: Vec<(NodeIdx_, f64, bool)> = Vec::new();
+        let mut previously = 0u32;
+        for idx in ids {
+            let node = self.arena.node(idx);
+            let was = node.policy.pin_flags & PIN_STATE != 0;
+            if was {
+                previously += 1;
+            }
+            if node.has_device_value(state) || node.has_host_value(state) {
+                let s = node.policy;
+                let idle = self.policy.idle(&s);
+                // NaN idle (never reused) fails the comparison.
+                if s.reuse_count > 0 && idle <= rules.x_s {
+                    let value = self.policy.value_now(&s);
+                    let (y, f) = if was {
+                        (rules.y_off, rules.f_off)
+                    } else {
+                        (rules.y_on, rules.f_on)
+                    };
+                    if value >= y || s.fanout_seen >= f {
+                        let span = f64::from(self.policy_state_span_(idx, state)).max(1.0);
+                        candidates.push((idx, value * span, was));
+                    }
+                }
+            }
+            if was {
+                self.arena.node_mut(idx).policy.pin_flags &= !PIN_STATE;
+            }
+        }
+        out.candidates = candidates.len() as u32;
+        candidates.sort_by(|a, b| {
+            b.1.total_cmp(&a.1)
+                .then_with(|| self.arena.node(a.0).id.cmp(&self.arena.node(b.0).id))
+        });
+        candidates.truncate(rules.state_pin_slots);
+        let mut words: Vec<u64> = Vec::with_capacity(2 * candidates.len());
+        let mut pinned: Vec<NodeId> = Vec::with_capacity(candidates.len());
+        let mut kept = 0u32;
+        for &(idx, _, was) in &candidates {
+            let node = self.arena.node_mut(idx);
+            node.policy.pin_flags |= PIN_STATE;
+            if was {
+                kept += 1;
+            } else {
+                out.newly += 1;
+            }
+            let on_device = node.has_device_value(state);
+            let on_host = node.has_host_value(state);
+            if !on_host {
+                out.without_host += 1;
+                if on_device {
+                    out.need_host.push(node.id);
+                }
+            }
+            words.extend([u64::from(node.policy.depth), node.key.atom_len() as u64]);
+            pinned.push(node.id);
+        }
+        out.pinned = pinned.len() as u32;
+        out.unpinned = previously - kept;
+        out.digest = fnv1a_words(&words);
+        self.policy.pinned = pinned;
+        out
     }
 }
 

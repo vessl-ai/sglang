@@ -56,9 +56,16 @@ from sglang.srt.mem_cache.unified_cache.cache_action import (
     UpdatePendingBackupOnNodeSplit,
 )
 from sglang.srt.mem_cache.unified_cache.cache_policy_stats import (
+    CLASS_POLICY_BOUNDARY,
+    CLASS_PROMPT_END,
+    PIN_BOUNDARY,
+    PIN_STATE,
+    RULE_COUNTER_FIELDS,
     PolicyCore,
+    PolicyRules,
     PolicyStats,
     continuation_hash,
+    fnv1a_words,
 )
 from sglang.srt.mem_cache.unified_cache.component_type import tree_slot_ids
 from sglang.srt.mem_cache.unified_cache.components import (
@@ -2578,7 +2585,13 @@ class UnifiedTreeCore(UnifiedTreeCoreInterface):
             and not had_host_copy
         ):
             self._tracked_unbacked_tokens += device_freed
-        self.policy.on_evict(node, comp.component_type, device_freed, host_freed)
+        self.policy.on_evict(
+            node,
+            comp.component_type,
+            device_freed,
+            host_freed,
+            comp.family == TREE_STATE,
+        )
 
         # Detach from the appropriate LRU list(s)
         ct = comp.component_type
@@ -3813,7 +3826,7 @@ class UnifiedTreeCore(UnifiedTreeCoreInterface):
         return None if node is None else PolicyCore.stats_tuple(node)
 
     def _policy_presence(self, node: UnifiedTreeNode) -> int:
-        flags = 0
+        flags = (node.policy.pin_flags & (PIN_STATE | PIN_BOUNDARY)) << 4
         state = self.slot_id(TREE_STATE)
         if state is not None:
             data = node.component_data[state]
@@ -3853,6 +3866,128 @@ class UnifiedTreeCore(UnifiedTreeCoreInterface):
             kv_pin_tokens_device,
             kv_pin_tokens_host,
             s2_min_fanout,
+        )
+
+    # ==== Placement-policy rules (INF-1099 stage 2) ====
+
+    def set_policy_rules(
+        self,
+        state_pin: bool,
+        boundary_states: bool,
+        x_s: float,
+        y_on: float,
+        y_off: float,
+        f_on: int,
+        f_off: int,
+        state_pin_slots: int,
+        pin_cost_bonus: float,
+    ) -> None:
+        rules = PolicyRules(
+            state_pin,
+            boundary_states,
+            x_s,
+            y_on,
+            y_off,
+            f_on,
+            f_off,
+            state_pin_slots,
+            pin_cost_bonus,
+        )
+        if not rules.state_pin:
+            for node_id in self.policy.pinned:
+                node = self._node_arena.get(node_id)
+                if node is not None:
+                    node.policy.pin_flags &= ~PIN_STATE
+            self.policy.pinned = []
+        self.policy.rules = rules
+
+    def policy_rule_counters(self) -> list[int]:
+        return [self.policy.counters[name] for name in RULE_COUNTER_FIELDS]
+
+    def policy_pin_flags(self, node_id: NodeId) -> Optional[int]:
+        node = self._node_arena.get(node_id)
+        return None if node is None else node.policy.pin_flags
+
+    def policy_mark_boundary(self, node_id: NodeId) -> bool:
+        if not self.policy.enabled:
+            return False
+        node = self._node_arena.get(node_id)
+        if node is None or node.parent is None:
+            return False
+        node.policy.pin_flags |= PIN_BOUNDARY
+        if node.policy.klass != CLASS_PROMPT_END:
+            node.policy.klass = CLASS_POLICY_BOUNDARY
+        return True
+
+    def _policy_state_span(self, node: UnifiedTreeNode, state: ComponentType) -> int:
+        depth = node.policy.depth
+        x = node.parent
+        while x is not None and x.parent is not None:
+            data = x.component_data[state]
+            if data.value is not None or data.host_value is not None:
+                return max(depth - x.policy.depth, 0)
+            x = x.parent
+        return depth
+
+    def policy_recompute_state_pins(self) -> tuple:
+        """S1: recompute the pin set; see policy_recompute_state_pins in
+        cache_policy.rs. Returns (candidates, pinned, newly, unpinned,
+        need_host node ids, without_host, digest)."""
+        policy = self.policy
+        if not policy.enabled or not policy.rules.state_pin:
+            return (0, 0, 0, 0, [], 0, 0)
+        state = self.slot_id(TREE_STATE)
+        if state is None:
+            return (0, 0, 0, 0, [], 0, 0)
+        policy.counters["pin_recomputes"] += 1
+        r = policy.rules
+        candidates = []
+        previously = 0
+        for node in self._policy_nodes():
+            was = bool(node.policy.pin_flags & PIN_STATE)
+            previously += was
+            data = node.component_data[state]
+            if data.value is not None or data.host_value is not None:
+                st = node.policy
+                idle = policy.idle(st)
+                # NaN idle (never reused) fails the comparison.
+                if st.reuse_count > 0 and idle <= r.x_s:
+                    value = policy.value_now(st)
+                    y, f = (r.y_off, r.f_off) if was else (r.y_on, r.f_on)
+                    if value >= y or st.fanout_seen >= f:
+                        span = max(float(self._policy_state_span(node, state)), 1.0)
+                        candidates.append((value * span, node.id, node, was))
+            if was:
+                node.policy.pin_flags &= ~PIN_STATE
+        n_candidates = len(candidates)
+        candidates.sort(key=lambda c: (-c[0], c[1]))
+        del candidates[r.state_pin_slots :]
+        words: list[int] = []
+        pinned: list[int] = []
+        need_host: list[int] = []
+        newly = kept = without_host = 0
+        for _, node_id, node, was in candidates:
+            node.policy.pin_flags |= PIN_STATE
+            if was:
+                kept += 1
+            else:
+                newly += 1
+            data = node.component_data[state]
+            if data.host_value is None:
+                without_host += 1
+                if data.value is not None:
+                    need_host.append(node_id)
+            words += [node.policy.depth, len(node.key)]
+            pinned.append(node_id)
+        policy.pinned = pinned
+        return (
+            n_candidates,
+            len(pinned),
+            newly,
+            previously - kept,
+            need_host,
+            without_host,
+            fnv1a_words(words),
         )
 
     def slot_id(self, family: str) -> Optional[ComponentType]:
