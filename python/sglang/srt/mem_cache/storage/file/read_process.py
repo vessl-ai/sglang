@@ -1,7 +1,8 @@
 """Parent side of the HiCache file-backend reader process
 (SGLANG_HICACHE_FILE_READ_PROCESS); the child is ``file_read_helper.py``.
 
-One helper per HiCacheFile (one per rank), started when the backend is built.
+One helper per HiCacheFile (one per rank), started when the backend is built;
+FileReadProcessPool holds several when storage calls run at once.
 The parent sends one read request per storage call (a batch of page files)
 and waits for the reply; the helper reads into a shared staging buffer (a
 memfd, so the container's /dev/shm size does not matter) and the parent
@@ -26,6 +27,7 @@ import sys
 import threading
 import time
 import weakref
+from queue import Empty, Queue
 from typing import Any, Callable, List, Optional, Sequence, Tuple
 
 import torch
@@ -276,3 +278,80 @@ class FileReadProcess:
             except Exception as e:
                 self._fail(f"copy failed: {e!r}")
                 return None
+
+
+class FileReadProcessPool:
+    """Several helpers, for storage calls that run at once
+    (SGLANG_HICACHE_PREFETCH_IO_CONCURRENCY > 1): a call takes an idle
+    helper, so concurrent calls never share a staging buffer. One helper's
+    failure disables the pool, as it disables a single helper, and reads go
+    back to the in-process path."""
+
+    def __init__(self, count: int, threads: int, timeout_s: float, name: str = ""):
+        self.processes = [
+            FileReadProcess(threads, timeout_s, name=f"{name}.{i}")
+            for i in range(max(1, count))
+        ]
+        self.threads = self.processes[0].threads
+        self.broken = False
+        self._idle: Queue = Queue()
+        # Guards broken together with putting a helper back into _idle.
+        self._lock = threading.Lock()
+
+    def start(self) -> bool:
+        for process in self.processes:
+            if not process.start():
+                self.broken = True
+                self.close()
+                return False
+            self._idle.put(process)
+        return True
+
+    def close(self) -> None:
+        for process in self.processes:
+            process.close()
+
+    @property
+    def pid(self) -> Optional[int]:
+        return self.processes[0].pid
+
+    def read(
+        self,
+        items: Sequence[Tuple[str, int]],
+        consume: Callable[[ReadResult], Any],
+    ) -> Optional[Tuple[Any]]:
+        """FileReadProcess.read on an idle helper; None once the pool is
+        disabled (a caller waiting for a helper then reads in process)."""
+        while True:
+            if self.broken:
+                return None
+            try:
+                process = self._idle.get(timeout=0.1)
+                break
+            except Empty:
+                continue
+        try:
+            return process.read(items, consume)
+        finally:
+            self._give_back(process)
+
+    def _give_back(self, process: FileReadProcess) -> None:
+        """Put a helper back after a read, or close it and every idle one once
+        the pool is disabled. Marking the pool broken and putting a helper
+        back happen under one lock, so no helper goes back into _idle after
+        another thread emptied it (it would stay alive, unused)."""
+        retired = []
+        with self._lock:
+            if process.broken:
+                self.broken = True
+            if not self.broken:
+                self._idle.put(process)
+                return
+            retired.append(process)
+            while True:
+                try:
+                    retired.append(self._idle.get_nowait())
+                except Empty:
+                    break
+        for helper in retired:
+            helper.close()

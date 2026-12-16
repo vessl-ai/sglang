@@ -87,6 +87,14 @@ class _CorruptPageError(OSError):
 class HiCacheFastFile(HiCacheFile):
     """See the module docstring for the design and configuration keys."""
 
+    # Reads write host pages by physical address (get_page_buffer_meta), not
+    # through set_from_flat_data_page as HiCacheFile does.
+    host_writes_lease_per_page = False
+    # Each page read opens its own fd into its own host pages, and reads
+    # already run on the read_workers pool; the evictor, the metadata cache
+    # and the metrics take their own locks.
+    supports_concurrent_reads = True
+
     _NAMESPACE_FORMAT_VERSION = 1
     _WRITE_LOCK_STRIPES = 256
     _DIRECT_IO_LAYOUTS = ("page_first", "page_first_direct")
