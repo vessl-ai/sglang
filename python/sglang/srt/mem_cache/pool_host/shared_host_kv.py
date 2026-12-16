@@ -1,5 +1,9 @@
 """One host copy of the rank-replicated KV for all TP ranks of a server.
 
+"Shared" here means shared across the TP ranks of a server. It is not the
+per-rank shared host layout (``uses_shared_host_layout``), in which one rank's
+KV and side pools share one allocation domain.
+
 ``SGLANG_HICACHE_SHARED_HOST_KV=1`` replaces the per-rank host buffers of the
 MLA KV host pool and the DSA index-K host pool -- whose bytes are identical on
 every TP rank -- with one memfd that TP rank 0 creates and the other ranks map
