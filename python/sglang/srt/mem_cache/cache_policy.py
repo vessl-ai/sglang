@@ -168,8 +168,36 @@ def load_cache_policy_params(raw: Optional[str]) -> CachePolicyParams:
     return CachePolicyParams(**data)
 
 
-# The digest a rank offers when the policy stays off on it (`attach`).
+# The digest a rank offers when the policy stays off on it and no switch of
+# `env_decision_switches` is set (`attach`).
 OFF_DIGEST = "0" * 64
+
+
+def env_decision_switches() -> dict[str, bool]:
+    """The switches outside SGLANG_CACHE_POLICY* that change rank-replicated
+    cache decisions, with the policy on or off: SGLANG_MAMBA_KEEP_FORK_STATES
+    (an ack backs up the Mamba states taken during a pending write-through
+    and defers the node's L3 write) and SGLANG_HICACHE_GUARD_LOADED_SPAN
+    (admission issues an L3 lookup again, a collective)."""
+    return {
+        "mamba_keep_fork_states": bool(envs.SGLANG_MAMBA_KEEP_FORK_STATES.get()),
+        "hicache_guard_loaded_span": bool(
+            envs.SGLANG_HICACHE_GUARD_LOADED_SPAN.get()
+        ),
+    }
+
+
+def off_digest() -> str:
+    """The digest a rank whose policy stays off offers: `OFF_DIGEST` with
+    every `env_decision_switches` switch unset (the default), else a digest
+    of the switches, so ranks that disagree on one stop the server too."""
+    switches = env_decision_switches()
+    if not any(switches.values()):
+        return OFF_DIGEST
+    blob = json.dumps(
+        {"policy": "off", "switches": switches}, sort_keys=True, separators=(",", ":")
+    )
+    return hashlib.sha256(blob.encode()).hexdigest()
 
 
 def agree_across_ranks(digest_hex: str, cpu_group) -> None:
@@ -197,8 +225,10 @@ def agree_across_ranks(digest_hex: str, cpu_group) -> None:
             "SGLANG_CACHE_POLICY decision config differs across ranks "
             f"(this rank {digest_hex[:15]}, min {int(lo.item()):015x}, "
             f"max {int(hi.item()):015x}; all zeros = a rank with the policy "
-            "off); every rank must read the same SGLANG_CACHE_POLICY* env, "
-            "files and tokenizer"
+            "off and SGLANG_MAMBA_KEEP_FORK_STATES and "
+            "SGLANG_HICACHE_GUARD_LOADED_SPAN unset); every rank must read the "
+            "same SGLANG_CACHE_POLICY*, SGLANG_MAMBA_KEEP_FORK_STATES and "
+            "SGLANG_HICACHE_GUARD_LOADED_SPAN env, files and tokenizer"
         )
 
 
@@ -440,7 +470,8 @@ class CachePolicyRuntime:
 
     def decision_config(self) -> dict[str, Any]:
         """Everything a rank-replicated decision depends on besides the tree
-        and the request stream: the parameters and the rule switches."""
+        and the request stream: the parameters, the rule switches and the
+        cache switches outside the policy (`env_decision_switches`)."""
         return {
             "params": dataclasses.asdict(self.params),
             "rules": {
@@ -452,6 +483,7 @@ class CachePolicyRuntime:
                 "role_tokens": list(self.role_tokens or ()),
                 "s2_grid": self.s2_grid,
                 "s2_chunk": self.s2_chunk,
+                **env_decision_switches(),
             },
         }
 
@@ -489,13 +521,14 @@ class CachePolicyRuntime:
         ``cpu_group``: the TP CPU group whose ranks must agree on the decision
         config (``agree_across_ranks``); None skips the check (one rank,
         tests). Every rank takes part in the check, also one where the policy
-        stays off (it offers ``OFF_DIGEST``), so ranks that disagree on
-        whether the policy is on stop the server instead of blocking in the
-        collective."""
+        stays off (it offers `off_digest`: ``OFF_DIGEST`` unless a switch of
+        `env_decision_switches` is set), so ranks that disagree on whether
+        the policy is on, or on one of those switches, stop the server
+        instead of blocking in the collective or diverging later."""
         on = self._prepare(tree_cache)
         # Before any decision: every rank must hold the same config (the
         # resolved role tokens and checkpoint grid included), or be off.
-        agree_across_ranks(self.decision_digest() if on else OFF_DIGEST, cpu_group)
+        agree_across_ranks(self.decision_digest() if on else off_digest(), cpu_group)
         if not on:
             return False
         tree_core = self.tree_core
