@@ -1750,7 +1750,8 @@ class TestBudgetAndConditions(unittest.TestCase):
                 (
                     "disaggregation_mode",
                     "decode",
-                    "'decode'; the flag is for the prefill server only",
+                    "'decode'; the flag is for a prefill or non-disaggregated "
+                    "server only",
                 ),
                 (
                     "hicache_host_memory_fraction",

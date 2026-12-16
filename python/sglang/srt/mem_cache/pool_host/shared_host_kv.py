@@ -254,7 +254,8 @@ def validate_shared_host_kv_server_args(
         )
     if getattr(cfg, "disaggregation_mode", None) == "decode":
         problems.append(
-            "--disaggregation-mode is 'decode'; the flag is for the prefill server only"
+            "--disaggregation-mode is 'decode'; the flag is for a prefill or "
+            "non-disaggregated server only"
         )
     if getattr(cfg, "hicache_host_memory_fraction", None) is not None:
         # Resolved to None by an explicit --hicache-ratio or --hicache-size.
