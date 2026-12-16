@@ -313,3 +313,208 @@ fn a_split_remembers_the_suffix_as_the_prefix_continuation() {
     assert_eq!(stats(&tc, prefix).fanout_seen, 2);
     let _ = leaf;
 }
+
+// ---- stage 2: S1 state pins ----
+
+use crate::components::MAMBA;
+use std::collections::HashMap;
+
+fn mamba_policy_core(cap: Option<usize>) -> UnifiedTreeCore<Vec<i64>> {
+    let mut tc = UnifiedTreeCore::new(
+        CacheInitParams {
+            page_size: 1,
+            mamba_cache_chunk_size: Some(256),
+            mamba_max_states_per_path: cap,
+            ..CacheInitParams::default()
+        },
+        vec![FULL, MAMBA],
+    );
+    tc.set_policy_params(true, false, 10.0, 0.5, 1024);
+    tc
+}
+
+/// Insert `key` with a state on its last node (`slot`), or none.
+fn insert_state(tc: &mut UnifiedTreeCore<Vec<i64>>, key: &[i64], slot: Option<i64>) -> NodeId {
+    let key = key.to_vec();
+    let value: Vec<i64> = (0..key.len() as i64).map(|i| 1000 + i).collect();
+    let result = tc.insert(&InsertParams {
+        rotation_base: None,
+        key: &key,
+        namespace: Default::default(),
+        value: Tensor::from_slice(&value),
+        mamba_value: slot.map(|s| Tensor::from_slice(&[s])),
+        mamba_host_value: None,
+        allow_missing_mamba: slot.is_none(),
+        prev_prefix_len: 0,
+        swa_evicted_seqlen: 0,
+        swa_branching_seqlen: None,
+        inserted_len: 0,
+        priority: 0,
+        session_id: None,
+        track_adopted_ranges: false,
+    });
+    result.last_device_node_id.expect("inserted")
+}
+
+fn pin_rules(slots: usize) -> PolicyRules {
+    PolicyRules {
+        state_pin: true,
+        x_s: 100.0,
+        y_on: 2.0,
+        y_off: 1.0,
+        f_on: 2,
+        f_off: 2,
+        state_pin_slots: slots,
+        ..PolicyRules::default()
+    }
+}
+
+fn pinned(tc: &UnifiedTreeCore<Vec<i64>>, id: NodeId) -> bool {
+    tc.policy_pin_flags(id).unwrap() & PIN_STATE != 0
+}
+
+fn has_state(tc: &UnifiedTreeCore<Vec<i64>>, id: NodeId) -> bool {
+    tc.arena.has_device_value(tc.arena.resolve(id).unwrap(), MAMBA)
+}
+
+#[test]
+fn s1_pins_hot_states_by_value_within_the_budget_with_hysteresis() {
+    let mut tc = mamba_policy_core(None);
+    let a = insert_state(&mut tc, &[1, 2], Some(7));
+    let b = insert_state(&mut tc, &[1, 2, 3, 4, 5, 6], Some(8));
+    let c = insert_state(&mut tc, &[9, 9], Some(9));
+    tc.set_policy_rules(pin_rules(1));
+    tc.set_policy_clock(1.0);
+    for _ in 0..3 {
+        admit(&mut tc, &[1, 2, 3, 4, 5, 6, 0]).unwrap();
+    }
+    admit(&mut tc, &[9, 9, 0]).unwrap();
+    let r = tc.policy_recompute_state_pins();
+    // a (span 2) and b (span 4) are hot, c (one admission) is not; the
+    // budget keeps the larger value x span: b.
+    assert_eq!((r.candidates, r.pinned, r.newly, r.unpinned), (2, 1, 1, 0));
+    assert_eq!(r.need_host, vec![b], "a GPU-only pinned state asks for a DRAM copy");
+    assert_eq!(r.without_host, 1);
+    assert!(pinned(&tc, b) && !pinned(&tc, a) && !pinned(&tc, c));
+    assert_eq!(r.digest, fnv1a_words(&[6, 4]));
+    // 15 s later (half-life 10): 3 * 2^-1.5 = 1.06: b stays at y_off = 1,
+    // a would need y_on = 2 to join.
+    tc.set_policy_rules(pin_rules(2));
+    tc.set_policy_clock(16.0);
+    let r = tc.policy_recompute_state_pins();
+    assert_eq!((r.candidates, r.pinned, r.newly, r.unpinned), (1, 1, 0, 0));
+    assert!(pinned(&tc, b) && !pinned(&tc, a));
+    // 30 s later: 0.375 < y_off: unpinned.
+    tc.set_policy_clock(31.0);
+    let r = tc.policy_recompute_state_pins();
+    assert_eq!((r.pinned, r.unpinned), (0, 1));
+    assert!(!pinned(&tc, b));
+    // x_s: a fork (fan-out 2) qualifies at any value, but only while reused
+    // within x_s.
+    admit(&mut tc, &[1, 2, 8]).unwrap();
+    admit(&mut tc, &[1, 2, 7]).unwrap();
+    assert_eq!(stats(&tc, a).fanout_seen, 2);
+    let r = tc.policy_recompute_state_pins();
+    assert!(pinned(&tc, a), "a fork pins: {r:?}");
+    let mut rules = pin_rules(2);
+    rules.x_s = 5.0;
+    tc.set_policy_rules(rules);
+    tc.set_policy_clock(40.0);
+    assert_eq!(tc.policy_recompute_state_pins().pinned, 0);
+    assert_eq!(tc.policy_rule_counters()[4], 5, "pin_recomputes");
+}
+
+#[test]
+fn s1_device_walk_skips_pinned_states_then_takes_them_lowest_value_first() {
+    let mut tc = mamba_policy_core(None);
+    let a = insert_state(&mut tc, &[1], Some(7));
+    let b = insert_state(&mut tc, &[1, 2], Some(8));
+    let c = insert_state(&mut tc, &[1, 2, 3], Some(9));
+    let _leaf = insert_state(&mut tc, &[1, 2, 3, 4], None);
+    tc.set_policy_rules(pin_rules(2));
+    tc.set_policy_clock(1.0);
+    for _ in 0..2 {
+        admit(&mut tc, &[1, 2, 3, 4]).unwrap();
+    }
+    let r = tc.policy_recompute_state_pins();
+    // All three are hot; c has the largest span... all spans are 1 and the
+    // values tie, so node id decides: a, b pinned, c not.
+    assert_eq!(r.pinned, 2);
+    assert!(pinned(&tc, a) && pinned(&tc, b) && !pinned(&tc, c));
+    // One state wanted: the LRU walk passes over a and b and takes c.
+    let mut tracker = HashMap::from([(MAMBA, 0)]);
+    tc.evict_device_start(MAMBA, 1);
+    let (leaf, step) = tc.evict_device_next_node(MAMBA, &tracker);
+    assert_eq!(leaf, None);
+    *tracker.get_mut(&MAMBA).unwrap() += step.tracker.get(&MAMBA).copied().unwrap_or(0);
+    tc.evict_device_end(MAMBA);
+    assert!(has_state(&tc, a) && has_state(&tc, b) && !has_state(&tc, c));
+    assert_eq!(tc.policy_rule_counters()[0], 0);
+    // Two more wanted with only pinned states left: pass 2 takes them, the
+    // lowest value first (b, the last of the pin set), and counts it forced.
+    let mut tracker = HashMap::from([(MAMBA, 0)]);
+    tc.evict_device_start(MAMBA, 1);
+    let (leaf, step) = tc.evict_device_next_node(MAMBA, &tracker);
+    assert_eq!(leaf, None);
+    *tracker.get_mut(&MAMBA).unwrap() += step.tracker.get(&MAMBA).copied().unwrap_or(0);
+    tc.evict_device_end(MAMBA);
+    assert!(has_state(&tc, a) && !has_state(&tc, b));
+    let counters = tc.policy_rule_counters();
+    assert_eq!(counters[0], 1, "pin_forced_evictions");
+    assert_eq!(counters[1], 1, "pin_evicted_device");
+}
+
+#[test]
+fn s1_off_walks_in_plain_lru_order() {
+    let mut tc = mamba_policy_core(None);
+    let a = insert_state(&mut tc, &[1], Some(7));
+    let b = insert_state(&mut tc, &[1, 2], Some(8));
+    let _leaf = insert_state(&mut tc, &[1, 2, 3], None);
+    tc.set_policy_clock(1.0);
+    admit(&mut tc, &[1, 2, 3]).unwrap();
+    // Pins are never set with the rule off, so a is the LRU victim.
+    tc.set_policy_rules(PolicyRules::default());
+    assert_eq!(tc.policy_recompute_state_pins(), PinRecompute::default());
+    tc.evict_device_start(MAMBA, 1);
+    let (leaf, _) = tc.evict_device_next_node(MAMBA, &HashMap::from([(MAMBA, 0)]));
+    tc.evict_device_end(MAMBA);
+    assert_eq!(leaf, None);
+    assert!(!has_state(&tc, a) && has_state(&tc, b));
+    assert_eq!(tc.policy_pin_flags(a), Some(0));
+}
+
+#[test]
+fn s1_path_cap_keeps_pinned_states_and_forks() {
+    let mut tc = mamba_policy_core(Some(1));
+    let a = insert_state(&mut tc, &[1], Some(7));
+    let b = insert_state(&mut tc, &[1, 2], Some(8));
+    let c = insert_state(&mut tc, &[1, 2, 3], Some(9));
+    let d = insert_state(&mut tc, &[1, 2, 3, 4], Some(10));
+    tc.set_policy_rules(pin_rules(1));
+    tc.set_policy_clock(1.0);
+    // c becomes a fork (two distinct continuations).
+    admit(&mut tc, &[1, 2, 3, 5]).unwrap();
+    admit(&mut tc, &[1, 2, 3, 6]).unwrap();
+    // Pin a only.
+    let ai = tc.arena.resolve(a).unwrap();
+    tc.arena.node_mut(ai).policy.pin_flags |= PIN_STATE;
+    let _ = tc.evict_excess_path_states(d).expect("live");
+    assert!(has_state(&tc, a), "pinned");
+    assert!(!has_state(&tc, b), "the cap still removes the rest");
+    assert!(has_state(&tc, c), "fork: {:?}", stats(&tc, c));
+    assert!(has_state(&tc, d), "tail");
+    assert_eq!(tc.policy_rule_counters()[3], 2, "cap_exempt_skips");
+    // S2 boundary bit, S1 off: only the boundary is kept.
+    let mut tc = mamba_policy_core(Some(1));
+    let a = insert_state(&mut tc, &[1], Some(7));
+    let b = insert_state(&mut tc, &[1, 2], Some(8));
+    let c = insert_state(&mut tc, &[1, 2, 3], Some(9));
+    tc.set_policy_rules(PolicyRules {
+        boundary_states: true,
+        ..PolicyRules::default()
+    });
+    assert!(tc.policy_mark_boundary(a));
+    assert_eq!(stats(&tc, a).class, CLASS_POLICY_BOUNDARY);
+    let _ = tc.evict_excess_path_states(c).expect("live");
+    assert!(has_state(&tc, a) && !has_state(&tc, b) && has_state(&tc, c));
+}

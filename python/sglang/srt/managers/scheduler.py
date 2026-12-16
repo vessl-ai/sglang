@@ -4652,6 +4652,11 @@ class Scheduler(
     ) -> NextBatchPlan:
         self.process_pending_chunked_abort()
         self._process_hicache_events()
+        # INF-1099 stage 2: periodic S1 pin recomputation (same step on every
+        # rank; only with SGLANG_CACHE_POLICY_STATE_PIN=1).
+        policy = get_cache_policy()
+        if policy.enabled and policy.state_pin:
+            policy.tick(self.tree_cache)
 
         staged = []
         if self.dllm_config is not None:

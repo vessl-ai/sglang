@@ -966,3 +966,36 @@ class UnifiedTreeCoreInterface(ABC):
         """What S1/K1 would pin and which S2 boundaries would be created, in
         `cache_policy_stats.DRYRUN_FIELDS` order; acts on nothing."""
         raise NotImplementedError
+
+    def set_policy_rules(
+        self,
+        state_pin: bool,
+        boundary_states: bool,
+        x_s: float,
+        y_on: float,
+        y_off: float,
+        f_on: int,
+        f_off: int,
+        state_pin_slots: int,
+        pin_cost_bonus: float,
+    ) -> None:
+        """Stage-2 rules: S1 state pins (an eviction class) and S2's path-cap
+        exemption for boundary states. Turning S1 off clears every pin."""
+        raise NotImplementedError
+
+    def policy_recompute_state_pins(self) -> tuple:
+        """S1: recompute the pin set; (candidates, pinned, newly, unpinned,
+        need_host node ids, without_host, digest)."""
+        raise NotImplementedError
+
+    def policy_rule_counters(self) -> list[int]:
+        """Rule counters in `cache_policy_stats.RULE_COUNTER_FIELDS` order."""
+        raise NotImplementedError
+
+    def policy_pin_flags(self, node_id: NodeId) -> Optional[int]:
+        """A node's PIN_* bits, or None for a stale handle."""
+        raise NotImplementedError
+
+    def policy_mark_boundary(self, node_id: NodeId) -> bool:
+        """Mark a node whose state S2 published at a structural boundary."""
+        raise NotImplementedError

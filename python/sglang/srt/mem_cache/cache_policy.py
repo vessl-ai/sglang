@@ -68,6 +68,18 @@ class CachePolicyParams:
     kv_pin_tokens_device: int = 2_000_000
     kv_pin_tokens_host: int = 8_000_000
     s2_min_fanout: int = 2
+    # S1 (SGLANG_CACHE_POLICY_STATE_PIN=1) reads y_on, f_on and
+    # state_pin_slots above and: a candidate was reused within x_s seconds;
+    # a pinned state stays pinned while its decayed count >= y_off or its
+    # distinct continuations >= f_off; the pin set is recomputed every
+    # pin_period_s of cache clock; under --radix-eviction-policy state_cost a
+    # pinned state's priority rises by pin_cost_bonus. Defaults and their
+    # evidence: w24 REPORT.md section 3.
+    x_s: float = 900.0
+    y_off: float = 2.0
+    f_off: int = 2
+    pin_period_s: float = 5.0
+    pin_cost_bonus: float = 1e12
 
     def __post_init__(self):
         if not self.half_life_s > 0:
@@ -87,6 +99,12 @@ class CachePolicyParams:
                 raise ValueError(f"{name} must be >= 0")
         if self.f_on > 0xFFFF or self.s2_min_fanout > 0xFFFF:
             raise ValueError("f_on and s2_min_fanout must fit in 16 bits")
+        if not 0.0 <= self.y_off <= self.y_on:
+            raise ValueError("need 0 <= y_off <= y_on")
+        if not 1 <= self.f_off <= self.f_on:
+            raise ValueError("need 1 <= f_off <= f_on")
+        if not (self.x_s >= 0 and self.pin_period_s >= 0 and self.pin_cost_bonus >= 0):
+            raise ValueError("x_s, pin_period_s and pin_cost_bonus must be >= 0")
 
     def canonical_json(self) -> str:
         return json.dumps(dataclasses.asdict(self), sort_keys=True, separators=(",", ":"))
@@ -222,12 +240,19 @@ def _component_name(ct) -> str:
 _STAMP_ON: Optional[bool] = None
 
 
+def stats_wanted() -> bool:
+    """The statistics are on when asked for or when a rule needs them."""
+    return bool(
+        envs.SGLANG_CACHE_POLICY_STATS.get() or envs.SGLANG_CACHE_POLICY_STATE_PIN.get()
+    )
+
+
 def stamp_cache_ts(recv_reqs) -> None:
     """Attention-TP rank 0, before the broadcast: stamp each generate request
     that has no stamp yet (a later PP stage keeps the first stage's)."""
     global _STAMP_ON
     if _STAMP_ON is None:
-        _STAMP_ON = bool(envs.SGLANG_CACHE_POLICY_STATS.get())
+        _STAMP_ON = stats_wanted()
     if not _STAMP_ON or not recv_reqs:
         return
     from sglang.srt.managers.io_struct import (
@@ -247,8 +272,19 @@ def stamp_cache_ts(recv_reqs) -> None:
 
 
 class CachePolicyRuntime:
-    def __init__(self, stats_on: bool, dryrun_on: bool, raw_params: Optional[str]):
+    def __init__(
+        self,
+        stats_on: bool,
+        dryrun_on: bool,
+        raw_params: Optional[str],
+        state_pin: bool = False,
+    ):
+        # A rule needs the statistics, so it turns them on.
+        stats_on = stats_on or state_pin
         self.stats_on = stats_on
+        self.state_pin = state_pin
+        self._last_pin_clock: Optional[float] = None
+        self.last_pins: Optional[tuple] = None
         self.dryrun_on = dryrun_on and stats_on
         self.params = (
             load_cache_policy_params(raw_params) if stats_on else CachePolicyParams()
@@ -273,7 +309,10 @@ class CachePolicyRuntime:
     def decision_config(self) -> dict[str, Any]:
         """Everything a rank-replicated decision depends on besides the tree
         and the request stream: the parameters and the rule switches."""
-        return {"params": dataclasses.asdict(self.params)}
+        return {
+            "params": dataclasses.asdict(self.params),
+            "rules": {"state_pin": self.state_pin},
+        }
 
     def decision_digest(self) -> str:
         blob = json.dumps(self.decision_config(), sort_keys=True, separators=(",", ":"))
@@ -315,6 +354,27 @@ class CachePolicyRuntime:
         self.page_size = max(1, int(getattr(tree_cache, "page_size", 1) or 1))
         # Before any decision: every rank must hold the same config.
         agree_across_ranks(self.decision_digest(), cpu_group)
+        if self.state_pin:
+            try:
+                tree_core.set_policy_rules(
+                    True,
+                    False,
+                    p.x_s,
+                    p.y_on,
+                    p.y_off,
+                    p.f_on,
+                    p.f_off,
+                    p.state_pin_slots,
+                    p.pin_cost_bonus,
+                )
+            except (AttributeError, NotImplementedError) as e:
+                # Every rank loads the same module, so every rank lands here.
+                logger.warning(
+                    "SGLANG_CACHE_POLICY_STATE_PIN=1 but the tree core lacks the "
+                    "stage-2 rules (%s); S1 off. Overlay the matching TreeCore module.",
+                    e,
+                )
+                self.state_pin = False
         self.enabled = True
         obs.summary_hooks.append(self.summary_blocks)
         logger.info(
@@ -421,6 +481,65 @@ class CachePolicyRuntime:
     def _record_release(self, node_id, tail):
         return self.tree_core.record_policy_release(node_id, tail)
 
+    # ---- stage-2 rules (scheduler loop, every rank, same step) ----
+
+    def tick(self, tree_cache) -> None:
+        """Called once per scheduler step after the HiCache events. S1:
+        recompute the pin set every ``pin_period_s`` of cache clock (the clock
+        advances only at intake, so every rank crosses the period at the
+        same step) and secure a DRAM copy of each pinned GPU-only state."""
+        if not self.enabled or not self.state_pin:
+            return
+        last = self._last_pin_clock
+        if last is not None and self.clock - last < self.params.pin_period_s:
+            return
+        self._last_pin_clock = self.clock
+        t0 = time.perf_counter_ns()
+        rec = self._recompute_pins()
+        self.ns["pins"] += time.perf_counter_ns() - t0
+        candidates, pinned, newly, unpinned, need_host, without_host, _ = rec
+        self.counters["pin_newly"] += newly
+        self.counters["pin_unpinned"] += unpinned
+        issued = pending = failed = 0
+        if need_host:
+            t0 = time.perf_counter_ns()
+            backup = getattr(tree_cache, "policy_back_up_pinned_states", None)
+            if backup is None:
+                failed = len(need_host)
+            else:
+                issued, pending, failed = backup(need_host)
+            self.ns["pin_backup"] += time.perf_counter_ns() - t0
+        self.counters["pin_host_backups"] += issued
+        self.counters["pin_host_pending"] += pending
+        # A pinned GPU-only state whose DRAM copy could not be issued.
+        self.counters["pin_without_host"] += failed
+        self.last_pins = (candidates, pinned, newly, unpinned, without_host - issued)
+
+    @rank_consensus(same_params=True, same_results=True)
+    def _recompute_pins(self):
+        return self.tree_core.policy_recompute_state_pins()
+
+    def rules_block(self) -> Optional[dict[str, Any]]:
+        if not self.state_pin:
+            return None
+        from sglang.srt.mem_cache.unified_cache.cache_policy_stats import (
+            RULE_COUNTER_FIELDS,
+        )
+
+        block: dict[str, Any] = dict(
+            zip(RULE_COUNTER_FIELDS, self.tree_core.policy_rule_counters())
+        )
+        if self.last_pins is not None:
+            candidates, pinned, newly, unpinned, without_host = self.last_pins
+            block["pins"] = {
+                "candidates": candidates,
+                "pinned": pinned,
+                "newly": newly,
+                "unpinned": unpinned,
+                "without_host_now": without_host,
+            }
+        return block
+
     # ---- observer output (writer rank) ----
 
     def drain_evictions(self) -> None:
@@ -488,6 +607,7 @@ class CachePolicyRuntime:
                     "idle": None if math.isnan(r[9]) else round(r[9], 3),
                     "state": ("d" if r[10] & 1 else "") + ("h" if r[10] & 2 else ""),
                     "kv": ("d" if r[10] & 4 else "") + ("h" if r[10] & 8 else ""),
+                    "pin": ("s" if r[10] & 16 else "") + ("b" if r[10] & 32 else ""),
                 }
                 for r in top
             ],
@@ -512,6 +632,9 @@ class CachePolicyRuntime:
                 for key in sorted(self.evict_idle)
             },
         }
+        rules = self.rules_block()
+        if rules is not None:
+            block["rules"] = rules
         if self.dryrun_on:
             from sglang.srt.mem_cache.unified_cache.cache_policy_stats import (
                 DRYRUN_FIELDS,
@@ -577,14 +700,18 @@ def get_cache_policy() -> CachePolicyRuntime:
             bool(envs.SGLANG_CACHE_POLICY_STATS.get()),
             bool(envs.SGLANG_CACHE_POLICY_DRYRUN.get()),
             envs.SGLANG_CACHE_POLICY.get(),
+            state_pin=bool(envs.SGLANG_CACHE_POLICY_STATE_PIN.get()),
         )
     return _RUNTIME
 
 
 def reset_cache_policy_for_test(
-    stats_on: bool, dryrun_on: bool = False, raw_params: Optional[str] = None
+    stats_on: bool,
+    dryrun_on: bool = False,
+    raw_params: Optional[str] = None,
+    **rules,
 ) -> CachePolicyRuntime:
     global _RUNTIME, _STAMP_ON
-    _RUNTIME = CachePolicyRuntime(stats_on, dryrun_on, raw_params)
-    _STAMP_ON = stats_on
+    _RUNTIME = CachePolicyRuntime(stats_on, dryrun_on, raw_params, **rules)
+    _STAMP_ON = _RUNTIME.stats_on
     return _RUNTIME
