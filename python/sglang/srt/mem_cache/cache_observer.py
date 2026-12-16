@@ -77,6 +77,12 @@ startup, not per interval. A summary is written from a hook (a request
 finishing or host KV being freed) once SGLANG_CACHE_OBS_SUMMARY_S has passed,
 so an idle server writes none.
 
+With SGLANG_CACHE_POLICY_STATS=1 (INF-1099 stage 1) the prefill req line has
+a ``reuse`` block (the admission's credit: anchor node, its depth, nodes
+credited, whether the prompt continued past it, fan-out, admission count,
+decayed count, and the gap since an earlier prompt ended there) and the
+summary has ``nodestats`` and ``policy`` blocks; see mem_cache/cache_policy.py.
+
 Host eviction (summary ``evict``): for every node whose host KV is freed,
 size (tokens), age (s since its pages reached DRAM), idle (s since their last
 DRAM -> GPU load or arrival) as log2 histograms, and host_loads (DRAM -> GPU
@@ -187,6 +193,9 @@ class CacheObserver:
         # rid -> its L3 prefetch outcome, until the request is released.
         self._pending_pf: OrderedDict[str, dict] = OrderedDict()
         self.prefetch_stats_fn = None
+        # Callables returning extra summary blocks (the cache policy's
+        # nodestats/policy blocks, INF-1099 stage 1).
+        self.summary_hooks: list = []
 
     # ---- setup ----
 
@@ -491,6 +500,8 @@ class CacheObserver:
         # while queued): its only attempt.
         pf = adm["pf"] if adm is not None else last_pf
         tail = self.classify_tail(req.origin_input_ids)
+        # The cache policy's release hook reads it instead of classifying again.
+        req.obs_tail = tail
         if adm is not None:
             reused = adm["reused"]
             rec.update(
@@ -536,6 +547,11 @@ class CacheObserver:
                         * self.page_size,
                     )
                     self.counters["l3_state_miss_tokens"] += rec["l3_state_miss"]
+        reuse = getattr(req, "policy_admission", None)
+        if reuse is not None:
+            from sglang.srt.mem_cache.cache_policy import CachePolicyRuntime
+
+            rec["reuse"] = CachePolicyRuntime.req_block(req)
         rec["tail"] = tail
         key = adm["prompt_key"] if adm is not None else None
         if key is not None:
@@ -643,6 +659,13 @@ class CacheObserver:
                 rec["prefetch"] = dict(self.prefetch_stats_fn())
             except Exception:
                 pass
+        for hook in self.summary_hooks:
+            try:
+                rec.update(hook())
+            except Exception:
+                self.counters["obs_errors"] += 1
+                if self.counters["obs_errors"] == 1:
+                    logger.exception("CACHEOBS summary hook failed")
         self.emit(rec)
 
 

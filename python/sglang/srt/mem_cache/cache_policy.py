@@ -17,6 +17,13 @@ the statistics, i.e. the unified radix cache's Rust or Python tree core):
   continuation there (PD prefill below checkpoint level 3 never inserts it).
 - release: a finished request stamps its prompt-end node with the cache clock
   and its prompt-tail class.
+
+Output, with SGLANG_CACHE_OBS=1, on the observer's writer rank: a ``reuse``
+block on each prefill ``kind=req`` line and ``nodestats``/``policy`` blocks
+on each summary line (eviction histograms from the tree core's eviction
+export, per-tail-class return-gap histograms, the cost of these hooks, and
+with SGLANG_CACHE_POLICY_DRYRUN=1 what S1/K1 would pin and which S2
+boundaries would be created).
 """
 
 from __future__ import annotations
@@ -152,6 +159,10 @@ class _Hist:
         return out
 
 
+def _component_name(ct) -> str:
+    return str(getattr(ct, "_name", int(ct)))
+
+
 _STAMP_ON: Optional[bool] = None
 
 
@@ -214,10 +225,15 @@ class CachePolicyRuntime:
                 type(tree_cache).__name__,
             )
             return False
+        from sglang.srt.mem_cache.cache_observer import get_cache_observer
+
+        obs = get_cache_observer()
+        # Only the observer's writer drains the export, so only it fills it.
+        self.export_evictions = bool(obs.enabled and obs.writer())
         p = self.params
         try:
             tree_core.set_policy_params(
-                True, False, p.half_life_s, p.gap_alpha, p.evicted_cap
+                True, self.export_evictions, p.half_life_s, p.gap_alpha, p.evicted_cap
             )
         except (AttributeError, NotImplementedError) as e:
             logger.warning(
@@ -228,11 +244,14 @@ class CachePolicyRuntime:
             return False
         self.tree_core = tree_core
         self.enabled = True
+        obs.summary_hooks.append(self.summary_blocks)
         logger.info(
             "Cache policy statistics on (stage 1, no behaviour change): "
-            "params %s digest %s",
+            "params %s digest %s dryrun=%s export_evictions=%s",
             p.canonical_json(),
             p.digest(),
+            self.dryrun_on,
+            self.export_evictions,
         )
         return True
 
@@ -310,10 +329,144 @@ class CachePolicyRuntime:
         self.counters["releases"] += 1
         if not ok:
             self.counters["releases_unrecorded"] += 1
+        if self.export_evictions and self.counters["releases"] % 64 == 0:
+            self.drain_evictions()
 
     @rank_consensus(same_params=True, same_results=True)
     def _record_release(self, node_id, tail):
         return self.tree_core.record_policy_release(node_id, tail)
+
+    # ---- observer output (writer rank) ----
+
+    def drain_evictions(self) -> None:
+        if not self.export_evictions:
+            return
+        t0 = time.perf_counter_ns()
+        rows, dropped = self.tree_core.take_policy_evicted_stats()
+        self.counters["evicted_rows_dropped"] += dropped
+        for (
+            _node,
+            ct,
+            dev_tokens,
+            host_tokens,
+            _depth,
+            _len,
+            count,
+            value,
+            _gap,
+            idle,
+            fanout,
+            klass,
+        ) in rows:
+            tier = "dev" if dev_tokens else "host"
+            key = f"{tier}:{_component_name(ct)}"
+            tokens = dev_tokens or host_tokens
+            self.counters["evicted_rows"] += 1
+            if count == 0:
+                self.evict_never_reused_tokens[key] += tokens
+                self.evict_idle[key].add(-1, tokens)
+            else:
+                self.evict_idle[key].add(idle, tokens)
+            self.evict_value[key].add(value, tokens)
+            self.evict_fanout[key][min(fanout, 9)] += tokens
+            self.evict_class[key][klass] += tokens
+        self.ns["drain"] += time.perf_counter_ns() - t0
+
+    def summary_blocks(self) -> dict[str, Any]:
+        if not self.enabled:
+            return {}
+        out: dict[str, Any] = {}
+        p = self.params
+        t0 = time.perf_counter_ns()
+        nodes, with_reuse, fanout_hist, class_hist, decayed, top = (
+            self.tree_core.policy_stats_snapshot(p.snapshot_top_k)
+        )
+        snap_ns = time.perf_counter_ns() - t0
+        out["nodestats"] = {
+            "clock": round(self.clock, 3),
+            "nodes": nodes,
+            "reused": with_reuse,
+            "fanout": dict(zip(("0", "1", "2", "3-4", "5-8", "9+"), fanout_hist)),
+            "class": dict(zip(("unknown", "shared", "prompt_end", "other"), class_hist)),
+            "decayed_log2": {str(b): n for b, n in decayed},
+            "top": [
+                {
+                    "node": r[0],
+                    "depth": r[1],
+                    "len": r[2],
+                    "value": round(r[3], 3),
+                    "count": r[4],
+                    "gap": None if math.isnan(r[5]) else round(r[5], 3),
+                    "fanout": r[6],
+                    "class": r[7],
+                    "tail": tail_name(r[8]),
+                    "idle": None if math.isnan(r[9]) else round(r[9], 3),
+                    "state": ("d" if r[10] & 1 else "") + ("h" if r[10] & 2 else ""),
+                    "kv": ("d" if r[10] & 4 else "") + ("h" if r[10] & 8 else ""),
+                }
+                for r in top
+            ],
+        }
+        self.drain_evictions()
+        block: dict[str, Any] = {
+            "params_digest": p.digest(),
+            "counters": dict(self.counters),
+            "us": {k: round(v / 1000.0, 1) for k, v in self.ns.items()},
+            "snapshot_us": round(snap_ns / 1000.0, 1),
+            "wall_s": round(time.monotonic() - self._started, 1),
+            "gap_by_tail_s": {k: h.dump(False) for k, h in sorted(self.gap_by_tail.items())},
+            "evict": {
+                key: {
+                    "idle_s": self.evict_idle[key].dump(),
+                    "value": self.evict_value[key].dump(),
+                    "fanout_tokens": {str(k): v for k, v in sorted(self.evict_fanout[key].items())},
+                    "class_tokens": {str(k): v for k, v in sorted(self.evict_class[key].items())},
+                    "never_reused_tokens": self.evict_never_reused_tokens[key],
+                }
+                for key in sorted(self.evict_idle)
+            },
+        }
+        if self.dryrun_on:
+            from sglang.srt.mem_cache.unified_cache.cache_policy_stats import (
+                DRYRUN_FIELDS,
+            )
+
+            t0 = time.perf_counter_ns()
+            values = self.tree_core.policy_dryrun(
+                p.y_on,
+                p.f_on,
+                p.state_pin_slots,
+                p.kv_pin_tokens_device,
+                p.kv_pin_tokens_host,
+                p.s2_min_fanout,
+            )
+            block["dryrun"] = {
+                name: (f"{v:016x}" if name.endswith("digest") else v)
+                for name, v in zip(DRYRUN_FIELDS, values)
+            }
+            block["dryrun_us"] = round((time.perf_counter_ns() - t0) / 1000.0, 1)
+        out["policy"] = block
+        return out
+
+    @staticmethod
+    def req_block(req) -> Optional[dict]:
+        rec = getattr(req, "policy_admission", None)
+        if rec is None:
+            return None
+        anchor, depth, credited, continues, fanout, count, decayed, gap, end_tail, klass = rec
+        return {
+            "anchor": anchor,
+            "depth": depth,
+            "credited": credited,
+            "continues": continues,
+            "fanout": fanout,
+            "count": count,
+            "decayed": round(decayed, 3),
+            "gap_s": None if gap is None else round(gap, 3),
+            "prev_tail": tail_name(end_tail) if gap is not None else None,
+            "class": klass,
+        }
+
 
 _RUNTIME: Optional[CachePolicyRuntime] = None
 
