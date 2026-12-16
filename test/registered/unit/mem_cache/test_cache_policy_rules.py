@@ -18,7 +18,9 @@ rules that change cache decisions.
 
 HiCache is faked at the cache boundary as in test_mamba_fork_state_backup.py.
 Both tree cores run every tree test: the Python mirror, and the production
-Rust module when it loads.
+Rust module when it loads. Without the Rust module a cross-core comparison is
+reported skipped, not passed (`_assert_parity`); with
+SGLANG_TEST_REQUIRE_RUST_TREE_CORE=1 a missing module fails the suite.
 """
 
 import json
@@ -29,20 +31,25 @@ import tempfile
 import types
 import unittest
 from array import array
+from collections import deque
 from datetime import timedelta
-from types import SimpleNamespace
+from types import MethodType, SimpleNamespace
 from unittest.mock import MagicMock, patch
 
 import torch
 
 from sglang.srt.managers.req_types import FINISH_LENGTH
-from sglang.srt.managers.schedule_batch import Req
+from sglang.srt.managers.schedule_batch import Req, ScheduleBatch
 from sglang.srt.managers.schedule_policy import (
     AddReqResult,
     PrefillAdder,
     _PrefillAdmission,
 )
 from sglang.srt.mem_cache.base_prefix_cache import EvictParams, MatchPrefixParams
+from sglang.srt.mem_cache.buffer_mode.pipeline import (
+    BufferModePipeline,
+    _UnifiedBackupIntent,
+)
 from sglang.srt.mem_cache.cache_observer import reset_cache_observer_for_test
 from sglang.srt.mem_cache.cache_policy import (
     CachePolicyParams,
@@ -51,15 +58,24 @@ from sglang.srt.mem_cache.cache_policy import (
     reset_cache_policy_for_test,
     structural_boundaries,
 )
+from sglang.srt.mem_cache.common import checkpoint_kv_cache
+from sglang.srt.mem_cache.hicache_storage import PoolHitPolicy, PoolName, PoolTransfer
+from sglang.srt.mem_cache.hybrid_cache.hybrid_cache_controller import (
+    HybridCacheController,
+)
 from sglang.srt.mem_cache.radix_cache import RadixKey
 from sglang.srt.mem_cache.static_kv_storage import acquire_rows
 from sglang.srt.mem_cache.unified_cache.cache_policy_stats import (
     CLASS_POLICY_BOUNDARY,
+    CLASS_PROMPT_END,
     PIN_BOUNDARY,
     PIN_STATE,
     RULE_COUNTER_FIELDS,
 )
 from sglang.srt.mem_cache.unified_cache.component_type import ComponentType
+from sglang.srt.mem_cache.unified_cache.unified_cache_linker import (
+    UnifiedCacheLinkerWrapper,
+)
 from sglang.srt.sampling.sampling_params import SamplingParams
 from sglang.test.ci.ci_register import register_cpu_ci
 from sglang.test.kits.unified_radix_cache import fixtures
@@ -165,10 +181,27 @@ def _ack_all(cache):
 
 def _backends():
     cache, _, _ = _build("rust")
-    return ["python", "rust"] if cache._tree_core_backend == "rust" else ["python"]
+    if cache._tree_core_backend == "rust":
+        return ["python", "rust"]
+    if os.environ.get("SGLANG_TEST_REQUIRE_RUST_TREE_CORE") == "1":
+        raise RuntimeError(
+            "SGLANG_TEST_REQUIRE_RUST_TREE_CORE=1 but the Rust tree core module "
+            "did not load; build it or unset the variable"
+        )
+    return ["python"]
 
 
 BACKENDS = _backends()
+RUST_MISSING = "Rust tree core module not built: the cross-core parity is unchecked"
+
+
+def _assert_parity(test, out):
+    """Both cores gave the same result. Without the Rust module there is
+    nothing to compare, so the test reports a skip instead of a pass."""
+    if "rust" not in BACKENDS:
+        test.skipTest(RUST_MISSING)
+    test.assertEqual(sorted(out), ["python", "rust"], "a core gave no result")
+    test.assertEqual(out["python"], out["rust"])
 _RID = iter(range(1_000_000))
 
 
@@ -283,22 +316,52 @@ def _agree_worker(rank, rendezvous, raw_by_rank, out):
         torch.distributed.destroy_process_group()
 
 
-def _run_two_ranks(raw_by_rank):
+def _attach_worker(rank, rendezvous, on_by_rank, out):
+    """`attach` on a rank whose policy is on (a cache that keeps the
+    statistics) or off, as the scheduler calls it."""
+    torch.distributed.init_process_group(
+        "gloo",
+        init_method=f"file://{rendezvous}",
+        rank=rank,
+        world_size=2,
+        timeout=timedelta(seconds=60),
+    )
+    try:
+        rt = reset_cache_policy_for_test(on_by_rank[rank])
+        tree_cache = SimpleNamespace(
+            tree_core=SimpleNamespace(set_policy_params=lambda *args: None),
+            page_size=PAGE,
+        )
+        try:
+            on = rt.attach(tree_cache, torch.distributed.group.WORLD)
+            out.put((rank, "on" if on else "off"))
+        except RuntimeError as e:
+            out.put((rank, "mismatch" if "differs across ranks" in str(e) else repr(e)))
+    finally:
+        torch.distributed.destroy_process_group()
+
+
+def _run_two_ranks(arg_by_rank, worker=_agree_worker):
     ctx = mp.get_context("spawn")
     out = ctx.Queue()
     with tempfile.TemporaryDirectory() as tmp:
         procs = [
             ctx.Process(
-                target=_agree_worker,
-                args=(rank, os.path.join(tmp, "rdv"), raw_by_rank, out),
+                target=worker,
+                args=(rank, os.path.join(tmp, "rdv"), arg_by_rank, out),
             )
             for rank in range(2)
         ]
         for p in procs:
             p.start()
-        results = dict(out.get(timeout=120) for _ in procs)
-        for p in procs:
-            p.join(timeout=60)
+        try:
+            # A rank blocked in the collective never reports: the get times out.
+            results = dict(out.get(timeout=120) for _ in procs)
+        finally:
+            for p in procs:
+                p.join(timeout=60)
+                if p.is_alive():
+                    p.terminate()
     return results
 
 
@@ -309,6 +372,20 @@ class TestParamsAgreement(CustomTestCase):
         )
         self.assertEqual(
             _run_two_ranks(["y_on:3", "y_on:4"]), {0: "mismatch", 1: "mismatch"}
+        )
+
+    def test_ranks_that_disagree_on_on_or_off_stop_instead_of_blocking(self):
+        """Review r1 nit 9: a rank whose policy stays off still takes part in
+        the check, so the other rank raises instead of waiting forever."""
+        self.assertEqual(
+            _run_two_ranks([True, False], _attach_worker),
+            {0: "mismatch", 1: "mismatch"},
+        )
+        self.assertEqual(
+            _run_two_ranks([False, False], _attach_worker), {0: "off", 1: "off"}
+        )
+        self.assertEqual(
+            _run_two_ranks([True, True], _attach_worker), {0: "on", 1: "on"}
         )
 
     def test_no_group_or_one_rank_skips_the_check(self):
@@ -378,7 +455,8 @@ class TestStatePins(CustomTestCase):
                 c = _counters(cache)
                 self.assertEqual(c["pin_forced_evictions"], 0)
                 self.assertEqual(c["pin_evicted_device"], 0)
-                out[backend] = c
+                out[backend] = (c, _state(cache, p), _state(cache, a), rt.last_pins)
+        _assert_parity(self, out)
 
     def test_an_all_pinned_pool_still_frees_lowest_value_first(self):
         out = {}
@@ -396,8 +474,44 @@ class TestStatePins(CustomTestCase):
                 cache.evict(EvictParams(mamba_num=1))
                 self.assertFalse(_state(cache, p)[0])
                 out[backend] = _counters(cache)
-        if len(out) == 2:
-            self.assertEqual(out["python"], out["rust"])
+        _assert_parity(self, out)
+
+    def test_the_host_walk_never_takes_a_host_locked_pinned_state(self):
+        """Review r1 bug 1. P and A are pinned and both have DRAM copies. An
+        L3 write holds P's host lock while device pressure tombstones P's GPU
+        state, which puts P into the host LRU. Host pressure with only pinned
+        states left takes A (pass 2) and must stop at the locked P; after the
+        lock is gone, P is taken."""
+        out = {}
+        for backend in BACKENDS:
+            with self.subTest(backend=backend):
+                rt, cache, p, a = self._two_states(backend, slots=2)
+                self.assertTrue(_pinned(cache, p) and _pinned(cache, a))
+                self.assertEqual((_state(cache, p), _state(cache, a)), ((True, True), (True, True)))
+                lock = cache.inc_host_lock_ref(p)
+                cache.evict(EvictParams(mamba_num=1))  # A, the lower value
+                cache.evict(EvictParams(mamba_num=1))  # P: host-only, locked
+                self.assertEqual((_state(cache, p), _state(cache, a)), ((False, True), (False, True)))
+                host_frees = []
+
+                def drain(frees):
+                    # The fake controller has no host pool: record and drop.
+                    host_frees.append({int(ct): len(v) for ct, v in frees.items() if v})
+                    frees.clear()
+
+                cache._drain_host_frees = drain
+                cache.evict_host(2, MAMBA)
+                self.assertEqual(_state(cache, p), (False, True), "locked: kept")
+                self.assertEqual(_counters(cache)["pin_forced_evictions"], 3)
+                self.assertEqual(_counters(cache)["pin_evicted_host"], 1)
+                cache.dec_host_lock_ref(p, lock.to_dec_params())
+                cache.evict_host(1, MAMBA)
+                # Taken: its state, or the whole node as a host leaf.
+                if cache.tree_core.policy_pin_flags(p) is not None:
+                    self.assertEqual(_state(cache, p), (False, False), "unlocked: taken")
+                self.assertEqual(_counters(cache)["pin_evicted_host"], 2)
+                out[backend] = (_counters(cache), host_frees)
+        _assert_parity(self, out)
 
     def test_a_pinned_gpu_only_state_gets_a_dram_copy(self):
         """The N1 sequence: C's fork state lands on a node whose write-through
@@ -502,8 +616,7 @@ class TestStatePins(CustomTestCase):
                     (False, False, (0, 0, 0, 1, 0)),
                 ],
             )
-        if len(out) == 2:
-            self.assertEqual(out["python"], out["rust"])
+        _assert_parity(self, out)
 
 
 def _pin_script(backend, mode):
@@ -640,20 +753,46 @@ class TestBoundaryPositions(CustomTestCase):
         rt = self._rt("", mid_states=True,
                       raw_params=json.dumps({"s4_interval": 32, "s4_states_per_s": 0.5, "s4_burst": 1}))
         rt.clock = 10.0  # white box: no tree core behind this runtime
+        rt._mark_boundary = lambda node_id: True
         req = SimpleNamespace(rid="x", policy_bounds=((32, "s"), (64, "s")))
         self.assertEqual(rt.boundary_in_extend(req, 0, 100, 16), 64)
-        # Publishing spends the one token of the bucket ...
-        rt._mark_boundary = lambda node_id: True
-        rt.on_checkpoint_insert(req, None, 7, 64, existed=False)
-        self.assertEqual(rt.counters["s2_published_s"], 1)
+        # Picking spends the one state of the bucket, before anything is
+        # published, so another request of the same pass cannot take it
+        # (review r1 nit 8: the bucket never goes below zero).
+        self.assertEqual(rt._s4_tokens, 0.0)
         other = SimpleNamespace(rid="y", policy_bounds=((32, "s"),))
         self.assertIsNone(rt.boundary_in_extend(other, 0, 100, 16))
         self.assertFalse(rt.is_boundary(other, 32))
+        self.assertIsNone(rt.truncate_extend(other, 0, 100, (None,), False))
         self.assertGreaterEqual(rt.counters["s4_skipped_budget"], 1)
-        # ... a position already picked stays a boundary; 2 s refill one.
+        rt.on_checkpoint_insert(req, None, 7, 64, existed=False)
+        self.assertEqual(rt.counters["s2_published_s"], 1)
+        self.assertEqual(rt._s4_tokens, 0.0)
+        # A position already picked stays a boundary; 2 s refill one.
         self.assertTrue(rt.is_boundary(req, 64))
         rt.clock = 12.0
         self.assertEqual(rt.boundary_in_extend(other, 0, 100, 16), 32)
+        self.assertEqual(rt._s4_tokens, 0.0)
+        # A pick that publishes nothing gives its state back: the state
+        # existed, or no slot was free.
+        rt.on_checkpoint_insert(other, None, 8, 32, existed=True)
+        self.assertEqual(rt.counters["s2_skipped_exists_s"], 1)
+        self.assertEqual(rt._s4_tokens, 1.0)
+        third = SimpleNamespace(rid="z", policy_bounds=((32, "s"),))
+        self.assertTrue(rt.is_boundary(third, 32))
+        self.assertEqual(rt._s4_tokens, 0.0)
+        rt.on_no_slot(third, 32)
+        rt.on_no_slot(third, 32)  # asked twice, refunded once
+        self.assertEqual(rt.counters["s2_skipped_no_slot"], 2)
+        self.assertEqual(rt._s4_tokens, 1.0)
+        # A cut the adder takes back (the request waits) gives it back too.
+        fourth = SimpleNamespace(rid="w", policy_bounds=((32, "s"),))
+        self.assertEqual(rt.truncate_extend(fourth, 0, 100, (None,), False), 32)
+        self.assertEqual(rt._s4_tokens, 0.0)
+        rt.cancel_cut(fourth, 32)
+        self.assertEqual(rt._s4_tokens, 1.0)
+        self.assertNotIn(32, fourth.policy_picked)
+        self.assertIsNone(fourth.policy_cut_kind)
 
 
 def _unfinished_checkpoint(
@@ -706,7 +845,7 @@ S2_OTHER = S2_PROMPT[:13] + [USER] + list(range(700, 718))
 
 
 class TestBoundaryStates(CustomTestCase):
-    def _run(self, backend, kinds, mid=False, tracked=12, extra_l3=False):
+    def _run(self, backend, kinds, mid=False, tracked=12, extra_l3=False, hicache=True):
         rt = reset_cache_policy_for_test(
             True,
             boundary_kinds=frozenset(kinds),
@@ -715,7 +854,7 @@ class TestBoundaryStates(CustomTestCase):
             extra_states_l3=extra_l3,
             raw_params=json.dumps({"s4_interval": 8}),
         )
-        cache, allocator, pool = _build(backend)
+        cache, allocator, pool = _build(backend, hicache=hicache)
         self.assertTrue(rt.attach(cache))
         _intake(rt, 1.0)
         req = _unfinished_checkpoint(cache, allocator, pool, S2_PROMPT, computed=24, tracked=tracked)
@@ -745,8 +884,7 @@ class TestBoundaryStates(CustomTestCase):
                 self.assertTrue(rt.skip_l3_state(cache.tree_core, mid))
                 self.assertFalse(rt.skip_l3_state(cache.tree_core, full.last_device_node))
                 out[backend] = (other.full_kv_hit_length, full.full_kv_hit_length, rt.counters["s2_published_h"])
-        if len(out) == 2:
-            self.assertEqual(out["python"], out["rust"])
+        _assert_parity(self, out)
 
     def _l3_pools(self, cache, node_id):
         """The pools `write_backup_storage` sends for ``node_id`` to a fake
@@ -779,6 +917,179 @@ class TestBoundaryStates(CustomTestCase):
                 rt, cache, mid, _, _, _ = self._run(backend, "h", extra_l3=True)
                 self.assertFalse(rt.skip_l3_state(cache.tree_core, mid))
                 self.assertIn("mamba", self._l3_pools(cache, mid))
+
+    def test_the_mark_leaves_with_the_state(self):
+        """Review r1 risk 3: once the extra state is gone from GPU and DRAM,
+        its node is no longer marked, so a later state there (a fork) goes
+        to L3 and under the path cap as an ordinary one."""
+        out = {}
+        for backend in BACKENDS:
+            with self.subTest(backend=backend):
+                rt, cache, mid, _, _, _ = self._run(backend, "h", hicache=False)
+                self.assertTrue(cache.tree_core.policy_pin_flags(mid) & PIN_BOUNDARY)
+                self.assertTrue(rt.skip_l3_state(cache.tree_core, mid))
+                cache.evict(EvictParams(mamba_num=1))  # the LRU state: mid's
+                self.assertIsNone(cache.tree_core.get_component_device_value(mid, MAMBA))
+                self.assertEqual(cache.tree_core.policy_pin_flags(mid), 0)
+                self.assertNotEqual(cache.tree_core.policy_stats_of(mid)[7], CLASS_POLICY_BOUNDARY)
+                self.assertFalse(rt.skip_l3_state(cache.tree_core, mid))
+                out[backend] = cache.tree_core.policy_stats_of(mid)[7]
+        _assert_parity(self, out)
+
+    def test_buffer_mode_leaves_the_extra_state_out_of_l3(self):
+        """Review r1 risk 4: buffer-mode HiCache writes a node pool by pool;
+        the Mamba write of an extra state is not queued, and one queued
+        before the node was marked is dropped at launch. KV still goes."""
+        for backend in BACKENDS:
+            for extra_l3 in (False, True):
+                with self.subTest(backend=backend, extra_l3=extra_l3):
+                    rt, cache, mid, _, _, _ = self._run(backend, "h", extra_l3=extra_l3)
+                    pipeline = self._buffer_pipeline(cache, mid)
+                    pipeline.enqueue_backup_intent(mid)
+                    queued = [i.pool for i in pipeline.pending_write_queue]
+                    if extra_l3:
+                        self.assertEqual(queued, [PoolName.KV, PoolName.MAMBA])
+                        continue
+                    self.assertEqual(queued, [PoolName.KV])
+                    self.assertEqual(rt.counters["l3_state_skipped"], 1)
+                    # Queued before the mark (the insert queues, then marks).
+                    pipeline.pending_write_queue = deque(
+                        [_UnifiedBackupIntent(snapshot=self._snapshot(mid), pool=PoolName.MAMBA, keys=["k"])]
+                    )
+                    pipeline.inflight_backup_pools = {mid: {PoolName.MAMBA}}
+                    pipeline._launch_transfers = MagicMock(side_effect=AssertionError("launched"))
+                    pipeline.flush_pending_writes()
+                    self.assertFalse(pipeline.pending_write_queue)
+                    self.assertFalse(pipeline.inflight_backup_pools.get(mid))
+                    self.assertEqual(rt.counters["l3_state_skipped"], 2)
+
+    @staticmethod
+    def _snapshot(node_id):
+        return SimpleNamespace(
+            node_id=node_id,
+            key=list(range(12)),
+            parent_node_id=None,
+            parent_is_root=True,
+            parent_last_hash=None,
+        )
+
+    def _buffer_pipeline(self, cache, node_id):
+        """A pipeline over the real tree's marks; the rest stubbed."""
+        tree_core = SimpleNamespace(
+            snapshot_buffer_backup=lambda nid, pass_prefix_keys: self._snapshot(nid),
+            policy_pin_flags=cache.tree_core.policy_pin_flags,
+        )
+        pipeline = BufferModePipeline.__new__(BufferModePipeline)
+        pipeline._cache = SimpleNamespace(
+            tree_core=tree_core,
+            enable_storage=True,
+            page_size=PAGE,
+            hicache_storage_pass_prefix_keys=False,
+            enable_storage_metrics=False,
+            cache_controller=SimpleNamespace(
+                mem_pool_host=SimpleNamespace(size=1024),
+                prefetch_tokens_occupied=0,
+                start_writing=lambda: None,
+            ),
+        )
+        pipeline._walk_admitted = None
+        pipeline.inflight_backup_pools = {}
+        pipeline._queued_span_refs = {}
+        pipeline.write_backlog_tokens_ = 0
+        pipeline.write_backlog_cap = 1 << 30
+        pipeline.write_staged_tokens_ = 0
+        pipeline.pending_write_queue = deque()
+        pipeline._write_intents = lambda snapshot: [
+            (PoolName.KV, ["k1", "k2", "k3"]),
+            (PoolName.MAMBA, ["k3"]),
+        ]
+        pipeline._backup_parent_covered = lambda state, nid: True
+        pipeline._backup_oversize = lambda *args: False
+        pipeline._retain_queued_span = lambda intent: None
+        pipeline._release_queued_span = lambda intent: None
+        pipeline._refresh_pending_backup_intents = lambda: {node_id: None}
+        return pipeline
+
+    def test_the_linker_leaves_the_extra_state_out_of_l3(self):
+        """Review r1 risk 4: the external linker offloads during the insert,
+        before the node is marked; the checkpoint's end names the node then,
+        and the mark names it afterwards. KV still goes."""
+        for backend in BACKENDS:
+            with self.subTest(backend=backend):
+                rt, cache, mid, _, _, full = self._run(backend, "h")
+                end = full.last_device_node
+                sent = []
+                marks = {"on": True}
+
+                def pin_flags(node_id):
+                    return cache.tree_core.policy_pin_flags(node_id) if marks["on"] else 0
+
+                wrapper = UnifiedCacheLinkerWrapper.__new__(UnifiedCacheLinkerWrapper)
+                wrapper.cache = SimpleNamespace(
+                    tree_core=SimpleNamespace(
+                        build_external_linker_offload_transfers=lambda nid: [
+                            PoolTransfer(name=PoolName.KV, keys=["k"]),
+                            PoolTransfer(name=PoolName.MAMBA, keys=["k"]),
+                        ],
+                        policy_pin_flags=pin_flags,
+                        collect_path_info=cache.tree_core.collect_path_info,
+                    )
+                )
+                wrapper._skipped_windows = ()
+                wrapper.kv_sharded = False
+                wrapper.offload_skip_prefix_len = 0
+                wrapper.withhold_state_path_end = 0
+                wrapper._offload_node = lambda nid, transfers: sent.append(
+                    (nid, [t.name for t in transfers])
+                )
+                wrapper.offload_nodes([mid, end])
+                self.assertEqual(sent, [(mid, [PoolName.KV]), (end, [PoolName.KV, PoolName.MAMBA])])
+                # During the insert: not marked yet, named by its end.
+                marks["on"] = False
+                sent.clear()
+                with wrapper.withhold_state_at(12):
+                    wrapper.offload_nodes([mid, end])
+                self.assertEqual(sent, [(mid, [PoolName.KV]), (end, [PoolName.KV, PoolName.MAMBA])])
+                self.assertEqual(wrapper.withhold_state_path_end, 0)
+                self.assertEqual(rt.counters["l3_state_skipped"], 2)
+                # The cache names the end only for a pending extra state.
+                cache.linker = SimpleNamespace(withhold_state_at=lambda e: ("withhold", e))
+                req = SimpleNamespace(policy_picked={12: "h", 20: "c"})
+                self.assertEqual(cache._linker_withhold_extra_state(req, 12, False), ("withhold", 12))
+                self.assertNotIsInstance(cache._linker_withhold_extra_state(req, 12, True), tuple)
+                self.assertNotIsInstance(cache._linker_withhold_extra_state(req, 20, False), tuple)
+                cache.linker = None
+
+    def test_an_l3_lookup_ends_at_the_last_stored_state(self):
+        """Review r1 risk 7 (no change): pages whose L3 file holds KV only
+        (an extra state kept out of L3) are not part of a hybrid prefetch:
+        the rank-agreed hit ends at the last page with a stored state, so the
+        loaded span the guard compares with is restorable and nothing is
+        looked up again."""
+        controller = SimpleNamespace(
+            prefetch_hits_sync_groups=[],
+            mem_pool_host=SimpleNamespace(entry_map=dict.fromkeys((PoolName.KV, PoolName.MAMBA))),
+            _host_pool_schemas=[],
+            page_size=PAGE,
+            _all_reduce=lambda values, *args: None,
+        )
+        controller._host_pool_schema = MethodType(HybridCacheController._host_pool_schema, controller)
+        controller._lease_agreed_prefix = MethodType(
+            HybridCacheController._lease_agreed_prefix, controller
+        )
+        operation = SimpleNamespace(
+            pool_transfers=[
+                PoolTransfer(name=PoolName.MAMBA, keys=["p3"], hit_policy=PoolHitPolicy.TRAILING_PAGES)
+            ],
+            token_ids=list(range(3 * PAGE)),
+            # KV on 3 pages; a state only behind page 1.
+            pool_storage_result=SimpleNamespace(restorable_prefix_pages=[1]),
+            query_pool_hit_pages={PoolName.KV: 3},
+            kv_event_metadata_builder=None,
+        )
+        hit = HybridCacheController._sync_prefetch_hit_query(controller, operation, 3 * PAGE)
+        self.assertEqual(hit, PAGE)
+        self.assertEqual(operation.obs_agreed_pages, 1)
 
     def test_an_s4_chunk_end_is_published(self):
         for backend in BACKENDS:
@@ -822,8 +1133,7 @@ class TestBoundaryStates(CustomTestCase):
                 self.assertEqual(m.device_prefix_len + m.host_hit_length, len(c3))
                 self.assertEqual(rt.counters["s2_skipped_exists_c"] + rt.counters["s2_published_c"], 1)
                 out[backend] = (m.full_kv_hit_length, m.device_prefix_len, today.last_node is not None)
-        if len(out) == 2:
-            self.assertEqual(out["python"], out["rust"])
+        _assert_parity(self, out)
 
     def test_off_defers_the_checkpoint_as_before(self):
         for backend in BACKENDS:
@@ -1004,6 +1314,221 @@ class TestBoundaryTruncation(CustomTestCase):
         self.assertEqual(req.extend_len, 96)
         self.assertIs(adder.new_chunked_req, req)
         self.assertEqual(self.rt.counters["s2_truncations_c"], 1)
+
+    def test_no_cut_without_chunked_prefill(self):
+        """Review r1 bug 2: without chunked prefill (rem_chunk_tokens None) a
+        cut would make a chunked request whose next pass sizes its chunk from
+        None and raises in the scheduler. Neither cut site cuts."""
+        adder = self._adder(rem_chunk_tokens=None)
+        req = self._req("nochunk", 300, ((128, "h"),))
+        req.mamba_branching_seqlen = 96
+        adder.add_one_req(req, has_chunked_req=False, truncation_align_size=None)
+        self.assertEqual(req.extend_len, 300)
+        self.assertIsNone(adder.new_chunked_req)
+        self.assertFalse(adder.s2_truncated_this_pass)
+        self.assertTrue(self.rt._warned_no_chunking)
+        self.assertFalse(self.rt.s2_truncate_allowed(None))
+        self.assertTrue(self.rt.s2_truncate_allowed(1000))
+        # The continuation site: the budget is stubbed past the None it
+        # cannot size (no chunked request exists without chunked prefill).
+        adder = self._adder(rem_chunk_tokens=None)
+        adder.memory_budget.available_chunk_tokens = lambda limit: 1000
+        cont = self._req("cont", 300, ((256, "s"),))
+        cont.prefix_len = 200
+        self.assertIsNone(adder.add_chunked_req(cont))
+        self.assertEqual((cont.prefix_len, cont.extend_end), (200, 300))
+        self.assertEqual(self.rt.counters["s2_truncations_s"], 0)
+
+    def test_a_load_that_exposes_more_keeps_the_cut_at_its_position(self):
+        """Review r1 nit 5: a load-back that delivers more FULL than promised
+        shifts the extend's start. The cut still ends at its position, or at
+        the next one inside when the load covered it, or is dropped."""
+        cases = (
+            # (delivered, bounds, expected (prefix, extend_end), cut kind)
+            (96, ((128, "h"),), (96, 128), "h"),
+            (160, ((128, "h"), (192, "m")), (160, 192), "m"),
+            (160, ((128, "h"),), (160, 224), None),
+        )
+        for delivered, bounds, expected, kind in cases:
+            with self.subTest(delivered=delivered, bounds=bounds):
+                self.rt.counters.clear()
+                adder = self._adder()
+                req = self._req(f"load{delivered}{len(bounds)}", 300, bounds)
+                req.host_hit_length = 64
+                req.needs_host_load_back.return_value = True
+                req.best_match_node = MagicMock()
+                req.kv.cache_protected_len = 0
+                adder.tree_cache.init_load_back.side_effect = lambda params: (
+                    delivered,
+                    req.last_node,
+                )
+                adder.add_one_req(req, has_chunked_req=False, truncation_align_size=None)
+                self.assertEqual(adder.can_run_list, [req])
+                self.assertEqual((req.prefix_len, req.extend_end), expected)
+                for k in "hm":
+                    self.assertEqual(self.rt.counters[f"s2_truncations_{k}"], int(k == kind))
+
+    def test_a_waiting_continuation_counts_no_cut(self):
+        """Review r1 nit 6: a continuation cut whose chunk then finds no room
+        waits; nothing is counted, the pass is not marked and the pick is
+        taken back."""
+        adder = self._adder()
+        adder._request_slot_reserve_for_req = lambda req, extend_input_len=None: 1
+        adder.memory_budget.can_allocate_prefill = lambda **kwargs: False
+        req = self._req("wait", 300, ((256, "s"),))
+        req.prefix_len = 200
+        self.assertIs(adder.add_chunked_req(req), req)
+        self.assertNotIn(req, adder.can_run_list)
+        self.assertTrue(adder.chunked_req_waits)
+        self.assertFalse(adder.s2_truncated_this_pass)
+        self.assertEqual(self.rt.counters["s2_truncations_s"], 0)
+        self.assertNotIn(256, getattr(req, "policy_picked", None) or {})
+
+
+class TestBoundaryEndToEnd(CustomTestCase):
+    """Review r1 test d: one request through the scheduler's own steps on
+    both tree cores. The adder cuts its final extend at h,
+    ScheduleBatch's extend tracks the cut's end, the chunk is checkpointed
+    (published and marked), the next pass continues the request and its
+    final insert publishes the prompt end. The final tree equals the uncut
+    one plus the extra state."""
+
+    PROBES = (S2_PROMPT, S2_OTHER, S2_PROMPT[:12] + [1, 1, 1, 1], S2_PROMPT[:24])
+
+    def _extend(self, cache, allocator, pool, req):
+        """What prepare_for_extend and the forward leave for the tree: the
+        extend's KV rows and its tracked state (the real tracker)."""
+        if req.kv.req_pool_idx is None:
+            acquire_rows(pool, pool.state, [req])
+        start, end = req.prefix_len, req.extend_end
+        pool.write((req.kv.req_pool_idx, slice(start, end)), allocator.alloc(end - start))
+        req.kv.kv_committed_len = end
+        req.kv.kv_allocated_len = end
+        batch = ScheduleBatch(reqs=[req])
+        batch.token_to_kv_pool_allocator = allocator
+        batch.req_to_token_pool = pool
+        batch.tree_cache = cache
+        batch.model_config = SimpleNamespace(
+            hf_text_config=SimpleNamespace(mamba_chunk_size=PAGE)
+        )
+        with patch(
+            "sglang.srt.managers.schedule_batch.get_parallel",
+            return_value=SimpleNamespace(dcp_enabled=False),
+        ):
+            entry = batch._mamba_radix_cache_v2_req_prepare_for_extend(req)
+        self.assertTrue(entry.track_mask)
+        return req.kv.mamba_last_track_seqlen
+
+    def _serve(self, backend, kinds):
+        rt = reset_cache_policy_for_test(
+            True, boundary_kinds=frozenset(kinds), role_tokens=ROLES
+        )
+        cache, allocator, pool = _build(backend)
+        self.assertTrue(rt.attach(cache))
+        _intake(rt, 1.0)
+        req = _new_req(S2_PROMPT)
+        req.output_ids = array("q")
+        req.init_next_round_input(cache)
+        steps = []
+        chunked = False
+        while True:
+            adder = PrefillAdder(
+                page_size=PAGE,
+                tree_cache=cache,
+                token_to_kv_pool_allocator=allocator,
+                running_batch=None,
+                new_token_ratio=1.0,
+                rem_input_tokens=1000,
+                rem_chunk_tokens=1000,
+            )
+            if chunked:
+                adder.add_chunked_req(req)
+            else:
+                adder.add_one_req(req, has_chunked_req=False, truncation_align_size=None)
+                cut = req.extend_end < len(S2_PROMPT)
+                self.assertIs(adder.new_chunked_req, req if cut else None)
+            self.assertEqual(adder.can_run_list, [req])
+            tracked = self._extend(cache, allocator, pool, req)
+            steps.append((req.prefix_len, req.extend_end, tracked))
+            if req.extend_end < len(S2_PROMPT):
+                checkpoint_kv_cache(req, cache)
+                chunked = True
+                continue
+            req.finished_reason = FINISH_LENGTH(length=0)
+            cache.checkpoint(req, up_to=len(S2_PROMPT))
+            cache.unlock(req.lock)
+            req.lock = None
+            break
+        tree = [
+            (m.device_prefix_len + m.host_hit_length, m.full_kv_hit_length)
+            for m in (_match(cache, k) for k in self.PROBES)
+        ]
+        return rt, cache, steps, tree
+
+    def test_a_cut_request_leaves_the_uncut_tree_plus_its_state(self):
+        out = {}
+        for backend in BACKENDS:
+            with self.subTest(backend=backend):
+                _, _, steps, uncut = self._serve(backend, "")
+                self.assertEqual(steps, [(0, 32, 32)])
+                rt, cache, steps, cut = self._serve(backend, "h")
+                # The cut at h (12), its tracked state, then the prompt end.
+                self.assertEqual(steps, [(0, 12, 12), (12, 32, 32)])
+                self.assertEqual(rt.counters["s2_truncations_h"], 1)
+                self.assertEqual(rt.counters["s2_published_h"], 1)
+                # The same KV everywhere; a state at 12 only in the cut tree.
+                self.assertEqual([kv for _, kv in cut], [kv for _, kv in uncut])
+                self.assertEqual([st for st, _ in uncut], [32, 0, 0, 0])
+                self.assertEqual([st for st, _ in cut], [32, 12, 12, 12])
+                node = _match(cache, S2_OTHER).last_device_node
+                self.assertTrue(cache.tree_core.policy_pin_flags(node) & PIN_BOUNDARY)
+                out[backend] = (steps, uncut, cut)
+        _assert_parity(self, out)
+
+
+class TestHookErrors(CustomTestCase):
+    """Review r1 nit 10: output-only bookkeeping (the writer rank's eviction
+    drain, counters, histograms) never stops the scheduler; a tree-core call
+    (rank-replicated state) still raises, on every rank alike."""
+
+    def test_an_output_error_is_counted_and_a_tree_error_raises(self):
+        for backend in BACKENDS:
+            with self.subTest(backend=backend):
+                rt = reset_cache_policy_for_test(True)
+                cache, allocator, pool = _build(backend)
+                self.assertTrue(rt.attach(cache))
+                _intake(rt, 1.0)
+                rt.export_evictions = True  # as on the observer's writer rank
+                rt.drain_evictions = MagicMock(side_effect=RuntimeError("drain"))
+                rt.counters["releases"] = 63  # the next release drains
+                req = _finish(cache, allocator, pool, P)
+                rt.on_release(req)
+                rt.drain_evictions.assert_called_once()
+                self.assertEqual(rt.counters["policy_errors"], 1)
+                # The release itself was recorded before the drain.
+                self.assertEqual(
+                    cache.tree_core.policy_stats_of(req.last_node)[7], CLASS_PROMPT_END
+                )
+                rt._count_admission = MagicMock(side_effect=ValueError("hist"))
+                admitted = _admit(cache, rt, P + [5, 5, 5, 5])
+                self.assertIsNotNone(admitted.policy_admission)
+                self.assertEqual(rt.counters["policy_errors"], 2)
+                rt._record_release = MagicMock(side_effect=RuntimeError("tree"))
+                with self.assertRaisesRegex(RuntimeError, "tree"):
+                    rt.on_release(req)
+
+
+class TestCores(CustomTestCase):
+    def test_the_rust_core_runs(self):
+        """Visible when the parity tests compare nothing: a skip here means
+        every tree test ran on the Python core only."""
+        if "rust" not in BACKENDS:
+            self.skipTest(RUST_MISSING)
+        from sglang.srt.mem_cache.rust_tree_core.adapter import RustUnifiedTreeCore
+
+        cache, _, _ = _build("rust")
+        self.assertEqual(cache._tree_core_backend, "rust")
+        self.assertIsInstance(cache.tree_core, RustUnifiedTreeCore)
 
 
 if __name__ == "__main__":
