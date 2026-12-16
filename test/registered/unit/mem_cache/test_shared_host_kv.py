@@ -1524,6 +1524,7 @@ class TestBudgetAndConditions(unittest.TestCase):
             enable_unified_cache_external_linker=False,
             pp_size=1,
             tp_size=4,
+            attn_dp_size=1,
             hicache_write_policy="write_through",
             enable_kv_cache_sharding=False,
             device="cuda",
@@ -1543,6 +1544,7 @@ class TestBudgetAndConditions(unittest.TestCase):
             for field, value, needle in (
                 ("pp_size", 2, "--pp-size"),
                 ("tp_size", 1, "--tp-size"),
+                ("attn_dp_size", 2, "--attn-dp-size is 2; attention DP"),
                 ("hicache_write_policy", "write_back", "write-policy"),
                 ("enable_hierarchical_cache", False, "hierarchical"),
                 ("enable_kv_cache_sharding", True, "sharding"),
@@ -1586,7 +1588,7 @@ class TestBudgetAndConditions(unittest.TestCase):
 
     def test_pool_conditions(self):
         parallel = SimpleNamespace(
-            pp_size=1, attn_cp_size=1, attn_tp_size=4, dcp_enabled=False
+            pp_size=1, attn_cp_size=1, attn_dp_size=1, attn_tp_size=4, dcp_enabled=False
         )
         memory = SimpleNamespace(
             hicache_write_policy="write_through",
@@ -1616,6 +1618,7 @@ class TestBudgetAndConditions(unittest.TestCase):
             ({"use_mla": False}, "not an MLA pool"),
             ({"cuda": False}, "not CUDA"),
             ({"parallel": {"attn_tp_size": 1}}, "attn_tp_size"),
+            ({"parallel": {"attn_dp_size": 2, "attn_tp_size": 2}}, "attention DP"),
             ({"parallel": {"dcp_enabled": True}}, "DCP"),
             ({"parallel": {"attn_cp_size": 2}}, "attn_cp_size"),
             ({"memory": {"hicache_write_policy": "write_back"}}, "write_policy"),

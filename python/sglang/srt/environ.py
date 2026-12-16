@@ -969,9 +969,10 @@ class Envs:
     # the rank-replicated MLA KV and DSA index-K host pools instead of one copy
     # each. TP rank 0 alone writes backups; every rank loads from the shared
     # buffer. Off by default; refuses to start when its conditions do not hold
-    # (prefill or non-disaggregated servers only; needs --hicache-ratio or
-    # --hicache-size). --hicache-size then sizes the one shared buffer for the
-    # KV and index-K share, not a per-rank copy (the state pool stays per rank).
+    # (prefill or non-disaggregated servers only, no attention DP; needs
+    # --hicache-ratio or --hicache-size). --hicache-size then sizes the one
+    # shared buffer for the KV and index-K share, not a per-rank copy (the
+    # state pool stays per rank).
     SGLANG_HICACHE_SHARED_HOST_KV = EnvBool(False)
     # Where the shared buffer's pages are placed (first touch decides for shmem):
     #   ranks: every rank prefaults its own 2 MiB chunks (chunk i to group rank

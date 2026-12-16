@@ -35,7 +35,9 @@ one copy of every pool per rank, so it is refused with the flag.
 
 The flag is for a prefill (or non-disaggregated) server only: a PD decode
 server is refused, since its retraction backup and host receive paths write
-host KV without the single-writer protocol.
+host KV without the single-writer protocol. Attention DP is refused too: each
+attention-TP group would hold its own buffer, each charged against the whole
+host.
 
 Page placement (``SGLANG_HICACHE_SHARED_HOST_KV_PLACEMENT``). A shmem page lands
 on the NUMA node of the task that first touches it, unless an mbind policy is
@@ -249,6 +251,11 @@ def validate_shared_host_kv_server_args(cfg: Any) -> None:
         problems.append(f"--pp-size is {cfg.pp_size}, not 1")
     if cfg.tp_size <= 1:
         problems.append(f"--tp-size is {cfg.tp_size}; sharing needs TP > 1")
+    if cfg.attn_dp_size > 1:
+        problems.append(
+            f"--attn-dp-size is {cfg.attn_dp_size}; attention DP is not supported "
+            "(one shared buffer per server)"
+        )
     if cfg.hicache_write_policy != "write_through":
         problems.append(
             f"--hicache-write-policy is {cfg.hicache_write_policy!r}, not 'write_through'"
@@ -300,6 +307,8 @@ def check_shared_host_kv_pool(*, kv_pool: Any, use_mla: bool, allocator_type: st
         problems.append(f"pp_size is {parallel.pp_size}")
     if parallel.attn_cp_size != 1:
         problems.append(f"attn_cp_size is {parallel.attn_cp_size}")
+    if parallel.attn_dp_size != 1:
+        problems.append(f"attn_dp_size is {parallel.attn_dp_size} (attention DP)")
     if parallel.attn_tp_size <= 1:
         problems.append(f"attn_tp_size is {parallel.attn_tp_size}; nothing to share")
     if parallel.dcp_enabled:
