@@ -4354,17 +4354,27 @@ class Scheduler(
             if self.enable_hicache_storage and should_retry_storage_prefetch:
                 self._process_storage_prefetch_retries()
 
+    def _tick_cache_policy(self) -> None:
+        """INF-1099 stage 2: the periodic S1 pin recompute (only with
+        SGLANG_CACHE_POLICY_STATE_PIN=1). Every loop's batch selection calls
+        it once per step, after the HiCache events and before any rank-local
+        decision: normal and overlap (`get_next_batch_to_run`), PD prefill
+        (`get_next_disagg_prefill_batch_to_run` and the PP PD prefill loop)
+        and PD decode (`get_next_disagg_decode_batch_to_run`). Every rank of
+        a loop reaches it at the same step, so the pins agree across ranks.
+        Not from `_process_hicache_events`: the PD prefill loop also pumps
+        those while it waits for a batch result, which is rank-local."""
+        policy = get_cache_policy()
+        if policy.enabled and policy.state_pin:
+            policy.tick(self.tree_cache)
+
     @scheduler_stage_method(SCHEDULER_STAGE_GET_NEXT_BATCH)
     def get_next_batch_to_run(
         self, running_batch: ScheduleBatch, last_batch: Optional[ScheduleBatch]
     ) -> NextBatchPlan:
         self.process_pending_chunked_abort()
         self._process_hicache_events()
-        # INF-1099 stage 2: periodic S1 pin recomputation (same step on every
-        # rank; only with SGLANG_CACHE_POLICY_STATE_PIN=1).
-        policy = get_cache_policy()
-        if policy.enabled and policy.state_pin:
-            policy.tick(self.tree_cache)
+        self._tick_cache_policy()
 
         staged = []
         if self.dllm_config is not None:

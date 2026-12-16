@@ -342,6 +342,7 @@ class SchedulerPPMixin:
                     last_batch=self.last_batch, running_batch=self.running_batch
                 )
                 self._process_hicache_events()
+                self._tick_cache_policy()
                 batch = None
                 if self.pause_state.may_launch():
                     prefill_plan = self.get_new_batch_prefill(self.running_batch)
