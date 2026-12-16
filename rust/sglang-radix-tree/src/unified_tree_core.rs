@@ -2507,7 +2507,6 @@ impl<K: ChildKeyType> UnifiedTreeCore<K> {
         );
         self.arena.node_mut(new_node_id).external_cache_stored = child_external_cache_stored;
         self.arena.node_mut(new_node_id).rotation_base = child_rotation_base;
-        self.policy_on_split_(new_node_id, child_id);
         if self.tlru_bookkeeping {
             // Splitting preserves the suffix's depth and branch history.
             let prefix_len = self
@@ -2528,6 +2527,9 @@ impl<K: ChildKeyType> UnifiedTreeCore<K> {
             crate::node::split_node_hash_value(child.hash_value.take(), split_len, self.page_size);
         child.hash_value = child_hash;
         self.arena.node_mut(new_node_id).hash_value = new_node_hash;
+        // After the child took the suffix key: its first page is the prefix's
+        // one continuation.
+        self.policy_on_split_(new_node_id, child_id);
         let child_handle = self.arena.node(child_id).id;
         if let Some(mut parent_event_hashes) = self.namespaced_event_hashes.remove(&child_handle) {
             let child_event_hashes = parent_event_hashes.split_off(split_len / self.page_size);

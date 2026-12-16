@@ -1396,10 +1396,16 @@ class RustUnifiedTreeCore(UnifiedTreeCoreInterface):
         return self._binding.set_policy_clock(float(now))
 
     def record_policy_admission(
-        self, last_visited: Optional[NodeId], fallback: NodeId, key_len: int
+        self,
+        last_visited: Optional[NodeId],
+        fallback: NodeId,
+        key_len: int,
+        continuation: Optional[tuple[int, Sequence[int]]] = None,
     ) -> Optional[tuple]:
+        if continuation is not None:
+            continuation = (int(continuation[0]), list(continuation[1]))
         return self._binding.record_policy_admission(
-            last_visited, fallback, int(key_len)
+            last_visited, fallback, int(key_len), continuation
         )
 
     def record_policy_release(self, node_id: NodeId, tail: int) -> bool:

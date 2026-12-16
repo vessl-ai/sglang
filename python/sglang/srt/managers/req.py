@@ -584,6 +584,7 @@ class Req(ReqDllmMixin):
         # ended on, whether this request's admission was credited (once, even
         # across retraction), and that credit for the observer.
         self.policy_match: Optional[int] = None
+        self.policy_match_len: Optional[int] = None
         self.policy_admitted = False
         self.policy_admission: Optional[tuple] = None
         # Logical-page KV sharding: rotation base of the chain this request

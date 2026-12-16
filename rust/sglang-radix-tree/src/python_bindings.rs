@@ -1014,8 +1014,8 @@ impl HostEvictionResultBinding {
 
 type TreePathNodeInfoTuple = (NodeId, NodeId, usize, usize, Option<usize>, usize);
 /// (anchor, depth, credited, continues, fanout_seen, reuse_count, decayed,
-/// gap_since_end, end_tail, class).
-type PolicyAdmissionTuple = (NodeId, u32, u32, bool, u16, u32, f64, Option<f64>, u8, u8);
+/// gap_since_end, end_tail, class, distinct).
+type PolicyAdmissionTuple = (NodeId, u32, u32, bool, u16, u32, f64, Option<f64>, u8, u8, bool);
 /// (depth, len, reuse_last_ts, reuse_decayed, reuse_gap_ewma, reuse_count,
 /// fanout_seen, class, end_tail, end_ts, probe_ts).
 type PolicyStatsTuple = (u32, usize, f64, f64, f64, u32, u16, u8, u8, f64, f64);
@@ -2039,9 +2039,13 @@ macro_rules! tree_core_methods {
                 last_visited: Option<NodeId>,
                 fallback: NodeId,
                 key_len: usize,
+                continuation: Option<(usize, Vec<i64>)>,
             ) -> Option<PolicyAdmissionTuple> {
+                let continuation = continuation
+                    .as_ref()
+                    .map(|(pos, token_ids)| (*pos, token_ids.as_slice()));
                 self.core_attached(py)
-                    .record_policy_admission(last_visited, fallback, key_len)
+                    .record_policy_admission(last_visited, fallback, key_len, continuation)
                     .map(|r| {
                         (
                             r.anchor,
@@ -2054,6 +2058,7 @@ macro_rules! tree_core_methods {
                             r.gap_since_end,
                             r.end_tail,
                             r.class,
+                            r.distinct,
                         )
                     })
             }
@@ -3578,16 +3583,25 @@ macro_rules! tree_core_binding {
             }
 
             /// Credit one admitted request's matched KV path; once per request.
-            #[pyo3(signature = (last_visited, fallback, key_len))]
+            /// `continuation`: (the match's KV hit length, the prompt's token ids
+            /// from there, one page plus one token) to tell continuations apart.
+            #[pyo3(signature = (last_visited, fallback, key_len, continuation = None))]
             fn record_policy_admission(
                 &self,
                 py: Python<'_>,
                 last_visited: Option<NodeId>,
                 fallback: NodeId,
                 key_len: usize,
+                continuation: Option<(usize, Vec<i64>)>,
             ) -> PyResult<Option<PolicyAdmissionTuple>> {
                 catch_native_panic(|| {
-                    Ok(self.inner.record_policy_admission(py, last_visited, fallback, key_len))
+                    Ok(self.inner.record_policy_admission(
+                        py,
+                        last_visited,
+                        fallback,
+                        key_len,
+                        continuation,
+                    ))
                 })
             }
 
