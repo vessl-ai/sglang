@@ -9,7 +9,8 @@ ranks as threads of one process with a recorded MIN collective, and check:
   with at most K and at least 2 transfers at once,
 - ranks with different arrival timing and skewed clocks issue the same
   collectives, publish the same acks and read in the same order; "edf" picks
-  the earliest deadline from the rank-agreed (MIN) submit times,
+  the earliest deadline from the rank-agreed (MIN) submit times, compared as
+  wall clock when the ranks' monotonic clocks differ,
 - with a queue much deeper than K each step has rows only for the
   dispatched operations and the next queued ones (2K keyed rows at most),
 - an operation every rank has seen cut needs no IO slot; one only some ranks
@@ -45,6 +46,8 @@ ranks as threads of one process with a recorded MIN collective, and check:
 - ranks with different IO settings (a serial and a stepped rank among
   them) fail at the sync thread's first collective, the settings agreement,
   before any other collective, instead of pairing different collectives;
+  the agreement waits for the first operation, so a stop with no work
+  enters no collective (also when the peers' threads never started);
   ranks that dispatch differently all the same fail at the same step instead
   of waiting forever,
 - IO concurrency above 1 or the state overlap (also at concurrency 1)
@@ -441,8 +444,8 @@ class TestDefaultIsSerial(_Store):
                 expected.append((f"r{i}", done * PS, None, None))
             expected.append((f"r{i}", None, None, True))
         self.assertEqual(_summary(acks), expected)
-        # The settings agreement first, then one MIN per progress ack, as
-        # before.
+        # The settings agreement just before the first ack's MIN, then one MIN
+        # per progress ack, as before.
         self.assertEqual(group.calls[0][0], [1, 0, 0, -1, 0, 0])
         self.assertEqual(
             len(group.calls[0]), 1 + sum(a[1] is not None for a in expected)
@@ -494,17 +497,23 @@ class TestOrder(_Store):
     # skewed so its local EDF order differs; the MIN-agreed one must win.
     PLAN = [(16, 100.000, 100.900), (2, 100.700, 100.750), (1, 100.950, 101.500)]
 
-    def _order_run(self, order, concurrency=1):
+    def _order_run(self, order, concurrency=1, clock_base=None):
+        """clock_base: per rank, where its monotonic clock stands at wall time
+        0; the wall offset maps each rank's start_time back to the PLAN."""
         group = _MinGroup(2)
         ccs = []
         for rank in range(2):
             cc = _controller(rank, group, self._backend())
             cc.prefetch_wait_budget_fn = lambda pages: 1.0 + pages * 0.0625
+            base = 0.0
+            if clock_base is not None:
+                base = clock_base[rank]
+                cc._prefetch_wall_offset = lambda base=base: -base
             for i, (pages, *submit) in enumerate(self.PLAN):
                 op = PrefetchOperation(f"o{i}", list(range(pages * PS)))
                 op.hash_value = self.keys[:1]
                 op.host_indices = _slots(0, 1)
-                op.start_time = submit[rank]
+                op.start_time = submit[rank] + base
                 cc.prefetch_buffer.put(op)
             ccs.append(cc)
         with _env(concurrency, order):
@@ -531,6 +540,17 @@ class TestOrder(_Store):
         self.assertNotEqual(agreed, rank1_local)
         self.assertNotEqual(agreed, ["o0", "o1", "o2"])
         orders = self._order_run("edf")
+        self.assertEqual(orders, [agreed, agreed])
+
+    def test_edf_compares_submit_times_as_wall_clock(self):
+        """Rank 0's monotonic clock reads 5000 s more than rank 1's (its host
+        booted earlier). The ranks agree the wall-clock submit times; a MIN
+        of the monotonic values would always take rank 1's and give its local
+        order."""
+        agreed = self._edf([(p, min(s0, s1)) for p, s0, s1 in self.PLAN])
+        rank1_local = self._edf([(p, s1) for p, _, s1 in self.PLAN])
+        self.assertNotEqual(agreed, rank1_local)
+        orders = self._order_run("edf", clock_base=(5000.0, 0.0))
         self.assertEqual(orders, [agreed, agreed])
 
     def test_stepped_fifo_keeps_arrival_order(self):
@@ -2004,7 +2024,7 @@ class TestDispatchDivergence(_Store):
         dispatch differs, which would leave an operation that one rank never
         reads waiting forever. Both ranks' sync threads raise at the same step
         instead, before publishing anything for the diverged operation. The
-        settings agreement at the sync thread's start would catch this
+        settings agreement before the first collective would catch this
         misconfiguration first (TestKnobAgreement), so it is skipped here to
         test the per-step check behind it."""
         group = _MinGroup(2)
@@ -2073,6 +2093,27 @@ def _pending_work(cc):
 
 
 class TestKnobAgreement(unittest.TestCase):
+    def test_stop_without_work_enters_no_collective(self):
+        """Rank 0's threads start and stop with no operation while rank 1's
+        never start (say its attach failed): the stop returns at once, with
+        no collective, in the serial and the stepped mode."""
+        for settings in (dict(), dict(concurrency=2), dict(order="edf")):
+            with self.subTest(**settings):
+                group = _MinGroup(2)
+                cc = _controller(
+                    0, group, SimpleNamespace(supports_concurrent_reads=True)
+                )
+                with _env(**settings):
+                    _start(cc)
+                cc.storage_stop_event.set()
+                cc.prefetch_buffer.put(None)
+                cc.prefetch_sync_queue.put(None)
+                for thread in (cc.prefetch_io_aux_thread, cc.prefetch_sync_thread):
+                    thread.join(timeout=5)
+                    self.assertFalse(thread.is_alive())
+                self.assertEqual(group.calls, [[], []])
+                self.assertEqual(cc.dead_storage_workers(), [])
+
     # (rank 0 settings, rank 1 settings, the setting the error names)
     CASES = (
         (
