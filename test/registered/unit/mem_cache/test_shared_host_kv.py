@@ -2005,5 +2005,70 @@ class TestPlacementAcrossRanks(unittest.TestCase):
         self._expect_split(values)
 
 
+# A real config.json, so resolution runs past the dummy-model early return and
+# reaches handle_hicache (test/registered/unit/server_args/test_attn_dp_size.py).
+_MINI_CONFIG = {
+    "architectures": ["LlamaForCausalLM"],
+    "model_type": "llama",
+    "hidden_size": 16,
+    "intermediate_size": 32,
+    "num_attention_heads": 8,
+    "num_key_value_heads": 8,
+    "num_hidden_layers": 2,
+    "vocab_size": 128,
+    "max_position_embeddings": 2048,
+}
+
+
+class TestServerArgResolution(unittest.TestCase):
+    """The start-up conditions through the real ServerArgs resolution pipeline:
+    the auto-sizing check relies on handle_hicache_ratio_default having
+    resolved --hicache-host-memory-fraction to None before handle_hicache."""
+
+    def setUp(self):
+        import json
+        import shutil
+        import tempfile
+
+        self.path = tempfile.mkdtemp(prefix="shared_host_kv_args_")
+        self.addCleanup(shutil.rmtree, self.path, ignore_errors=True)
+        with open(os.path.join(self.path, "config.json"), "w") as handle:
+            json.dump(_MINI_CONFIG, handle)
+
+    def resolve(self, flag, **fields):
+        from sglang.srt.server_args import ServerArgs
+
+        server_args = ServerArgs(
+            model_path=self.path,
+            device="cuda",
+            random_seed=42,
+            tp_size=4,
+            enable_hierarchical_cache=True,
+            **fields,
+        )
+        with envs.SGLANG_HICACHE_SHARED_HOST_KV.override(flag):
+            server_args.resolve_once()
+        return server_args
+
+    def test_explicit_size_passes_and_auto_sizing_is_refused(self):
+        from sglang.srt.arg_groups.model_override_base import resolving_view
+
+        for fields in ({"hicache_ratio": 3.0}, {"hicache_size": 64}):
+            with self.subTest(**fields):
+                view = resolving_view(self.resolve(True, **fields))
+                self.assertIsNone(view.hicache_host_memory_fraction)
+                self.assertEqual(view.hicache_write_policy, "write_through")
+        with self.assertRaisesRegex(ValueError, "auto-sizing is on"):
+            self.resolve(True)
+        # The flag off keeps auto-sizing.
+        view = resolving_view(self.resolve(False))
+        self.assertIsNotNone(view.hicache_host_memory_fraction)
+
+    def test_attention_dp_is_refused(self):
+        with self.assertRaisesRegex(ValueError, "--attn-dp-size is 2; attention DP"):
+            self.resolve(True, hicache_ratio=3.0, attn_dp_size=2)
+        self.resolve(False, hicache_ratio=3.0, attn_dp_size=2)
+
+
 if __name__ == "__main__":
     unittest.main()
