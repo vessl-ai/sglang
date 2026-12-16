@@ -353,6 +353,45 @@ def _attach_worker(rank, rendezvous, on_by_rank, out):
         torch.distributed.destroy_process_group()
 
 
+def _rules_worker(rank, rendezvous, core_by_rank, out):
+    """`attach` with S1 on, on a rank whose tree core takes the rules
+    ("rules"), is a module built without them ("missing": no
+    set_policy_rules) or has the interface's stub ("stub": raises
+    NotImplementedError)."""
+    torch.distributed.init_process_group(
+        "gloo",
+        init_method=f"file://{rendezvous}",
+        rank=rank,
+        world_size=2,
+        timeout=timedelta(seconds=60),
+    )
+    try:
+        applied = []
+        core = SimpleNamespace(set_policy_params=lambda *args: None)
+        if core_by_rank[rank] == "rules":
+            core.set_policy_rules = lambda *args: applied.append(args[:2])
+        elif core_by_rank[rank] == "stub":
+
+            def stub(*args):
+                raise NotImplementedError
+
+            core.set_policy_rules = stub
+        rt = reset_cache_policy_for_test(True, state_pin=True)
+        tree_cache = SimpleNamespace(tree_core=core, page_size=PAGE)
+        try:
+            on = rt.attach(tree_cache, torch.distributed.group.WORLD)
+            out.put((rank, ("on" if on else "off", rt.state_pin, applied)))
+        except RuntimeError as e:
+            if "differs across ranks" in str(e):
+                out.put((rank, "mismatch"))
+            elif "cannot apply these rules" in str(e):
+                out.put((rank, "no-rules"))
+            else:
+                out.put((rank, repr(e)))
+    finally:
+        torch.distributed.destroy_process_group()
+
+
 def _grid_worker(rank, rendezvous, raw_by_rank, out):
     """A TP 2 x PP 2 server: ranks {0, 1} and {2, 3} are the TP groups of
     stages 0 and 1, {0, 2} and {1, 3} the PP groups. `attach` gets the two
@@ -518,6 +557,36 @@ class TestParamsAgreement(CustomTestCase):
             _run_two_ranks(["y_on:3"] * 4, _grid_worker),
             {0: "on", 1: "on", 2: "on", 3: "on"},
         )
+
+    def test_a_rank_whose_tree_core_lacks_the_rules_stops_every_rank(self):
+        """Review r4 F1/T1: whether the loaded TreeCore module takes the S1/p
+        rules is a fact of each rank (each node loads its own module). The
+        rules go to the tree core before the check and its outcome is in the
+        digest, so a rank that cannot take them stops every rank instead of
+        turning S1 off on itself after the check passed; when no rank can
+        take them, every rank raises instead of running without them."""
+        for other in ("missing", "stub"):
+            with self.subTest(other=other):
+                self.assertEqual(
+                    _run_two_ranks(["rules", other], _rules_worker),
+                    {0: "mismatch", 1: "mismatch"},
+                )
+                self.assertEqual(
+                    _run_two_ranks([other, other], _rules_worker),
+                    {0: "no-rules", 1: "no-rules"},
+                )
+        # Both take them: on, S1 kept, the rules handed over once per rank.
+        on = ("on", True, [(True, False)])
+        self.assertEqual(
+            _run_two_ranks(["rules", "rules"], _rules_worker), {0: on, 1: on}
+        )
+        # Without S1 or p nothing is asked of the core (the off-rule and
+        # stage-1 path is unchanged): a core without the rules stays on.
+        self.addCleanup(reset_cache_policy_for_test, False)
+        rt = reset_cache_policy_for_test(True)
+        core = SimpleNamespace(set_policy_params=lambda *args: None)
+        self.assertTrue(rt.attach(SimpleNamespace(tree_core=core, page_size=PAGE)))
+        self.assertTrue(rt.decision_config()["rules"]["tree_core_rules"])
 
     def test_the_scheduler_checks_its_tp_and_pp_groups(self):
         """Review r3 F2: the scheduler hands `attach` its TP and PP CPU
@@ -1277,6 +1346,60 @@ class TestBoundaryStates(CustomTestCase):
                     # The same node's state: counted once (review r4 F3).
                     self.assertEqual(rt.counters["l3_state_skipped"], 1)
 
+    def test_each_left_out_state_is_counted_once(self):
+        """Review r4 F3: buffer mode asks again at every hit that queues the
+        node (a state left out is never believed stored), and at launch for an
+        intent queued before the mark; l3_state_skipped counts the node once,
+        as the cache-mode write and the linker do."""
+        for backend in BACKENDS:
+            with self.subTest(backend=backend):
+                rt, cache, mid, _, _, _ = self._run(backend, "h")
+                pipeline = self._buffer_pipeline(cache, mid)
+                for _ in range(3):  # three hits, each its own insert walk
+                    pipeline.pending_write_queue.clear()
+                    pipeline.inflight_backup_pools = {}
+                    pipeline.enqueue_backup_intent(mid)
+                    self.assertEqual(
+                        [i.pool for i in pipeline.pending_write_queue], [PoolName.KV]
+                    )
+                pipeline.pending_write_queue = deque(
+                    [_UnifiedBackupIntent(snapshot=self._snapshot(mid), pool=PoolName.MAMBA, keys=["k"])]
+                )
+                pipeline.inflight_backup_pools = {mid: {PoolName.MAMBA}}
+                pipeline._launch_transfers = MagicMock(side_effect=AssertionError("launched"))
+                pipeline.flush_pending_writes()
+                self.assertFalse(pipeline.pending_write_queue)
+                self.assertEqual(rt.counters["l3_state_skipped"], 1)
+                # The cache-mode write of the same node does not count it again.
+                self.assertNotIn("mamba", self._l3_pools(cache, mid))
+                self.assertEqual(rt.counters["l3_state_skipped"], 1)
+
+    def test_the_count_once_set_drops_unmarked_nodes(self):
+        """Review r4 F3: the set behind the count holds about the marked
+        nodes. When it reaches its bound, nodes whose mark is gone are
+        dropped, so a later extra state there counts again; a still-marked
+        node is not counted twice."""
+        self.addCleanup(reset_cache_policy_for_test, False)
+        rt = reset_cache_policy_for_test(
+            True, boundary_kinds=frozenset("h"), role_tokens=ROLES
+        )
+        rt.enabled = True
+        flags = {1: PIN_BOUNDARY, 2: PIN_BOUNDARY, 3: PIN_BOUNDARY}
+        core = SimpleNamespace(policy_pin_flags=flags.get)
+        rt._l3_skipped_prune_at = 2
+        self.assertTrue(rt.skip_l3_state(core, 1))
+        self.assertTrue(rt.skip_l3_state(core, 1))
+        self.assertTrue(rt.skip_l3_state(core, 2))
+        self.assertEqual(rt.counters["l3_state_skipped"], 2)
+        flags[1] = 0  # node 1's extra state left
+        self.assertFalse(rt.skip_l3_state(core, 1))
+        self.assertTrue(rt.skip_l3_state(core, 3))  # prunes 1, keeps 2
+        self.assertEqual(rt._l3_skipped_nodes, {2, 3})
+        flags[1] = PIN_BOUNDARY  # a new extra state at node 1
+        self.assertTrue(rt.skip_l3_state(core, 1))
+        self.assertTrue(rt.skip_l3_state(core, 2))
+        self.assertEqual(rt.counters["l3_state_skipped"], 4)
+
     @staticmethod
     def _snapshot(node_id):
         return SimpleNamespace(
@@ -1696,6 +1819,127 @@ class TestBoundaryTruncation(CustomTestCase):
             r"adder\.continuation_align_size = self\.truncation_align_size\n"
             r"\s*if adder\.add_chunked_req\(resumed_req\) is None:",
         )
+
+    def _scheduler_pass(self, adder, resumed, waiting):
+        """One `Scheduler._get_new_batch_prefill_raw` pass on the scaffold of
+        managers/test_scheduler_held_row_admission.py, with ``adder`` (a real
+        PrefillAdder) as the pass's adder, ``resumed`` between two chunks
+        and ``waiting`` queued. Returns the batch's requests and the
+        scheduler."""
+        from sglang.srt.managers.scheduler import Scheduler
+        from sglang.srt.managers.scheduler_components.request_list import (
+            IndexedReqList,
+            KeyedReqList,
+            ListKind,
+            move,
+        )
+        from sglang.srt.runtime_context import get_context
+
+        for req in (resumed, *waiting):
+            # A fresh request double is in no list yet (lists are joined only
+            # through `move`, below).
+            req.configure_mock(owner_list=None, token_indices_to_pool=None, lora_id=None)
+        s = Scheduler.__new__(Scheduler)
+        s.grammar_manager = SimpleNamespace(has_waiting_grammars=lambda: False)
+        s.enable_priority_preemption = False
+        s.is_hybrid_swa = False
+        s.waiting_queue = IndexedReqList(ListKind.WAITING)
+        move(waiting, s.waiting_queue)
+        s.chunked_reqs = IndexedReqList(ListKind.CHUNKED)
+        move([resumed], s.chunked_reqs)
+        s.min_free_slots_delayer = None
+        s.invariant_checker = MagicMock()
+        s.policy = MagicMock(
+            _bounded_active=False,
+            calc_priority=lambda waiting, *args, **kwargs: list(waiting),
+        )
+        s.policy.shortest_prefill_chunk_limit.return_value = None
+        s.policy.prefill_token_budget.return_value = None
+        s.processed_tokens_counter = 0
+        s.chunked_prefill_size = adder.rem_chunk_tokens
+        s.dynamic_chunk_sizer = None
+        s.tp_worker = SimpleNamespace(
+            model_runner=SimpleNamespace(attn_backend=SimpleNamespace())
+        )
+        s.get_prefill_adder_class = lambda: (lambda *args, **kwargs: adder)
+        s.request_retirer = None
+        s.page_size = 4
+        s.tree_cache = SimpleNamespace(buffer_pipeline=None, storage_prefetch_retries=None)
+        s.token_to_kv_pool_allocator = SimpleNamespace(
+            state_slots=None, pools_share_memory=False
+        )
+        s.new_token_ratio_tracker = SimpleNamespace(current=1.0)
+        s.max_prefill_tokens = 10000
+        s.is_mixed_chunk = False
+        s.priority_scheduling_preemption_threshold = 0
+        s.max_prefill_bs = 0
+        s.max_running_requests = 8
+        s.dllm_config = None
+        s.enable_lora = False
+        s.disagg_prefill_bootstrap_queue = None
+        s.disagg_prefill_transfer_queue = []
+        s.enable_hicache_storage = False
+        s.enable_lmcache = False
+        s.enable_unified_cache_external_linker = False
+        s.truncation_align_size = None
+        s.model_config = None
+        s.enable_overlap = False
+        s.spec_algorithm = None
+        s.req_to_token_pool = SimpleNamespace(available_size=lambda: 7)
+        s.beam_coordinator = SimpleNamespace(
+            pending_member_rows=lambda batch: 0, pending_member_rows_of=lambda reqs: 0
+        )
+        s.running_reqs = KeyedReqList(ListKind.DECODING)
+        s.prefill_launched_reqs = KeyedReqList(ListKind.PREFILL_LAUNCHED)
+
+        class _Built(Exception):
+            pass
+
+        def capture(can_run_list, *args, **kwargs):
+            raise _Built(list(can_run_list))
+
+        with (
+            get_context().override_server_args(pp_max_micro_batch_size=8),
+            patch.object(ScheduleBatch, "init_new", side_effect=capture),
+            patch("sglang.srt.managers.scheduler.set_time_batch"),
+        ):
+            with self.assertRaises(_Built) as built:
+                s._get_new_batch_prefill_raw(None, ScheduleBatch(reqs=[]))
+        return built.exception.args[0], s
+
+    def test_the_scheduler_keeps_a_cut_continuation_chunked(self):
+        """Review r4 T2: the scheduler's own pass with a resumed chunked
+        request that S2 cuts. add_chunked_req returns it, so it stays in
+        chunked_reqs (not launched as a finished prefill), the waiting loop
+        sees a chunked request (a request that fits whole joins, one that
+        needs a chunk waits), and no new chunked request is taken, so the
+        `assert self.chunked_req is None` before taking one is not reached.
+        Uncut, the resumed request's last chunk runs and the long request
+        becomes the new chunked request."""
+        for cut in (True, False):
+            with self.subTest(cut=cut):
+                self.rt.counters.clear()
+                adder = self._adder()
+                resumed = self._req(f"cont{cut}", 300, ((256, "h"),) if cut else ())
+                resumed.prefix_len = 200
+                short = self._req(f"short{cut}", 40, ())
+                long = self._req(f"long{cut}", 2000, ())
+                batch, s = self._scheduler_pass(adder, resumed, [short, long])
+                if cut:
+                    self.assertEqual(batch, [resumed, short])
+                    self.assertEqual(resumed.extend_end, 256)
+                    self.assertEqual(self.rt.counters["s2_truncations_h"], 1)
+                    self.assertIsNone(adder.new_chunked_req)
+                    self.assertEqual(list(s.chunked_reqs), [resumed])
+                    self.assertEqual(list(s.prefill_launched_reqs), [short])
+                    self.assertEqual(list(s.waiting_queue), [long])
+                else:
+                    self.assertEqual(batch, [resumed, short, long])
+                    self.assertEqual(resumed.extend_end, 300)
+                    self.assertIs(adder.new_chunked_req, long)
+                    self.assertEqual(list(s.chunked_reqs), [long])
+                    self.assertEqual(list(s.prefill_launched_reqs), [resumed, short])
+                    self.assertEqual(list(s.waiting_queue), [])
 
     def test_off_refuses_a_second_new_chunked_request(self):
         """Review r3 F1: the guard that keeps one new chunked request per
