@@ -35,13 +35,6 @@ from sglang.srt.mem_cache.memory_pool_host import (
 from sglang.srt.mem_cache.page_interleave_pool import PageInterleaveKVPoolMixin
 from sglang.srt.mem_cache.pool_host import HostPoolGroup, PoolEntry
 from sglang.srt.mem_cache.pool_host.common import get_allocator_type
-from sglang.srt.mem_cache.pool_host.shared_host_kv import (
-    SHARED_HOST_KV_ALLOCATOR,
-    attach_shared_host_kv,
-    check_shared_host_kv_pool,
-    is_shared_host_pool,
-    shared_host_kv_enabled,
-)
 from sglang.srt.mem_cache.pool_host.dsa import DSAIndexerPoolHost
 from sglang.srt.mem_cache.pool_host.mamba import MambaPoolHost
 from sglang.srt.mem_cache.pool_host.mha import (
@@ -57,6 +50,13 @@ from sglang.srt.mem_cache.pool_host.page_interleave import (
 )
 from sglang.srt.mem_cache.pool_host.page_unified import resolve_kv_host_geometry
 from sglang.srt.mem_cache.pool_host.qsa import QSAIndexerPoolHost
+from sglang.srt.mem_cache.pool_host.shared_host_kv import (
+    SHARED_HOST_KV_ALLOCATOR,
+    attach_shared_host_kv,
+    check_shared_host_kv_pool,
+    is_shared_host_pool,
+    shared_host_kv_enabled,
+)
 from sglang.srt.mem_cache.pool_host.unified import UnifiedPageEnvelopeHostPool
 from sglang.srt.mem_cache.unified_cache.component_type import (
     ComponentType,

@@ -16,7 +16,6 @@ import unittest
 from types import SimpleNamespace
 from unittest import mock
 
-import numpy as np
 import torch
 import torch.distributed as dist
 import torch.multiprocessing as torch_mp
@@ -79,7 +78,9 @@ def _dummy_mla_pool(size_tokens: int = 64) -> MLATokenToKVPoolHost:
 def _real_mla_pool(*, allocator_type: str, tokens: int = 32, layers: int = 2):
     """MLA host pool with a real host buffer built from CPU 'device' rows."""
     width = MLA_WIDTH
-    buffers = tuple(torch.zeros((tokens, 1, width), dtype=torch.float16) for _ in range(layers))
+    buffers = tuple(
+        torch.zeros((tokens, 1, width), dtype=torch.float16) for _ in range(layers)
+    )
     info = MLABufferInfo(
         buffers=buffers,
         data_ptrs=torch.tensor([b.data_ptr() for b in buffers], dtype=torch.uint64),
@@ -110,7 +111,9 @@ def _real_mla_pool(*, allocator_type: str, tokens: int = 32, layers: int = 2):
 
 def _real_indexer_pool(anchor, *, allocator_type: str, layers: int = 2):
     page_bytes = IndexKeyLayout.PAGED_FP8_KEYS_WITH_SCALES.page_bytes(PAGE)
-    buffers = tuple(torch.zeros((8, page_bytes), dtype=torch.uint8) for _ in range(layers))
+    buffers = tuple(
+        torch.zeros((8, page_bytes), dtype=torch.uint8) for _ in range(layers)
+    )
     info = IndexKeyBufferInfo(
         page_size=PAGE,
         buffers=buffers,
@@ -146,7 +149,13 @@ def _local_state(*, writer: bool, anchor=None, shared_pools=(), strict=False):
     page_num = anchor.size // anchor.page_size + 1
     mm = mmap.mmap(-1, max(page_num * 4, mmap.PAGESIZE))
     mapping = shk.SharedMapping(
-        mm=mm, nbytes=len(mm), is_owner=writer, owner_pid=os.getpid(), owner_fd=-1, fd=None, numa="test"
+        mm=mm,
+        nbytes=len(mm),
+        is_owner=writer,
+        owner_pid=os.getpid(),
+        owner_fd=-1,
+        fd=None,
+        numa="test",
     )
     anchor.enable_alloc_digest()
     return shk.SharedHostKVState(
@@ -162,7 +171,9 @@ def _local_state(*, writer: bool, anchor=None, shared_pools=(), strict=False):
 
 
 def _pages_to_tokens(pages) -> torch.Tensor:
-    return torch.cat([torch.arange(p * PAGE, (p + 1) * PAGE) for p in pages]).to(torch.int64)
+    return torch.cat([torch.arange(p * PAGE, (p + 1) * PAGE) for p in pages]).to(
+        torch.int64
+    )
 
 
 class _FakeEvent:
@@ -183,11 +194,15 @@ class _FakeEngine:
 
     def submit_device_to_host(self, transfers):
         self.d2h.append(list(transfers))
-        return SimpleNamespace(start_event=_FakeEvent(), finish_event=_FakeEvent(), timing_enabled=False)
+        return SimpleNamespace(
+            start_event=_FakeEvent(), finish_event=_FakeEvent(), timing_enabled=False
+        )
 
     def submit_host_to_device(self, transfers, **kwargs):
         self.h2d.append(list(transfers))
-        return SimpleNamespace(start_event=_FakeEvent(), finish_event=_FakeEvent(), timing_enabled=False)
+        return SimpleNamespace(
+            start_event=_FakeEvent(), finish_event=_FakeEvent(), timing_enabled=False
+        )
 
 
 def _controller(transfers, shared_state):
@@ -203,23 +218,39 @@ def _controller(transfers, shared_state):
     cc.transfer_layer_id_max = 2
     cc.l2_transfer_engine = _FakeEngine()
     cc.shared_host_kv = shared_state
-    cc._move_write_operation = lambda op: (op.host_indices, op.device_indices, op.pool_transfers)
-    cc._move_op_indices = lambda op: (op.host_indices, op.device_indices, op.pool_transfers)
+    cc._move_write_operation = lambda op: (
+        op.host_indices,
+        op.device_indices,
+        op.pool_transfers,
+    )
+    cc._move_op_indices = lambda op: (
+        op.host_indices,
+        op.device_indices,
+        op.pool_transfers,
+    )
     cc._l2_transfers = lambda h, d, p=None: list(transfers)
     cc._l2_load_transfers = lambda h, d, p=None: list(transfers)
     cc._num_tokens_by_pool = lambda op: {}
     cc._transfer_num_bytes = lambda op: 0
     producer = SimpleNamespace(start_event=_FakeEvent(), complete=lambda layer: None)
-    cc.layer_done_counter = SimpleNamespace(update_producer=lambda: 0, events=[producer])
+    cc.layer_done_counter = SimpleNamespace(
+        update_producer=lambda: 0, events=[producer]
+    )
     return cc
 
 
 def _transfers(kv_pool, index_pool, mamba_pool):
     idx = torch.arange(PAGE, dtype=torch.int64)
     return [
-        L2Transfer(host_pool=kv_pool, device_pool=None, host_indices=idx, device_indices=idx),
-        L2Transfer(host_pool=index_pool, device_pool=None, host_indices=idx, device_indices=idx),
-        L2Transfer(host_pool=mamba_pool, device_pool=None, host_indices=idx, device_indices=idx),
+        L2Transfer(
+            host_pool=kv_pool, device_pool=None, host_indices=idx, device_indices=idx
+        ),
+        L2Transfer(
+            host_pool=index_pool, device_pool=None, host_indices=idx, device_indices=idx
+        ),
+        L2Transfer(
+            host_pool=mamba_pool, device_pool=None, host_indices=idx, device_indices=idx
+        ),
     ]
 
 
@@ -232,7 +263,9 @@ def _radix_stub(cc):
     cache.pp_group = None
     cache.host_memory_mode = "cache"
     # enable_storage is a property backed by the tree core.
-    cache.tree_core = SimpleNamespace(write_back_duplicate_reclaim_digest=0, enable_storage=False)
+    cache.tree_core = SimpleNamespace(
+        write_back_duplicate_reclaim_digest=0, enable_storage=False
+    )
     cache.prefetch_stop_policy = "best_effort"
     cache.ongoing_prefetch = {}
     cache.attn_cp_group = None
@@ -262,7 +295,9 @@ def _worker(rank, world, port, target, args, queue):
             init_method=f"tcp://127.0.0.1:{port}",
             timeout=datetime.timedelta(seconds=300),
         )
-        group = shk.SharingGroup(cpu_group=dist.group.WORLD, ranks=tuple(range(world)), rank_in_group=rank)
+        group = shk.SharingGroup(
+            cpu_group=dist.group.WORLD, ranks=tuple(range(world)), rank_in_group=rank
+        )
         shk.set_sharing_group_override(group)
         try:
             queue.put((rank, True, target(rank, world, group, *args)))
@@ -276,7 +311,10 @@ def _run_world(target, *args, world=WORLD, timeout=120):
     ctx = torch_mp.get_context("spawn")
     queue = ctx.Queue()
     port = _free_port()
-    procs = [ctx.Process(target=_worker, args=(r, world, port, target, args, queue)) for r in range(world)]
+    procs = [
+        ctx.Process(target=_worker, args=(r, world, port, target, args, queue))
+        for r in range(world)
+    ]
     for p in procs:
         p.start()
     results = {}
@@ -306,28 +344,43 @@ def _t_shared_buffer(rank, world, group):
     allocator.layout_tag = ("kv", "test")
     with mock.patch.object(common, "_cuda_host_register") as register:
         tensor = common.alloc_with_host_register(
-            (world, 1024), torch.int32, "cpu", True, allocator, registration_granularity_bytes=4096
+            (world, 1024),
+            torch.int32,
+            "cpu",
+            True,
+            allocator,
+            registration_granularity_bytes=4096,
         )
         assert register.call_count == 1 and register.call_args[0][0] is tensor
     if rank == 0:
         tensor[0] = torch.arange(1024, dtype=torch.int32)
     dist.barrier()
-    assert torch.equal(tensor[0], torch.arange(1024, dtype=torch.int32)), "rank 0 write not visible"
+    assert torch.equal(tensor[0], torch.arange(1024, dtype=torch.int32)), (
+        "rank 0 write not visible"
+    )
     tensor[rank] = rank * 100000 + torch.arange(1024, dtype=torch.int32)
     dist.barrier()
     for r in range(1, world):
-        assert torch.equal(tensor[r], r * 100000 + torch.arange(1024, dtype=torch.int32)), f"row {r}"
+        assert torch.equal(
+            tensor[r], r * 100000 + torch.arange(1024, dtype=torch.int32)
+        ), f"row {r}"
     mapping = allocator.mappings[0]
     assert mapping.is_owner == (rank == 0)
     # The default placement: no rank keeps the attach fd once it is mapped.
     assert mapping.placement == shk.PLACEMENT_RANKS, mapping.placement
     assert (mapping.fd is not None) == (rank == 0)
-    return {"owner_pid": mapping.owner_pid, "pid": os.getpid(), "pages": _mapped_pages(mapping)}
+    return {
+        "owner_pid": mapping.owner_pid,
+        "pid": os.getpid(),
+        "pages": _mapped_pages(mapping),
+    }
 
 
 def _t_layout_mismatch(rank, world, group, bad_rank, mode):
     nbytes = 8192 if (mode == "size" and rank == bad_rank) else 4096
-    fingerprint = ("other",) if (mode == "fingerprint" and rank == bad_rank) else ("same",)
+    fingerprint = (
+        ("other",) if (mode == "fingerprint" and rank == bad_rank) else ("same",)
+    )
     patch = (
         mock.patch.object(shk.os, "memfd_create", side_effect=OSError(24, "no fds"))
         if (mode == "owner" and rank == 0)
@@ -335,7 +388,9 @@ def _t_layout_mismatch(rank, world, group, bad_rank, mode):
     )
     with patch:
         try:
-            shk.rendezvous_memfd(nbytes=nbytes, fingerprint=fingerprint, name="t", group=group)
+            shk.rendezvous_memfd(
+                nbytes=nbytes, fingerprint=fingerprint, name="t", group=group
+            )
         except shk.SharedHostKVError as error:
             return ("raised", str(error))
     return ("no error", "")
@@ -357,12 +412,20 @@ def _t_real_pools(rank, world, group):
         seen.append((type(allocator).__name__, tuple(result)))
         return result
 
-    with mock.patch.object(common, "_cuda_host_register") as register, mock.patch(
-        "sglang.srt.mem_cache.host_memory.available_host_memory_bytes", side_effect=available
-    ), mock.patch.object(base, "available_host_memory_bytes", side_effect=available), mock.patch.object(
-        base, "ranks_per_host", return_value=world
-    ), mock.patch.object(base, "host_memory_preflight", side_effect=recording_preflight), mock.patch.object(
-        dsa_module, "host_memory_preflight", side_effect=recording_preflight
+    with (
+        mock.patch.object(common, "_cuda_host_register") as register,
+        mock.patch(
+            "sglang.srt.mem_cache.host_memory.available_host_memory_bytes",
+            side_effect=available,
+        ),
+        mock.patch.object(base, "available_host_memory_bytes", side_effect=available),
+        mock.patch.object(base, "ranks_per_host", return_value=world),
+        mock.patch.object(
+            base, "host_memory_preflight", side_effect=recording_preflight
+        ),
+        mock.patch.object(
+            dsa_module, "host_memory_preflight", side_effect=recording_preflight
+        ),
     ):
         kv_bytes = (tokens // PAGE + 1) * PAGE * MLA_WIDTH * 2 * 2
         # Enough for the KV and index-K buffers once, not for a quarter share
@@ -379,15 +442,27 @@ def _t_real_pools(rank, world, group):
         except ValueError:
             private_refused = True
         registered = register.call_count
-    state = shk.SharedHostKVState.create(anchor_pool=kv, shared_pools=[kv, index], group=group)
+    state = shk.SharedHostKVState.create(
+        anchor_pool=kv, shared_pools=[kv, index], group=group
+    )
     if rank == 0:
-        kv.kv_buffer.copy_(torch.arange(kv.kv_buffer.numel()).reshape(kv.kv_buffer.shape).to(kv.kv_buffer.dtype))
+        kv.kv_buffer.copy_(
+            torch.arange(kv.kv_buffer.numel())
+            .reshape(kv.kv_buffer.shape)
+            .to(kv.kv_buffer.dtype)
+        )
         index.index_k_with_scale_buffer.fill_(7)
         state.gens[3] = 11
     dist.barrier()
-    expected = torch.arange(kv.kv_buffer.numel()).reshape(kv.kv_buffer.shape).to(kv.kv_buffer.dtype)
+    expected = (
+        torch.arange(kv.kv_buffer.numel())
+        .reshape(kv.kv_buffer.shape)
+        .to(kv.kv_buffer.dtype)
+    )
     assert torch.equal(kv.kv_buffer, expected), "KV host bytes differ"
-    assert bool((index.index_k_with_scale_buffer == 7).all()), "index-K host bytes differ"
+    assert bool((index.index_k_with_scale_buffer == 7).all()), (
+        "index-K host bytes differ"
+    )
     assert int(state.gens[3]) == 11, "generation words are not shared"
     return {
         "seen": seen,
@@ -402,8 +477,12 @@ def _t_real_pools(rank, world, group):
 def _t_budget_refused(rank, world, group):
     """The owner's charge does not fit: every rank stops at the rendezvous."""
     avail = base.HICACHE_HOST_MEMORY_RESERVE_BYTES + 4096
-    with mock.patch.object(common, "_cuda_host_register"), mock.patch(
-        "sglang.srt.mem_cache.host_memory.available_host_memory_bytes", return_value=avail
+    with (
+        mock.patch.object(common, "_cuda_host_register"),
+        mock.patch(
+            "sglang.srt.mem_cache.host_memory.available_host_memory_bytes",
+            return_value=avail,
+        ),
     ):
         try:
             _real_mla_pool(allocator_type=shk.SHARED_HOST_KV_ALLOCATOR, tokens=32)
@@ -414,7 +493,9 @@ def _t_budget_refused(rank, world, group):
 
 def _t_digest_sync(rank, world, group, divergent_rank):
     anchor = _dummy_mla_pool()
-    state = shk.SharedHostKVState.create(anchor_pool=anchor, shared_pools=[anchor], group=group)
+    state = shk.SharedHostKVState.create(
+        anchor_pool=anchor, shared_pools=[anchor], group=group
+    )
     cc = SimpleNamespace(ack_write_queue=[], ack_load_queue=[], shared_host_kv=state)
     cache = _radix_stub(cc)
     cache.attn_tp_group = group.cpu_group
@@ -440,7 +521,9 @@ def _t_digest_sync(rank, world, group, divergent_rank):
 
 def _t_generations(rank, world, group, scenario, strict):
     anchor = _dummy_mla_pool()
-    state = shk.SharedHostKVState.create(anchor_pool=anchor, shared_pools=[anchor], group=group)
+    state = shk.SharedHostKVState.create(
+        anchor_pool=anchor, shared_pools=[anchor], group=group
+    )
     state.strict = strict
     tokens = _pages_to_tokens([1, 2, 3])
     write_ack = None
@@ -523,7 +606,9 @@ def _test_nodes():
 
 
 def _nodes_are_roomy(nodes):
-    return nodes is not None and all(_node_free_bytes(n) >= ROOMY_NODE_BYTES for n in nodes)
+    return nodes is not None and all(
+        _node_free_bytes(n) >= ROOMY_NODE_BYTES for n in nodes
+    )
 
 
 def _set_preferred_node(node):
@@ -538,11 +623,22 @@ def _set_preferred_node(node):
     libc = ctypes.CDLL(None, use_errno=True)
     libc.syscall.restype = ctypes.c_long
     if node is None:
-        return libc.syscall(ctypes.c_long(sysno), ctypes.c_long(_MPOL_DEFAULT), None, ctypes.c_ulong(0)) == 0
+        return (
+            libc.syscall(
+                ctypes.c_long(sysno),
+                ctypes.c_long(_MPOL_DEFAULT),
+                None,
+                ctypes.c_ulong(0),
+            )
+            == 0
+        )
     mask = (ctypes.c_ulong * (node // 64 + 1))()
     mask[node // 64] |= 1 << (node % 64)
     rc = libc.syscall(
-        ctypes.c_long(sysno), ctypes.c_long(_MPOL_PREFERRED), mask, ctypes.c_ulong(len(mask) * 64 + 1)
+        ctypes.c_long(sysno),
+        ctypes.c_long(_MPOL_PREFERRED),
+        mask,
+        ctypes.c_ulong(len(mask) * 64 + 1),
     )
     return rc == 0
 
@@ -590,19 +686,34 @@ def _t_placement(rank, world, group, placement, refuse_mbind):
 
     with contextlib.ExitStack() as stack:
         logs = stack.enter_context(_ListHandler())
-        stack.enter_context(mock.patch.object(shk, "_prefault_own_chunks", side_effect=recording_prefault))
         stack.enter_context(
-            mock.patch.object(shk, "cpu_numa_nodes", return_value=[my_node] if my_node is not None else [0])
+            mock.patch.object(
+                shk, "_prefault_own_chunks", side_effect=recording_prefault
+            )
+        )
+        stack.enter_context(
+            mock.patch.object(
+                shk,
+                "cpu_numa_nodes",
+                return_value=[my_node] if my_node is not None else [0],
+            )
         )
         if refuse_mbind:
             stack.enter_context(
                 mock.patch.object(
-                    shk, "interleave_mapping", return_value=(False, "failed (errno 1: Operation not permitted)")
+                    shk,
+                    "interleave_mapping",
+                    return_value=(False, "failed (errno 1: Operation not permitted)"),
                 )
             )
         try:
             mapping = shk.rendezvous_memfd(
-                nbytes=32 * CHUNK, fingerprint=("p",), name="t_place", group=group, placement=placement, pool_label="t"
+                nbytes=32 * CHUNK,
+                fingerprint=("p",),
+                name="t_place",
+                group=group,
+                placement=placement,
+                pool_label="t",
             )
         finally:
             if policy_applied:
@@ -611,7 +722,9 @@ def _t_placement(rank, world, group, placement, refuse_mbind):
     numa_maps_policy = None
     if rank == 0:
         with open("/proc/self/numa_maps") as f:
-            summary = shk.parse_numa_maps(f.read(), shk._mm_address(mapping.mm), mapping.nbytes)
+            summary = shk.parse_numa_maps(
+                f.read(), shk._mm_address(mapping.mm), mapping.nbytes
+            )
         numa_maps_policy = summary["policy"]
     return {
         "placement": mapping.placement,
@@ -684,36 +797,50 @@ class TestSharedBufferAcrossRanks(unittest.TestCase):
         self.assertTrue(all(v["owner_pid"] == owner for v in values.values()))
         for rank, value in values.items():
             if value["pages"] is not None:  # every rank maps the whole buffer
-                self.assertEqual(sum(value["pages"].values()), 4 * 1024 * 4 // mmap.PAGESIZE, f"rank {rank}")
+                self.assertEqual(
+                    sum(value["pages"].values()),
+                    4 * 1024 * 4 // mmap.PAGESIZE,
+                    f"rank {rank}",
+                )
 
     def test_owner_budget_refusal_stops_every_rank(self):
         values = _assert_all_ok(self, _scenario("budget_refused"))
         for rank, (outcome, message) in values.items():
             self.assertEqual(outcome, "raised", f"rank {rank} did not stop")
-        self.assertIn("Not enough host memory for the shared host KV buffer", values[0][1])
+        self.assertIn(
+            "Not enough host memory for the shared host KV buffer", values[0][1]
+        )
 
     def test_layout_mismatch_stops_every_rank(self):
         for mode, bad_rank in (("fingerprint", 2), ("size", 3), ("owner", 0)):
             with self.subTest(mode=mode):
                 values = _assert_all_ok(self, _scenario(f"mismatch_{mode}"))
                 for rank, (outcome, message) in values.items():
-                    self.assertEqual(outcome, "raised", f"rank {rank} did not stop ({mode})")
+                    self.assertEqual(
+                        outcome, "raised", f"rank {rank} did not stop ({mode})"
+                    )
                 if mode in ("fingerprint", "size"):
                     self.assertIn("layout differs", values[bad_rank][1])
 
     def test_real_pools_share_bytes_and_count_the_budget_once(self):
         values = _assert_all_ok(self, _scenario("real_pools"))
         for rank, value in values.items():
-            shared = [r for name, r in value["seen"] if name == "SharedHostKVTensorAllocator"]
+            shared = [
+                r for name, r in value["seen"] if name == "SharedHostKVTensorAllocator"
+            ]
             # No rank can fail the per-pool check before the rendezvous.
             self.assertEqual(shared, [(0, 0), (0, 0)], value["seen"])
             if rank == 0:
                 # Charged once against the whole host, not a quarter share.
-                self.assertEqual(value["kv_budget"], [(value["kv_bytes"], 2 * value["kv_bytes"])])
+                self.assertEqual(
+                    value["kv_budget"], [(value["kv_bytes"], 2 * value["kv_bytes"])]
+                )
                 self.assertEqual(len(value["index_budget"]), 1)
             else:
                 self.assertEqual((value["kv_budget"], value["index_budget"]), ([], []))
-            self.assertTrue(value["private_refused"], "per-rank pool was not held to its share")
+            self.assertTrue(
+                value["private_refused"], "per-rank pool was not held to its share"
+            )
             self.assertEqual(value["registered"], 2)  # each rank pins its own mapping
 
 
@@ -725,7 +852,9 @@ class TestAllocationDigest(unittest.TestCase):
             self.assertEqual(value["checks"], 2)
         values = _assert_all_ok(self, _scenario("digest_divergent"))
         for rank, value in values.items():
-            self.assertEqual(value["outcomes"][:2], ["sync1 ok", "sync2 raised"], f"rank {rank}")
+            self.assertEqual(
+                value["outcomes"][:2], ["sync1 ok", "sync2 raised"], f"rank {rank}"
+            )
             self.assertIn("SHARED-HOST-KV", value["outcomes"][2])
 
     def test_digest_tracks_order_and_ops(self):
@@ -755,7 +884,9 @@ class TestAllocationDigest(unittest.TestCase):
 
     def test_shm_exchange_path_raises_on_mismatch(self):
         state = _local_state(writer=True)
-        cc = SimpleNamespace(ack_write_queue=[], ack_load_queue=[], shared_host_kv=state)
+        cc = SimpleNamespace(
+            ack_write_queue=[], ack_load_queue=[], shared_host_kv=state
+        )
         cache = _radix_stub(cc)
 
         class _Exchange:
@@ -773,9 +904,15 @@ class TestAllocationDigest(unittest.TestCase):
         digest = cache._hicache_sync_digest()
         from sglang.srt.managers.scheduler_components.shm_tag_exchange import fold_u64
 
-        with mock.patch.object(UnifiedRadixCache, "_shm_count_exchange", return_value=_Exchange(fold_u64(digest))):
+        with mock.patch.object(
+            UnifiedRadixCache,
+            "_shm_count_exchange",
+            return_value=_Exchange(fold_u64(digest)),
+        ):
             cache._sync_hicache_ready_counts()
-        with mock.patch.object(UnifiedRadixCache, "_shm_count_exchange", return_value=_Exchange([1, 2])):
+        with mock.patch.object(
+            UnifiedRadixCache, "_shm_count_exchange", return_value=_Exchange([1, 2])
+        ):
             with self.assertRaises(shk.SharedHostKVError):
                 cache._sync_hicache_ready_counts()
 
@@ -787,18 +924,28 @@ class TestAllocationDigest(unittest.TestCase):
         done = _FakeEvent()
         write_ack = HiCacheAck(done, done, [1], shared_host=winfo)
         load_ack = HiCacheAck(done, done, [2], shared_host=lstate_info)
-        cc = SimpleNamespace(ack_write_queue=[write_ack], ack_load_queue=[load_ack], shared_host_kv=state)
+        cc = SimpleNamespace(
+            ack_write_queue=[write_ack], ack_load_queue=[load_ack], shared_host_kv=state
+        )
         cache = _radix_stub(cc)
-        with mock.patch.object(UnifiedRadixCache, "_shm_count_exchange", return_value=None):
+        with mock.patch.object(
+            UnifiedRadixCache, "_shm_count_exchange", return_value=None
+        ):
             counts = cache._sync_hicache_ready_counts()
         self.assertEqual(counts[:2], (1, 1))
-        self.assertEqual(state.gens[[1, 2]].tolist(), [2, 2])  # released before the reduce
-        self.assertEqual((state.released_writes, state.checked_loads, state.torn_reads), (1, 1, 0))
+        self.assertEqual(
+            state.gens[[1, 2]].tolist(), [2, 2]
+        )  # released before the reduce
+        self.assertEqual(
+            (state.released_writes, state.checked_loads, state.torn_reads), (1, 1, 0)
+        )
 
     def test_flag_off_sync_digest_unchanged(self):
         cc = SimpleNamespace(ack_write_queue=[], ack_load_queue=[], shared_host_kv=None)
         cache = _radix_stub(cc)
-        cache.tree_core = SimpleNamespace(write_back_duplicate_reclaim_digest=12345, enable_storage=False)
+        cache.tree_core = SimpleNamespace(
+            write_back_duplicate_reclaim_digest=12345, enable_storage=False
+        )
         self.assertEqual(cache._hicache_sync_digest(), 12345)
 
 
@@ -826,7 +973,9 @@ class TestSingleWriter(unittest.TestCase):
     def test_writer_runs_all_transfers_and_marks_pages(self):
         state, cc = self._run_write(writer=True)
         submitted = cc.l2_transfer_engine.d2h[0]
-        self.assertEqual([t.host_pool for t in submitted], [self.kv, self.index, self.mamba])
+        self.assertEqual(
+            [t.host_pool for t in submitted], [self.kv, self.index, self.mamba]
+        )
         self.assertEqual(len(cc.ack_write_queue), 1)
         info = cc.ack_write_queue[0].shared_host
         self.assertEqual(info.pages.tolist(), [2, 5])
@@ -841,7 +990,9 @@ class TestSingleWriter(unittest.TestCase):
         _, writer = self._run_write(writer=True)
         _, reader = self._run_write(writer=False)
         self.assertEqual(len(writer.ack_write_queue), len(reader.ack_write_queue))
-        self.assertEqual(writer.ack_write_queue[0].node_ids, reader.ack_write_queue[0].node_ids)
+        self.assertEqual(
+            writer.ack_write_queue[0].node_ids, reader.ack_write_queue[0].node_ids
+        )
 
     def test_flag_off_controller_submits_everything(self):
         cc = _controller(_transfers(self.kv, self.index, self.mamba), None)
@@ -934,21 +1085,32 @@ class TestBudgetAndConditions(unittest.TestCase):
         other = object.__new__(shk.SharedHostKVTensorAllocator)
         other.shared_host_kv_owner = False
         avail = base.HICACHE_HOST_MEMORY_RESERVE_BYTES + 100 * GiB
-        with mock.patch("sglang.srt.mem_cache.host_memory.available_host_memory_bytes", return_value=avail), mock.patch.object(
-            base, "ranks_per_host", return_value=4
+        with (
+            mock.patch(
+                "sglang.srt.mem_cache.host_memory.available_host_memory_bytes",
+                return_value=avail,
+            ),
+            mock.patch.object(base, "ranks_per_host", return_value=4),
         ):
-            self.assertEqual(tuple(base.host_memory_preflight([60 * GiB], owner, "cpu")), (0, 0))
-            self.assertEqual(tuple(base.host_memory_preflight([60 * GiB], other, "cpu")), (0, 0))
+            self.assertEqual(
+                tuple(base.host_memory_preflight([60 * GiB], owner, "cpu")), (0, 0)
+            )
+            self.assertEqual(
+                tuple(base.host_memory_preflight([60 * GiB], other, "cpu")), (0, 0)
+            )
             self.assertEqual(shk.owner_budget_check(60 * GiB), 100 * GiB)  # not 25 GiB
-            with self.assertRaisesRegex(shk.SharedHostKVError, "Not enough host memory"):
+            with self.assertRaisesRegex(
+                shk.SharedHostKVError, "Not enough host memory"
+            ):
                 shk.owner_budget_check(101 * GiB)
 
     def test_stand_in_allocators_keep_the_per_rank_path(self):
         # A mock or another allocator that happens to answer any attribute
         # must not be taken for a shared one.
         avail = base.HICACHE_HOST_MEMORY_RESERVE_BYTES + 100 * GiB
-        with mock.patch.object(base, "available_host_memory_bytes", return_value=avail), mock.patch.object(
-            base, "ranks_per_host", return_value=4
+        with (
+            mock.patch.object(base, "available_host_memory_bytes", return_value=avail),
+            mock.patch.object(base, "ranks_per_host", return_value=4),
         ):
             stand_in = mock.MagicMock(spec=common.HostTensorAllocator)
             stand_in.supports_hugetlb.return_value = False
@@ -958,10 +1120,13 @@ class TestBudgetAndConditions(unittest.TestCase):
 
     def test_flag_off_preflight_still_divides_by_ranks(self):
         avail = base.HICACHE_HOST_MEMORY_RESERVE_BYTES + 100 * GiB
-        with mock.patch.object(base, "available_host_memory_bytes", return_value=avail), mock.patch.object(
-            base, "ranks_per_host", return_value=4
+        with (
+            mock.patch.object(base, "available_host_memory_bytes", return_value=avail),
+            mock.patch.object(base, "ranks_per_host", return_value=4),
         ):
-            result = base.host_memory_preflight([10 * GiB], common.HostTensorAllocator(), "cpu")
+            result = base.host_memory_preflight(
+                [10 * GiB], common.HostTensorAllocator(), "cpu"
+            )
         self.assertEqual(tuple(result), (10 * GiB, 25 * GiB))
 
     def test_server_arg_conditions(self):
@@ -976,7 +1141,9 @@ class TestBudgetAndConditions(unittest.TestCase):
             hicache_host_memory_mode="cache",
         )
         with envs.SGLANG_HICACHE_SHARED_HOST_KV.override(False):
-            shk.validate_shared_host_kv_server_args(SimpleNamespace())  # flag off: no-op
+            shk.validate_shared_host_kv_server_args(
+                SimpleNamespace()
+            )  # flag off: no-op
         with envs.SGLANG_HICACHE_SHARED_HOST_KV.override(True):
             shk.validate_shared_host_kv_server_args(good)
             for field, value, needle in (
@@ -994,30 +1161,46 @@ class TestBudgetAndConditions(unittest.TestCase):
                 with self.assertRaisesRegex(ValueError, "HUGEPAGE"):
                     shk.validate_shared_host_kv_server_args(good)
             for backend in (None, "file"):
-                shk.validate_shared_host_kv_server_args(SimpleNamespace(**{**vars(good), "hicache_storage_backend": backend}))
+                shk.validate_shared_host_kv_server_args(
+                    SimpleNamespace(
+                        **{**vars(good), "hicache_storage_backend": backend}
+                    )
+                )
             for backend in ("hf3fs", "mooncake", "nixl", "fast_file"):
                 with self.subTest(backend=backend):
                     with self.assertRaisesRegex(ValueError, "only the 'file' backend"):
                         shk.validate_shared_host_kv_server_args(
-                            SimpleNamespace(**{**vars(good), "hicache_storage_backend": backend})
+                            SimpleNamespace(
+                                **{**vars(good), "hicache_storage_backend": backend}
+                            )
                         )
             with envs.SGLANG_HICACHE_SHARED_HOST_KV_PLACEMENT.override("everywhere"):
-                with self.assertRaisesRegex(ValueError, "SGLANG_HICACHE_SHARED_HOST_KV_PLACEMENT"):
+                with self.assertRaisesRegex(
+                    ValueError, "SGLANG_HICACHE_SHARED_HOST_KV_PLACEMENT"
+                ):
                     shk.validate_shared_host_kv_server_args(good)
 
     def test_pool_conditions(self):
-        parallel = SimpleNamespace(pp_size=1, attn_cp_size=1, attn_tp_size=4, dcp_enabled=False)
+        parallel = SimpleNamespace(
+            pp_size=1, attn_cp_size=1, attn_tp_size=4, dcp_enabled=False
+        )
         memory = SimpleNamespace(
-            hicache_write_policy="write_through", hicache_host_memory_mode="cache", hicache_mem_layout="page_first"
+            hicache_write_policy="write_through",
+            hicache_host_memory_mode="cache",
+            hicache_mem_layout="page_first",
         )
         kv_pool = SimpleNamespace(layer_shard_enabled=False)
 
         def check(**overrides):
             p = SimpleNamespace(**{**vars(parallel), **overrides.get("parallel", {})})
             m = SimpleNamespace(**{**vars(memory), **overrides.get("memory", {})})
-            with mock.patch("sglang.srt.runtime_context.get_parallel", return_value=p), mock.patch(
-                "sglang.srt.runtime_context.get_memory", return_value=m
-            ), mock.patch("sglang.srt.utils.is_cuda", return_value=overrides.get("cuda", True)):
+            with (
+                mock.patch("sglang.srt.runtime_context.get_parallel", return_value=p),
+                mock.patch("sglang.srt.runtime_context.get_memory", return_value=m),
+                mock.patch(
+                    "sglang.srt.utils.is_cuda", return_value=overrides.get("cuda", True)
+                ),
+            ):
                 shk.check_shared_host_kv_pool(
                     kv_pool=kv_pool,
                     use_mla=overrides.get("use_mla", True),
@@ -1040,7 +1223,9 @@ class TestBudgetAndConditions(unittest.TestCase):
 
     def test_attach_refuses_unshareable_stack(self):
         pool = _dummy_mla_pool()
-        group = SimpleNamespace(anchor_entry=SimpleNamespace(host_pool=pool), entry_map={})
+        group = SimpleNamespace(
+            anchor_entry=SimpleNamespace(host_pool=pool), entry_map={}
+        )
         with self.assertRaisesRegex(ValueError, "no rank-replicated MLA KV host pool"):
             shk.attach_shared_host_kv(group, SimpleNamespace())
 
@@ -1058,7 +1243,11 @@ class TestBudgetAndConditions(unittest.TestCase):
         mm.madvise(shk._MADV_POPULATE_WRITE)
         with open("/proc/self/numa_maps") as f:
             summary = shk.parse_numa_maps(f.read(), shk._mm_address(mm), len(mm))
-        expected = "interleave:" + (f"{nodes[0]}-{nodes[1]}" if nodes[1] == nodes[0] + 1 else f"{nodes[0]},{nodes[1]}")
+        expected = "interleave:" + (
+            f"{nodes[0]}-{nodes[1]}"
+            if nodes[1] == nodes[0] + 1
+            else f"{nodes[0]},{nodes[1]}"
+        )
         self.assertEqual(summary["policy"], expected)
         self.assertEqual(sum(summary["nodes"].values()), 64)
         if _nodes_are_roomy(nodes):
@@ -1066,7 +1255,9 @@ class TestBudgetAndConditions(unittest.TestCase):
 
     def test_one_node_is_not_interleaved(self):
         mm = mmap.mmap(-1, 4 * mmap.PAGESIZE)
-        self.assertEqual(shk.interleave_mapping(mm, len(mm), [3, 3]), (False, "skipped (nodes=[3])"))
+        self.assertEqual(
+            shk.interleave_mapping(mm, len(mm), [3, 3]), (False, "skipped (nodes=[3])")
+        )
 
     def test_storage_backend_refused_at_attach(self):
         """Both start-up and run-time attaches go through attach_storage_backend."""
@@ -1079,7 +1270,9 @@ class TestBudgetAndConditions(unittest.TestCase):
                         cc.attach_storage_backend(storage_backend=backend)
         # Flag off, but the controller carries shared state (run-time attach).
         cc.shared_host_kv = _local_state(writer=True)
-        with self.assertRaisesRegex(ValueError, "SGLANG_HICACHE_SHARED_HOST_KV=1 cannot attach"):
+        with self.assertRaisesRegex(
+            ValueError, "SGLANG_HICACHE_SHARED_HOST_KV=1 cannot attach"
+        ):
             cc.attach_storage_backend(storage_backend="hf3fs")
         shk.check_shared_host_kv_storage_backend(cc, "file")  # allowed
 
@@ -1089,7 +1282,9 @@ class TestBudgetAndConditions(unittest.TestCase):
             shk.check_shared_host_kv_storage_backend(cc, "mooncake")
         self.assertIsNone(shk.shared_host_kv_storage_problem(None))
         self.assertIsNone(shk.shared_host_kv_storage_problem("file"))
-        self.assertIn("only the 'file' backend", shk.shared_host_kv_storage_problem("hf3fs"))
+        self.assertIn(
+            "only the 'file' backend", shk.shared_host_kv_storage_problem("hf3fs")
+        )
 
 
 class TestPlacementUnits(unittest.TestCase):
@@ -1097,7 +1292,9 @@ class TestPlacementUnits(unittest.TestCase):
         nbytes = 9 * CHUNK + 4096
         per_rank = {r: shk.own_chunk_ranges(nbytes, r, 4) for r in range(4)}
         self.assertEqual([o // CHUNK for o, _ in per_rank[0]], [0, 4, 8])
-        self.assertEqual(per_rank[1], [(CHUNK, CHUNK), (5 * CHUNK, CHUNK), (9 * CHUNK, 4096)])
+        self.assertEqual(
+            per_rank[1], [(CHUNK, CHUNK), (5 * CHUNK, CHUNK), (9 * CHUNK, 4096)]
+        )
         self.assertEqual([o // CHUNK for o, _ in per_rank[2]], [2, 6])
         self.assertEqual([o // CHUNK for o, _ in per_rank[3]], [3, 7])
         # Every chunk i belongs to rank i % 4, once; together they cover [0, nbytes).
@@ -1110,17 +1307,27 @@ class TestPlacementUnits(unittest.TestCase):
             self.assertTrue(all((o // CHUNK) % 4 == rank for o, _ in ranges))
 
     def test_chunk_assignment_edges(self):
-        self.assertEqual(shk.own_chunk_ranges(3 * CHUNK, 0, 1), [(0, CHUNK), (CHUNK, CHUNK), (2 * CHUNK, CHUNK)])
+        self.assertEqual(
+            shk.own_chunk_ranges(3 * CHUNK, 0, 1),
+            [(0, CHUNK), (CHUNK, CHUNK), (2 * CHUNK, CHUNK)],
+        )
         self.assertEqual(shk.own_chunk_ranges(8192, 0, 4), [(0, 8192)])
         self.assertEqual(shk.own_chunk_ranges(8192, 3, 4), [])
         self.assertEqual(CHUNK, 2 * 1024 * 1024)
 
     def test_placement_env_parsing(self):
-        for value, expected in (("ranks", "ranks"), ("owner", "owner"), (" Interleave ", "interleave"), ("RANKS", "ranks")):
+        for value, expected in (
+            ("ranks", "ranks"),
+            ("owner", "owner"),
+            (" Interleave ", "interleave"),
+            ("RANKS", "ranks"),
+        ):
             self.assertEqual(shk.parse_placement(value), expected)
         for value in ("", None, "interleaved", "rank", "0"):
             with self.subTest(value=value):
-                with self.assertRaisesRegex(ValueError, "SGLANG_HICACHE_SHARED_HOST_KV_PLACEMENT"):
+                with self.assertRaisesRegex(
+                    ValueError, "SGLANG_HICACHE_SHARED_HOST_KV_PLACEMENT"
+                ):
                     shk.parse_placement(value)
         self.assertEqual(shk.shared_host_kv_placement(), "ranks")  # default
         with envs.SGLANG_HICACHE_SHARED_HOST_KV_PLACEMENT.override("owner"):
@@ -1144,8 +1351,12 @@ class TestPlacementUnits(unittest.TestCase):
         self.assertEqual(summary["page_kb"], 4)
         self.assertEqual(shk.format_numa_pages(summary["nodes"]), "N2:300,N3:724")
         self.assertIsNone(shk.parse_numa_maps(text, 0x1000, 4096))
-        unmapped = shk.parse_numa_maps(f"{base_address:x} default file=/memfd:x\n", base_address, CHUNK)
-        self.assertEqual((unmapped["nodes"], shk.format_numa_pages(unmapped["nodes"])), ({}, "none"))
+        unmapped = shk.parse_numa_maps(
+            f"{base_address:x} default file=/memfd:x\n", base_address, CHUNK
+        )
+        self.assertEqual(
+            (unmapped["nodes"], shk.format_numa_pages(unmapped["nodes"])), ({}, "none")
+        )
 
     def test_cpu_numa_nodes(self):
         self.assertEqual(shk.cpu_numa_nodes(set()), [])
@@ -1157,7 +1368,12 @@ class TestPlacementUnits(unittest.TestCase):
         fd = os.memfd_create("t_prefault")
         try:
             os.ftruncate(fd, 8 * CHUNK)
-            mm = mm_class(fd, 8 * CHUNK, flags=mmap.MAP_SHARED, prot=mmap.PROT_READ | mmap.PROT_WRITE)
+            mm = mm_class(
+                fd,
+                8 * CHUNK,
+                flags=mmap.MAP_SHARED,
+                prot=mmap.PROT_READ | mmap.PROT_WRITE,
+            )
         finally:
             os.close(fd)
         shk.prefault_ranges(mm, shk.own_chunk_ranges(8 * CHUNK, 1, 4))
@@ -1201,7 +1417,9 @@ class TestPlacementAcrossRanks(unittest.TestCase):
     def _expect_split(self, values):
         a, b = values[0]["nodes"]
         if self._exact(values):
-            self.assertEqual(values[0]["final"], {a: 16 * CHUNK_PAGES, b: 16 * CHUNK_PAGES})
+            self.assertEqual(
+                values[0]["final"], {a: 16 * CHUNK_PAGES, b: 16 * CHUNK_PAGES}
+            )
         else:
             self.assertEqual(sum(values[0]["final"].values()), 32 * CHUNK_PAGES)
 
@@ -1212,22 +1430,48 @@ class TestPlacementAcrossRanks(unittest.TestCase):
             self.assertEqual(value["placement"], "ranks")
             # Before the barrier a rank has mapped its 8 chunks only.
             if self._exact(values):
-                self.assertEqual(value["before_barrier"], {value["my_node"]: 8 * CHUNK_PAGES}, f"rank {rank}")
+                self.assertEqual(
+                    value["before_barrier"],
+                    {value["my_node"]: 8 * CHUNK_PAGES},
+                    f"rank {rank}",
+                )
             else:
-                self.assertEqual(sum(value["before_barrier"].values()), 8 * CHUNK_PAGES, f"rank {rank}")
-            self.assertEqual(sum(value["final"].values()), 32 * CHUNK_PAGES, f"rank {rank}")
-            prefault = [l for l in value["logs"] if "SHARED-HOST-KV prefault placement=ranks pool=t" in l]
+                self.assertEqual(
+                    sum(value["before_barrier"].values()),
+                    8 * CHUNK_PAGES,
+                    f"rank {rank}",
+                )
+            self.assertEqual(
+                sum(value["final"].values()), 32 * CHUNK_PAGES, f"rank {rank}"
+            )
+            prefault = [
+                l
+                for l in value["logs"]
+                if "SHARED-HOST-KV prefault placement=ranks pool=t" in l
+            ]
             self.assertEqual(len(prefault), 1, value["logs"])
-            self.assertIn(f"group_rank={rank}/4 chunks=8 bytes={8 * CHUNK}", prefault[0])
+            self.assertIn(
+                f"group_rank={rank}/4 chunks=8 bytes={8 * CHUNK}", prefault[0]
+            )
         self._expect_split(values)
         owner_lines = [l for l in values[0]["logs"] if "numa_pages=" in l]
         self.assertEqual(len(owner_lines), 1, values[0]["logs"])
-        self.assertIn("SHARED-HOST-KV placement=ranks pool=t numa_pages=N", owner_lines[0])
-        self.assertIn(f"mapped_pages={32 * CHUNK_PAGES} expected_pages={32 * CHUNK_PAGES}", owner_lines[0])
+        self.assertIn(
+            "SHARED-HOST-KV placement=ranks pool=t numa_pages=N", owner_lines[0]
+        )
+        self.assertIn(
+            f"mapped_pages={32 * CHUNK_PAGES} expected_pages={32 * CHUNK_PAGES}",
+            owner_lines[0],
+        )
         if self._exact(values):
-            self.assertIn(f"numa_pages=N{a}:{16 * CHUNK_PAGES},N{b}:{16 * CHUNK_PAGES}", owner_lines[0])
+            self.assertIn(
+                f"numa_pages=N{a}:{16 * CHUNK_PAGES},N{b}:{16 * CHUNK_PAGES}",
+                owner_lines[0],
+            )
         for rank in range(1, WORLD):  # only the owner reads numa_maps
-            self.assertFalse(any("numa_pages=" in l for l in values[rank]["logs"]), f"rank {rank}")
+            self.assertFalse(
+                any("numa_pages=" in l for l in values[rank]["logs"]), f"rank {rank}"
+            )
 
     def test_owner_placement_puts_every_page_on_rank0s_node(self):
         values = self._values("placement_owner")
@@ -1236,10 +1480,15 @@ class TestPlacementAcrossRanks(unittest.TestCase):
             self.assertIsNone(value["before_barrier"])  # no per-rank prefault
             self.assertFalse(any("prefault" in l for l in value["logs"]))
         if self._exact(values):
-            self.assertEqual(values[0]["final"], {values[0]["my_node"]: 32 * CHUNK_PAGES})
+            self.assertEqual(
+                values[0]["final"], {values[0]["my_node"]: 32 * CHUNK_PAGES}
+            )
         else:
             self.assertEqual(sum(values[0]["final"].values()), 32 * CHUNK_PAGES)
-        self.assertIn("SHARED-HOST-KV placement=owner pool=t numa_pages=", " ".join(values[0]["logs"]))
+        self.assertIn(
+            "SHARED-HOST-KV placement=owner pool=t numa_pages=",
+            " ".join(values[0]["logs"]),
+        )
 
     def test_interleave_uses_the_ranks_nodes_only(self):
         values = self._values("placement_interleave")
@@ -1250,9 +1499,14 @@ class TestPlacementAcrossRanks(unittest.TestCase):
             self.skipTest(f"mbind not permitted here: {values[0]['numa']}")
         self.assertEqual(placements, {"interleave"})
         self.assertEqual(values[0]["numa"], f"interleave nodes={[a, b]}")
-        self.assertTrue(values[0]["numa_maps_policy"].startswith("interleave:"), values[0]["numa_maps_policy"])
+        self.assertTrue(
+            values[0]["numa_maps_policy"].startswith("interleave:"),
+            values[0]["numa_maps_policy"],
+        )
         if values[0]["roomy"]:
-            self.assertEqual(values[0]["final"], {a: 16 * CHUNK_PAGES, b: 16 * CHUNK_PAGES})
+            self.assertEqual(
+                values[0]["final"], {a: 16 * CHUNK_PAGES, b: 16 * CHUNK_PAGES}
+            )
         else:
             self.assertEqual(sum(values[0]["final"].values()), 32 * CHUNK_PAGES)
 
@@ -1261,10 +1515,13 @@ class TestPlacementAcrossRanks(unittest.TestCase):
         for value in values.values():
             self.assertEqual(value["placement"], "ranks")
             self.assertEqual(sum(value["before_barrier"].values()), 8 * CHUNK_PAGES)
-        warning = [l for l in values[0]["logs"] if "falling back to placement=ranks" in l]
+        warning = [
+            l for l in values[0]["logs"] if "falling back to placement=ranks" in l
+        ]
         self.assertEqual(len(warning), 1, values[0]["logs"])
         self.assertIn("errno 1", warning[0])
         self._expect_split(values)
+
 
 if __name__ == "__main__":
     unittest.main()

@@ -248,7 +248,9 @@ def check_shared_host_kv_pool(*, kv_pool: Any, use_mla: bool, allocator_type: st
     if not is_cuda():
         problems.append("the platform is not CUDA")
     if not use_mla:
-        problems.append("the KV pool is not an MLA pool (its KV is not rank-replicated)")
+        problems.append(
+            "the KV pool is not an MLA pool (its KV is not rank-replicated)"
+        )
     if parallel.pp_size != 1:
         problems.append(f"pp_size is {parallel.pp_size}")
     if parallel.attn_cp_size != 1:
@@ -409,12 +411,18 @@ def parse_numa_maps(text: str, address: int, nbytes: int) -> Optional[dict]:
                 page_kb = int(value)
     if not found:
         return None
-    return {"nodes": dict(sorted(nodes.items())), "policy": ",".join(policies), "page_kb": page_kb}
+    return {
+        "nodes": dict(sorted(nodes.items())),
+        "policy": ",".join(policies),
+        "page_kb": page_kb,
+    }
 
 
 def format_numa_pages(nodes: dict) -> str:
     """{0: 12, 1: 34} -> 'N0:12,N1:34' ('none' when no page is mapped)."""
-    return ",".join(f"N{node}:{pages}" for node, pages in sorted(nodes.items())) or "none"
+    return (
+        ",".join(f"N{node}:{pages}" for node, pages in sorted(nodes.items())) or "none"
+    )
 
 
 def _mm_address(mm: mmap.mmap) -> int:
@@ -470,7 +478,9 @@ def _populate(fd: int, mm: mmap.mmap, nbytes: int) -> mmap.mmap:
         pass
     # Kernels without MADV_POPULATE_WRITE (< 5.14): map again with MAP_POPULATE.
     # The shmem object keeps any mbind policy set on the first mapping.
-    populated = mmap.mmap(fd, nbytes, flags=mmap.MAP_SHARED | _MAP_POPULATE, prot=_PROT_RW)
+    populated = mmap.mmap(
+        fd, nbytes, flags=mmap.MAP_SHARED | _MAP_POPULATE, prot=_PROT_RW
+    )
     mm.close()
     return populated
 
@@ -604,7 +614,10 @@ def rendezvous_memfd(
                     f"host boot and pid namespace as TP rank 0 "
                     f"(rank 0 {payload['identity']}, here {_host_identity()})"
                 )
-            if payload["fingerprint"] != fingerprint or payload["nbytes"] != alloc_bytes:
+            if (
+                payload["fingerprint"] != fingerprint
+                or payload["nbytes"] != alloc_bytes
+            ):
                 raise SharedHostKVError(
                     f"shared host buffer {name!r}: layout differs from TP rank 0 "
                     f"(rank 0 {payload['fingerprint']} {payload['nbytes']} B, "
@@ -630,7 +643,9 @@ def rendezvous_memfd(
                     f"shared host buffer {name!r}: {path} has {size} B, "
                     f"expected {alloc_bytes} B"
                 )
-            mapping.mm = mmap.mmap(fd, alloc_bytes, flags=mmap.MAP_SHARED, prot=_PROT_RW)
+            mapping.mm = mmap.mmap(
+                fd, alloc_bytes, flags=mmap.MAP_SHARED, prot=_PROT_RW
+            )
             if effective != PLACEMENT_RANKS:
                 mapping.mm = _populate(fd, mapping.mm, alloc_bytes)
         except BaseException as error:
@@ -658,7 +673,9 @@ def rendezvous_memfd(
     return mapping
 
 
-def _prefault_own_chunks(mapping: SharedMapping, group: SharingGroup, label: str) -> None:
+def _prefault_own_chunks(
+    mapping: SharedMapping, group: SharingGroup, label: str
+) -> None:
     """The ranks placement: write-fault this rank's chunks from this thread,
     which runs under the scheduler's CPU binding to its GPU's NUMA node."""
     ranges = own_chunk_ranges(mapping.nbytes, group.rank_in_group, group.world_size)
@@ -922,7 +939,8 @@ class SharedHostKVState:
         self.anchor_pool = anchor_pool
         self._shared_pool_ids = frozenset(id(pool) for pool in shared_pools)
         self.shared_pool_labels = [
-            str(getattr(pool, "pool_label", type(pool).__name__)) for pool in shared_pools
+            str(getattr(pool, "pool_label", type(pool).__name__))
+            for pool in shared_pools
         ]
         self.page_size = page_size
         self.page_num = page_num
@@ -947,7 +965,7 @@ class SharedHostKVState:
         anchor_pool: Any,
         shared_pools: Sequence[Any],
         group: Optional[SharingGroup] = None,
-    ) -> "SharedHostKVState":
+    ) -> SharedHostKVState:
         """Collective over the sharing group: every rank must call it."""
         group = group or sharing_group()
         page_size = int(anchor_pool.page_size)
@@ -968,7 +986,9 @@ class SharedHostKVState:
             page_size=page_size,
             page_num=page_num,
             strict=bool(envs.SGLANG_HICACHE_SHARED_HOST_KV_STRICT.get()),
-            log_interval_s=float(envs.SGLANG_HICACHE_SHARED_HOST_KV_LOG_INTERVAL_S.get()),
+            log_interval_s=float(
+                envs.SGLANG_HICACHE_SHARED_HOST_KV_LOG_INTERVAL_S.get()
+            ),
         )
         logger.info(
             "SHARED-HOST-KV ready role=%s group_rank=%d/%d shared_pools=%s "
