@@ -23,6 +23,9 @@ reported skipped, not passed (`_assert_parity`); with
 SGLANG_TEST_REQUIRE_RUST_TREE_CORE=1 a missing module fails the suite.
 """
 
+import contextlib
+import dataclasses
+import inspect
 import json
 import multiprocessing as mp
 import os
@@ -52,9 +55,12 @@ from sglang.srt.mem_cache.buffer_mode.pipeline import (
 )
 from sglang.srt.mem_cache.cache_observer import reset_cache_observer_for_test
 from sglang.srt.mem_cache.cache_policy import (
+    OFF_DIGEST,
     CachePolicyParams,
+    S2Cut,
     agree_across_ranks,
     load_cache_policy_params,
+    off_digest,
     reset_cache_policy_for_test,
     structural_boundaries,
 )
@@ -73,6 +79,7 @@ from sglang.srt.mem_cache.unified_cache.cache_policy_stats import (
     RULE_COUNTER_FIELDS,
 )
 from sglang.srt.mem_cache.unified_cache.component_type import ComponentType
+from sglang.srt.mem_cache.unified_cache.components.base import LinkerTransferPhase
 from sglang.srt.mem_cache.unified_cache.unified_cache_linker import (
     UnifiedCacheLinkerWrapper,
 )
@@ -327,7 +334,11 @@ def _attach_worker(rank, rendezvous, on_by_rank, out):
         timeout=timedelta(seconds=60),
     )
     try:
-        rt = reset_cache_policy_for_test(on_by_rank[rank])
+        on = on_by_rank[rank]
+        if isinstance(on, tuple):
+            on, env = on
+            os.environ.update(env)
+        rt = reset_cache_policy_for_test(on)
         tree_cache = SimpleNamespace(
             tree_core=SimpleNamespace(set_policy_params=lambda *args: None),
             page_size=PAGE,
@@ -412,6 +423,49 @@ class TestParamsAgreement(CustomTestCase):
         c = reset_cache_policy_for_test(True, raw_params="y_on:5").decision_digest()
         self.assertEqual(a, b)
         self.assertNotEqual(a, c)
+
+    def test_the_digest_covers_the_cache_switches_on_and_off(self):
+        """Review r2 finding 5: SGLANG_MAMBA_KEEP_FORK_STATES and
+        SGLANG_HICACHE_GUARD_LOADED_SPAN change rank-replicated decisions,
+        so they enter the digest with the policy on, and the digest an off
+        rank offers (all zeros only while both are unset)."""
+        names = ("SGLANG_MAMBA_KEEP_FORK_STATES", "SGLANG_HICACHE_GUARD_LOADED_SPAN")
+        unset = {name: "0" for name in names}
+        with patch.dict(os.environ, unset):
+            on_default = reset_cache_policy_for_test(True).decision_digest()
+            self.assertEqual(off_digest(), OFF_DIGEST)
+        seen_on, seen_off = {on_default}, {OFF_DIGEST}
+        for name in names:
+            with self.subTest(name=name), patch.dict(os.environ, {**unset, name: "1"}):
+                rt = reset_cache_policy_for_test(True)
+                self.assertTrue(rt.decision_config()["rules"][name[len("SGLANG_"):].lower()])
+                seen_on.add(rt.decision_digest())
+                seen_off.add(off_digest())
+        self.assertEqual(len(seen_on), 3)
+        self.assertEqual(len(seen_off), 3)
+
+    def test_off_ranks_that_disagree_on_a_cache_switch_stop(self):
+        """Review r2 finding 5: two ranks with the policy off, one with
+        SGLANG_MAMBA_KEEP_FORK_STATES=1, stop at startup."""
+        self.assertEqual(
+            _run_two_ranks(
+                [(False, {"SGLANG_MAMBA_KEEP_FORK_STATES": "1"}), (False, {})],
+                _attach_worker,
+            ),
+            {0: "mismatch", 1: "mismatch"},
+        )
+        self.assertEqual(
+            _run_two_ranks(
+                [(True, {"SGLANG_HICACHE_GUARD_LOADED_SPAN": "1"}), (True, {})],
+                _attach_worker,
+            ),
+            {0: "mismatch", 1: "mismatch"},
+        )
+        both = {"SGLANG_HICACHE_GUARD_LOADED_SPAN": "1"}
+        self.assertEqual(
+            _run_two_ranks([(False, both), (False, both)], _attach_worker),
+            {0: "off", 1: "off"},
+        )
 
 
 class TestStatePins(CustomTestCase):
@@ -619,6 +673,106 @@ class TestStatePins(CustomTestCase):
         _assert_parity(self, out)
 
 
+def _selection_scheduler(cache, calls):
+    """The batch selections of the PD prefill and PD decode loops on a bare
+    scheduler: the real selection methods and `_tick_cache_policy`, the
+    steps around them recorded with the pin recompute count they saw."""
+    from sglang.srt.disaggregation.decode import SchedulerDisaggregationDecodeMixin
+    from sglang.srt.disaggregation.prefill import SchedulerDisaggregationPrefillMixin
+    from sglang.srt.managers.schedule_batch import NextBatchPlan
+    from sglang.srt.managers.scheduler import Scheduler
+
+    class _Selection(SchedulerDisaggregationPrefillMixin, SchedulerDisaggregationDecodeMixin):
+        _tick_cache_policy = Scheduler._tick_cache_policy
+
+    def seen(step):
+        calls.append((step, _counters(cache)["pin_recomputes"]))
+
+    sched = _Selection.__new__(_Selection)
+    sched.scheduler_stage_metrics = None
+    sched.tree_cache = cache
+    sched.process_pending_chunked_abort = lambda: None
+    sched._process_hicache_events = lambda **kwargs: seen("hicache_events")
+    sched.resolve_waiting_queue_bootstrap = lambda: None
+    sched.process_prefill_chunk = lambda **kwargs: None
+    sched.enable_hicache_storage = False
+
+    def get_new_batch_prefill(running_batch):
+        seen("prefill_admission")
+        return NextBatchPlan(batch_to_run=None, running_batch=running_batch)
+
+    def get_new_prebuilt_batch(running_batch):
+        seen("decode_prebuilt")
+        return None
+
+    sched.get_new_batch_prefill = get_new_batch_prefill
+    sched.get_new_prebuilt_batch = get_new_prebuilt_batch
+    sched.dp_attn_adapter = SimpleNamespace(maybe_prepare_mlp_sync_batch=lambda batch: batch)
+    return sched
+
+
+class TestPinTickInEveryLoop(CustomTestCase):
+    """Review r2 finding 2: S1's pin recompute runs in the batch selection
+    of every scheduler loop, PD prefill and PD decode included, after the
+    HiCache events and before admission."""
+
+    def _cache(self, backend):
+        rt = _rt(state_pin_slots=1)
+        cache, allocator, pool = _build(backend)
+        self.assertTrue(rt.attach(cache))
+        _intake(rt, 10.0)
+        p = _finish(cache, allocator, pool, P).last_node
+        _finish(cache, allocator, pool, A)
+        _ack_all(cache)
+        for _ in range(3):
+            _admit(cache, rt, PROBE)
+        return cache, p
+
+    def test_pd_prefill_and_decode_selection_recompute_the_pins(self):
+        out = {}
+        for backend in BACKENDS:
+            with self.subTest(backend=backend):
+                cache, p = self._cache(backend)
+                calls = []
+                sched = _selection_scheduler(cache, calls)
+                running = SimpleNamespace(batch_is_full=True)
+                sched.get_next_disagg_prefill_batch_to_run(running, None)
+                self.assertEqual(calls, [("hicache_events", 0), ("prefill_admission", 1)])
+                self.assertTrue(_pinned(cache, p))
+                # The next step, within pin_period_s: nothing again.
+                sched.get_next_disagg_prefill_batch_to_run(running, None)
+                self.assertEqual(_counters(cache)["pin_recomputes"], 1)
+                # A PD decode worker's selection (a decode radix cache).
+                cache, p = self._cache(backend)
+                calls = []
+                sched = _selection_scheduler(cache, calls)
+                sched.get_next_disagg_decode_batch_to_run(
+                    SimpleNamespace(is_empty=lambda: True)
+                )
+                self.assertEqual(calls, [("decode_prebuilt", 1)])
+                self.assertTrue(_pinned(cache, p))
+                out[backend] = _counters(cache)
+        _assert_parity(self, out)
+
+    def test_every_loop_ticks_after_the_hicache_events_and_before_admission(self):
+        """The loops that select prefill batches inline (normal and overlap
+        through get_next_batch_to_run, and PP PD prefill), read from their
+        source: the tick follows the HiCache events and precedes the
+        admission."""
+        from sglang.srt.managers.scheduler import Scheduler
+        from sglang.srt.managers.scheduler_pp_mixin import SchedulerPPMixin
+
+        for fn in (Scheduler.get_next_batch_to_run, SchedulerPPMixin.event_loop_pp_disagg_prefill):
+            with self.subTest(fn=fn.__name__):
+                src = inspect.getsource(fn)
+                events = src.index("self._process_hicache_events(")
+                tick = src.index("self._tick_cache_policy()")
+                admission = src.index("self.get_new_batch_prefill(")
+                self.assertLess(events, tick)
+                self.assertLess(tick, admission)
+                self.assertEqual(src.count("self._tick_cache_policy()"), 1)
+
+
 def _pin_script(backend, mode):
     """A fixed sequence with states, forks, admissions, recomputations and
     eviction pressure; returns a dump of every cache decision."""
@@ -737,13 +891,16 @@ class TestBoundaryPositions(CustomTestCase):
     def test_kind_c_cuts_at_the_branch_point_first(self):
         rt = self._rt("ch")
         req = SimpleNamespace(rid="x", policy_bounds=((64, "h"),), mamba_branching_seqlen=48)
-        self.assertEqual(rt.truncate_extend(req, 16, 200, (None,), False), 32)
-        self.assertEqual(req.policy_cut_kind, "c")
-        rt.on_truncated(req)
+        cut = rt.truncate_extend(req, 16, 200, (None,), False)
+        self.assertEqual(cut, S2Cut(32, 48, "c"))
+        # A proposal records nothing; the commit picks and counts.
+        self.assertIsNone(getattr(req, "policy_picked", None))
+        self.assertEqual(rt.counters["s2_truncations_c"], 0)
+        rt.commit_cut(req, cut)
         self.assertEqual(rt.counters["s2_truncations_c"], 1)
+        self.assertEqual(req.policy_picked, {48: "c"})
         # The next extend starts at the branch point: h is next.
-        self.assertEqual(rt.truncate_extend(req, 48, 200, (None,), False), 16)
-        self.assertEqual(req.policy_cut_kind, "h")
+        self.assertEqual(rt.truncate_extend(req, 48, 200, (None,), False), S2Cut(16, 64, "h"))
         # Without kind c the branch point is not a cut.
         rt2 = self._rt("h")
         req2 = SimpleNamespace(rid="y", policy_bounds=(), mamba_branching_seqlen=48)
@@ -773,26 +930,46 @@ class TestBoundaryPositions(CustomTestCase):
         rt.clock = 12.0
         self.assertEqual(rt.boundary_in_extend(other, 0, 100, 16), 32)
         self.assertEqual(rt._s4_tokens, 0.0)
-        # A pick that publishes nothing gives its state back: the state
-        # existed, or no slot was free.
+        # A pick that publishes nothing gives its state back and is
+        # forgotten: the state existed, or no slot was free.
         rt.on_checkpoint_insert(other, None, 8, 32, existed=True)
         self.assertEqual(rt.counters["s2_skipped_exists_s"], 1)
         self.assertEqual(rt._s4_tokens, 1.0)
+        self.assertNotIn(32, other.policy_picked)
         third = SimpleNamespace(rid="z", policy_bounds=((32, "s"),))
         self.assertTrue(rt.is_boundary(third, 32))
         self.assertEqual(rt._s4_tokens, 0.0)
         rt.on_no_slot(third, 32)
-        rt.on_no_slot(third, 32)  # asked twice, refunded once
+        self.assertEqual(rt._s4_tokens, 1.0)
+        self.assertNotIn(32, third.policy_picked)
+        # The slot is asked for again (as mamba.py does: is_boundary, then
+        # on_no_slot): picked and spent again, refunded again. Asked without
+        # a pick, nothing is refunded.
+        self.assertTrue(rt.is_boundary(third, 32))
+        self.assertEqual(rt._s4_tokens, 0.0)
+        rt.on_no_slot(third, 32)
+        rt.on_no_slot(third, 32)
         self.assertEqual(rt.counters["s2_skipped_no_slot"], 2)
         self.assertEqual(rt._s4_tokens, 1.0)
-        # A cut the adder takes back (the request waits) gives it back too.
-        fourth = SimpleNamespace(rid="w", policy_bounds=((32, "s"),))
-        self.assertEqual(rt.truncate_extend(fourth, 0, 100, (None,), False), 32)
+        # Review r2 finding 3: after a no-slot refund, a later checkpoint at
+        # the position spends again, so finding the state present refunds
+        # that spend only (once before the fix: the bucket rose to 2).
+        rt.params = dataclasses.replace(rt.params, s4_burst=2.0)
+        self.assertTrue(rt.is_boundary(third, 32))
         self.assertEqual(rt._s4_tokens, 0.0)
-        rt.cancel_cut(fourth, 32)
+        rt.on_checkpoint_insert(third, None, 9, 32, existed=True)
+        rt.on_checkpoint_insert(third, None, 9, 32, existed=True)
         self.assertEqual(rt._s4_tokens, 1.0)
-        self.assertNotIn(32, fourth.policy_picked)
-        self.assertIsNone(fourth.policy_cut_kind)
+        # A proposed cut spends nothing until it is committed.
+        fourth = SimpleNamespace(rid="w", policy_bounds=((32, "s"),))
+        cut = rt.truncate_extend(fourth, 0, 100, (None,), False)
+        self.assertEqual(cut, S2Cut(32, 32, "s"))
+        self.assertEqual(rt._s4_tokens, 1.0)
+        self.assertIsNone(getattr(fourth, "policy_picked", None))
+        rt.commit_cut(fourth, cut)
+        self.assertEqual(rt._s4_tokens, 0.0)
+        self.assertEqual(fourth.policy_picked, {32: "s"})
+        self.assertEqual(rt.counters["s2_truncations_s"], 1)
 
 
 def _unfinished_checkpoint(
@@ -1091,6 +1268,49 @@ class TestBoundaryStates(CustomTestCase):
         self.assertEqual(hit, PAGE)
         self.assertEqual(operation.obs_agreed_pages, 1)
 
+    def test_a_linker_lookup_ends_at_the_last_stored_state(self):
+        """Review r2 (uncertain item): an external linker's hit also ends at
+        the last page with a stored state, so pages whose L3 object holds KV
+        only (an extra state the linker withheld) are never part of it. The
+        Mamba component asks for one trailing state page; both direct
+        linkers' stores keep a prefix length only when that page's state
+        exists; the ranks agree on the deepest common length."""
+        from sglang.srt.mem_cache.storage.mooncake_store.mooncake_store import MooncakeStore
+        from sglang.srt.mem_cache.storage.umbp.umbp_direct_linker import UMBPDirectLinker
+
+        cache, _, _ = _build("python")
+        mamba = next(c for c in cache._components_tuple if c.component_type == MAMBA)
+        keys = ["p0", "p1", "p2"]
+        lookup = mamba.build_external_linker_transfer(LinkerTransferPhase.LOOKUP, None, keys)
+        self.assertEqual((lookup.hit_policy, lookup.keys), (PoolHitPolicy.TRAILING_PAGES, ["p2"]))
+        kv = PoolTransfer(name=PoolName.KV, keys=list(keys), hit_policy=PoolHitPolicy.ALL_PAGES)
+        # KV on 3 pages; a state only behind page 2 (pages 1 and 3 withheld).
+        stored = {"p0_kv", "p1_kv", "p2_kv", "p1_mamba"}
+
+        store = SimpleNamespace(
+            mem_pool_host=SimpleNamespace(kv_buffer=object()),
+            batch_exists=lambda page_keys, extra_info=None: 3,
+            _get_hybrid_page_component_keys=lambda page_keys, t: (
+                [f"{k}_{'kv' if t.name == PoolName.KV else 'mamba'}" for k in page_keys],
+                1,
+            ),
+            _tag_keys=lambda ks: ks,
+            request_context=lambda **kwargs: contextlib.nullcontext(),
+            _request_context_from_extra_info=lambda extra_info: {},
+            _batch_exist=lambda ks: [int(k in stored) for k in ks],
+            use_probe_key=False,
+        )
+        store._batch_exist_pool_pages = MethodType(MooncakeStore._batch_exist_pool_pages, store)
+        result = MooncakeStore.batch_exists_v2(store, keys, [kv, lookup])
+        self.assertEqual(result.restorable_prefix_pages, [2])
+        page_exists = [f"{k}_mamba" in stored for k in keys]
+        self.assertEqual(UMBPDirectLinker._apply_hit_policy([1, 2, 3], page_exists, lookup), [2])
+
+        wrapper = UnifiedCacheLinkerWrapper.__new__(UnifiedCacheLinkerWrapper)
+        wrapper.cache = SimpleNamespace(_all_reduce_attn_groups=lambda mask, op: None)
+        common, _ = wrapper._sync_restorable_prefix([2], num_pages=3, device_hit_pages=0)
+        self.assertEqual(common, 2)
+
     def test_an_s4_chunk_end_is_published(self):
         for backend in BACKENDS:
             with self.subTest(backend=backend):
@@ -1342,7 +1562,9 @@ class TestBoundaryTruncation(CustomTestCase):
     def test_a_load_that_exposes_more_keeps_the_cut_at_its_position(self):
         """Review r1 nit 5: a load-back that delivers more FULL than promised
         shifts the extend's start. The cut still ends at its position, or at
-        the next one inside when the load covered it, or is dropped."""
+        the next one inside when the load covered it; with none inside, the
+        request keeps the cut length and stays chunked, counted as no cut
+        (review r2 finding 1: and no other request is chunked beside it)."""
         cases = (
             # (delivered, bounds, expected (prefix, extend_end), cut kind)
             (96, ((128, "h"),), (96, 128), "h"),
@@ -1367,6 +1589,90 @@ class TestBoundaryTruncation(CustomTestCase):
                 self.assertEqual((req.prefix_len, req.extend_end), expected)
                 for k in "hm":
                     self.assertEqual(self.rt.counters[f"s2_truncations_{k}"], int(k == kind))
+                # Only the committed position is picked: the first proposal
+                # (at 128) is not, when the load moved the cut.
+                self.assertEqual(
+                    getattr(req, "policy_picked", None) or {},
+                    {expected[1]: kind} if kind else {},
+                )
+                self.assertEqual(adder.s2_truncated_this_pass, kind is not None)
+                self.assertIs(adder.new_chunked_req, req)
+
+    def test_a_moved_cut_leaves_no_room_for_a_second_chunked_request(self):
+        """Review r2 finding 1: the load moved the cut past every position,
+        so the request stays chunked at the cut length without marking the
+        pass, and the pass's chunk budget stays open. A following long
+        request of the pass must not be chunked too: it would replace
+        new_chunked_req, and the first request's non-final chunk would run
+        as its last."""
+        adder = self._adder()
+        req = self._req("moved", 300, ((128, "h"),))
+        req.host_hit_length = 64
+        req.needs_host_load_back.return_value = True
+        req.best_match_node = MagicMock()
+        req.kv.cache_protected_len = 0
+        adder.tree_cache.init_load_back.side_effect = lambda params: (160, req.last_node)
+        adder.add_one_req(req, has_chunked_req=False, truncation_align_size=None)
+        self.assertEqual((req.prefix_len, req.extend_end), (160, 224))
+        self.assertIs(adder.new_chunked_req, req)
+        self.assertFalse(adder.s2_truncated_this_pass)
+        self.assertNotEqual(adder.budget_state(), AddReqResult.OTHER)
+        # A long request: refused, not chunked.
+        big = self._req("big", 2000, ())
+        self.assertEqual(
+            adder.add_one_req(big, has_chunked_req=False, truncation_align_size=None),
+            AddReqResult.OTHER,
+        )
+        self.assertIs(adder.new_chunked_req, req)
+        self.assertEqual(adder.can_run_list, [req])
+        # One that fits whole is still admitted whole.
+        small = self._req("small", 100, ())
+        adder.add_one_req(small, has_chunked_req=False, truncation_align_size=None)
+        self.assertEqual(small.extend_len, 100)
+        self.assertIs(adder.new_chunked_req, req)
+
+    def test_a_rejected_admission_picks_nothing(self):
+        """Review r2 finding 3: a cut proposed while choosing the shape of
+        an admission that is then rejected leaves no pick and spends no S4
+        state; the S4 state is spent once, when the cut is committed."""
+        self.rt.mid_states = True
+        self.rt.boundary_states = True
+        self.rt.params = dataclasses.replace(self.rt.params, s4_burst=1.0)
+
+        def run(reject):
+            self.rt.counters.clear()
+            self.rt._s4_clock = None  # a full bucket (1 state)
+            adder = self._adder()
+            req = self._req(f"s4{reject}", 300, ((128, "s"),))
+            if reject == "delayer":
+                adder.prefill_delayer_single_pass = MagicMock()
+                adder.prefill_delayer_single_pass.negotiate_should_allow_prefill.return_value = False
+            elif reject == "tile":
+                adder._check_prefill_tile_budget = lambda tokens: AddReqResult.OTHER
+            elif reject == "load_back":
+                req.host_hit_length = 64
+                req.needs_host_load_back.return_value = True
+                req.best_match_node = MagicMock()
+                req.kv.cache_protected_len = 0
+                adder.tree_cache.init_load_back.side_effect = lambda params: None
+            result = adder.add_one_req(req, has_chunked_req=False, truncation_align_size=None)
+            return adder, req, result
+
+        for reject in ("delayer", "tile", "load_back"):
+            with self.subTest(reject=reject):
+                adder, req, result = run(reject)
+                self.assertEqual(result, AddReqResult.OTHER)
+                self.assertEqual(adder.can_run_list, [])
+                self.assertEqual(getattr(req, "policy_picked", None) or {}, {})
+                self.assertEqual(self.rt._s4_tokens, 1.0)
+                self.assertEqual(self.rt.counters["s2_truncations_s"], 0)
+        with self.subTest(reject=None):
+            adder, req, result = run(None)
+            self.assertEqual(adder.can_run_list, [req])
+            self.assertEqual(req.extend_len, 128)
+            self.assertEqual(req.policy_picked, {128: "s"})
+            self.assertEqual(self.rt._s4_tokens, 0.0)
+            self.assertEqual(self.rt.counters["s2_truncations_s"], 1)
 
     def test_a_waiting_continuation_counts_no_cut(self):
         """Review r1 nit 6: a continuation cut whose chunk then finds no room
