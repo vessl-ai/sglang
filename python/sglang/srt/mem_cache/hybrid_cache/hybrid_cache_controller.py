@@ -2552,7 +2552,6 @@ class HybridCacheController(BaseHiCacheController):
         if ack.pool_hits is not None:
             # On prefetch failure, pool_hits may be an empty dict; a pool this
             # rank does not hold contributes 0.
-            self._ensure_prefetch_io_knobs_agreed()
             names = self._host_pool_schema(self.prefetch_completion_sync_groups)
             packed = torch.tensor(
                 [ack.pool_hits.get(name, 0) for name in names],
