@@ -14,7 +14,7 @@ limitations under the License.
 """
 
 
-import heapq
+import bisect
 import logging
 import threading
 import time
@@ -346,6 +346,11 @@ PREFETCH_SYNC_STEP_WAIT_S = 0.01
 # SGLANG_HICACHE_PREFETCH_IO_ORDER values; the index is the value the ranks
 # agree on (_agree_prefetch_io_knobs).
 PREFETCH_IO_ORDERS = ("fifo", "edf")
+# Stepped prefetch IO: per IO slot, how many keyed operations (dispatched,
+# then the next queued ones in start order) carry a row in each step, so the
+# step's collective and its Python work are bounded by the concurrency, not
+# by the queue depth.
+PREFETCH_SYNC_ROWS_PER_SLOT = 2
 
 
 class _SteppedPrefetch:
@@ -378,6 +383,25 @@ class _SteppedPrefetch:
         self.terminated = False
         self.published_tokens = 0
         self.order_key: Optional[tuple] = None
+
+
+class _SteppedPrefetchQueue:
+    """The stepped IO's operations as the sync thread tracks them."""
+
+    def __init__(self):
+        self.arrived: deque = deque()  # received here, not yet agreed
+        self.received = 0
+        self.agreed = 0
+        # Agreed and not yet agreed complete, by arrival index and by
+        # id(operation).
+        self.pending: dict[int, _SteppedPrefetch] = {}
+        self.by_op: dict[int, _SteppedPrefetch] = {}
+        # The pending operations in three disjoint groups: without an order
+        # key yet ("edf", until their first row is reduced), keyed and not
+        # dispatched as (order_key, entry) sorted by key, and dispatched.
+        self.unkeyed: dict[int, _SteppedPrefetch] = {}
+        self.queued: list = []
+        self.dispatched: dict[int, _SteppedPrefetch] = {}
 
 
 class PrefetchOperation(StorageOperation):
@@ -703,6 +727,7 @@ class HiCacheController:
         self.prefetch_io_concurrency = concurrency
         self.prefetch_io_order = order
         self.prefetch_state_overlap = overlap
+        self._prefetch_sync_rows = PREFETCH_SYNC_ROWS_PER_SLOT * concurrency
         # Stepped IO: operations the sync thread dispatched to the IO worker.
         self._prefetch_dispatch_queue: Queue[Optional[PrefetchOperation]] = Queue()
         self._prefetch_io_depths: dict[str, int] = {}
@@ -713,8 +738,9 @@ class HiCacheController:
         return self.prefetch_io_concurrency > 1 or self.prefetch_io_order != "fifo"
 
     def prefetch_io_depths(self) -> dict[str, int]:
-        """Stepped IO only: operations reading now and operations waiting for
-        a slot, as of the sync thread's last step (CACHEOBS summary)."""
+        """Stepped IO only: operations reading now, operations waiting for a
+        slot, and the rows of the last step's collective, as of the sync
+        thread's last step (CACHEOBS summary)."""
         return dict(getattr(self, "_prefetch_io_depths", {}))
 
     def _start_storage_worker(self, name: str, target: Callable[[], None]):
@@ -2168,22 +2194,20 @@ class HiCacheController:
         Operations arrive in prefetch_buffer in the same order on every rank,
         so an arrival index names the same operation everywhere. Each step is
         one MIN collective whose shape depends only on rank-agreed state: the
-        number of operations this rank has received, then one row per agreed,
-        unfinished operation in arrival order with this rank's progress (folded
-        from its IO workers' acks, which interleave across operations) and the
-        inputs of the order key. The MIN of the cumulative KV tokens and of
-        completion is what the serial path's per-ack MIN gives. The agreed
-        acks are published in row order, so every rank's scheduler drains the
-        same sequence. Operations are dispatched after the step from agreed
-        values only (a slot frees when its operation is agreed complete), so
-        every rank reads the same operations in the same order. Progress
-        depends on that: an operation one rank never dispatched never
-        completes there, so each row also carries its dispatched flag, and a
-        step whose ranks disagree on it raises instead of waiting forever."""
-        arrived: deque = deque()  # received here, not yet agreed
-        pending: dict[int, _SteppedPrefetch] = {}  # agreed, by arrival index
-        by_op: dict[int, _SteppedPrefetch] = {}  # the same, by id(operation)
-        state = {"received": 0, "agreed": 0}
+        number of operations this rank has received, then one row per
+        operation of the step's row set (_prefetch_sync_step), in arrival
+        order, with this rank's progress (folded from its IO workers' acks,
+        which interleave across operations) and the inputs of the order key.
+        The MIN of the cumulative KV tokens and of completion is what the
+        serial path's per-ack MIN gives. The agreed acks are published in row
+        order, so every rank's scheduler drains the same sequence. Operations
+        are dispatched after the step from agreed values only (a slot frees
+        when its operation is agreed complete), so every rank reads the same
+        operations in the same order. Progress depends on that: an operation
+        one rank never dispatched never completes there, so each row also
+        carries its dispatched flag, and a step whose ranks disagree on it
+        raises instead of waiting forever."""
+        q = _SteppedPrefetchQueue()
         while True:
             io_thread = self.prefetch_io_aux_thread
             if self.storage_stop_event.is_set() and (
@@ -2195,9 +2219,9 @@ class HiCacheController:
                 # loop does once its IO worker is gone, so _stop_storage_threads
                 # reports that failure instead of a join timeout.
                 break
-            self._take_prefetch_arrivals(arrived, state)
-            self._fold_prefetch_acks(by_op, block_s=0)
-            if not pending and state["agreed"] == state["received"]:
+            self._take_prefetch_arrivals(q)
+            self._fold_prefetch_acks(q.by_op, block_s=0)
+            if not q.pending and q.agreed == q.received:
                 # Idle. Producer first, as in _io_thread_should_run.
                 if (
                     self.storage_stop_event.is_set()
@@ -2210,27 +2234,27 @@ class HiCacheController:
                 except Empty:
                     continue
                 if operation is not None:
-                    arrived.append(operation)
-                    state["received"] += 1
+                    q.arrived.append(operation)
+                    q.received += 1
                 continue
-            in_flight = self._prefetch_sync_step(arrived, pending, by_op, state)
+            in_flight = self._prefetch_sync_step(q)
             # With operations in flight, pace the next step on this rank's next
             # ack; otherwise step at once (a peer that is behind holds the
             # collective until it catches up).
             self._fold_prefetch_acks(
-                by_op, block_s=PREFETCH_SYNC_STEP_WAIT_S if in_flight else 0
+                q.by_op, block_s=PREFETCH_SYNC_STEP_WAIT_S if in_flight else 0
             )
         self._prefetch_dispatch_queue.put(None)
 
-    def _take_prefetch_arrivals(self, arrived: deque, state: dict) -> None:
+    def _take_prefetch_arrivals(self, q: _SteppedPrefetchQueue) -> None:
         while True:
             try:
                 operation = self.prefetch_buffer.get_nowait()
             except Empty:
                 return
             if operation is not None:
-                arrived.append(operation)
-                state["received"] += 1
+                q.arrived.append(operation)
+                q.received += 1
 
     def _fold_prefetch_acks(self, by_op: dict, block_s: float) -> None:
         """Fold this rank's IO acks into its per-operation progress; wait up to
@@ -2267,18 +2291,38 @@ class HiCacheController:
             budget_s = 1.0 + pages * self.page_size / 1024 * 0.25
         return (submit_ms + int(budget_s * 1000), seq)
 
-    def _prefetch_sync_step(
-        self,
-        arrived: deque,
-        pending: dict[int, _SteppedPrefetch],
-        by_op: dict[int, _SteppedPrefetch],
-        state: dict,
-    ) -> int:
+    def _prefetch_queued_window(self, q: _SteppedPrefetchQueue) -> int:
+        """How many of the first queued operations have a row in the next
+        step and may be dispatched after this one."""
+        return max(0, self._prefetch_sync_rows - len(q.dispatched))
+
+    def _prefetch_sync_step(self, q: _SteppedPrefetchQueue) -> int:
         """One rank-agreed step; returns how many dispatched operations are
-        not yet agreed complete."""
+        not yet agreed complete.
+
+        The row set: every dispatched operation, the first queued ones in
+        order key order up to _prefetch_sync_rows keyed rows in all, and
+        every operation still without an order key (one step each). Queued
+        operations behind those carry no row: they have no progress, and
+        their cut flag is read once they move up. Dispatch takes only from
+        the queued operations that have a row, so the row set does not depend
+        on which of them a rank dispatched (dispatching one moves it from the
+        queued rows to the dispatched ones), and a rank that dispatched
+        differently still pairs the same rows and fails the check below."""
         names = self._prefetch_pool_names()
-        rows = list(pending.values())
-        values = [state["received"]]
+        window = self._prefetch_queued_window(q)
+        rows = sorted(
+            [
+                *q.dispatched.values(),
+                *(entry for _, entry in q.queued[:window]),
+                *q.unkeyed.values(),
+            ],
+            key=lambda entry: entry.seq,
+        )
+        # Submit times as wall clock: comparable across hosts, unlike
+        # time.monotonic(), when the completion groups span hosts.
+        wall_offset = time.time() - time.monotonic()
+        values = [q.received]
         for entry in rows:
             operation = entry.operation
             hits = entry.pool_hits or {}
@@ -2290,7 +2334,7 @@ class HiCacheController:
                 int(entry.done),
                 int(entry.pool_hits is not None),
                 int(operation.is_terminated()),
-                int(operation.start_time * 1000),
+                int((operation.start_time + wall_offset) * 1000),
                 len(operation.token_ids) // self.page_size,
                 *(hits.get(name, 0) for name in names),
             ]
@@ -2322,6 +2366,8 @@ class HiCacheController:
             entry.terminated = bool(terminated)
             if entry.order_key is None:
                 entry.order_key = self._edf_order_key(submit_ms, pages, entry.seq)
+                del q.unkeyed[entry.seq]
+                bisect.insort(q.queued, (entry.order_key, entry))
             # A progress ack only when the agreed count grew. So an operation
             # that reads 0 tokens gets only its completion ack here, where the
             # serial path also sends completed_tokens=0 acks; the consumers
@@ -2353,42 +2399,52 @@ class HiCacheController:
                     rid=operation.request_id, operation=operation, completed_req=True
                 )
             )
-            del pending[entry.seq]
-            del by_op[id(operation)]
+            # Done on every rank, so dispatched on every rank (checked above).
+            del q.pending[entry.seq]
+            del q.by_op[id(operation)]
+            del q.dispatched[entry.seq]
 
-        # Operations every rank has now received join the next step's rows.
-        for seq in range(state["agreed"], reduced[0]):
-            entry = _SteppedPrefetch(seq, arrived.popleft())
+        # Operations every rank has now received join the pending ones.
+        for seq in range(q.agreed, reduced[0]):
+            entry = _SteppedPrefetch(seq, q.arrived.popleft())
+            q.pending[seq] = entry
+            q.by_op[id(entry.operation)] = entry
             if self.prefetch_io_order == "fifo":
+                # Arrival order is key order: the list stays sorted.
                 entry.order_key = (seq,)
-            pending[seq] = entry
-            by_op[id(entry.operation)] = entry
-        state["agreed"] = reduced[0]
-
-        # Dispatch from agreed values only: an EDF key exists from the first
-        # step that reduced the operation's row. An operation every rank has
-        # seen cut (deadline, abort) reads nothing, so it needs no slot.
-        running = sum(entry.holds_slot for entry in pending.values())
-        ready = []
-        for entry in pending.values():
-            if entry.dispatched or entry.order_key is None:
-                continue
-            if entry.terminated:
-                entry.dispatched = True
-                self._prefetch_dispatch_queue.put(entry.operation)
+                q.queued.append((entry.order_key, entry))
             else:
-                ready.append(entry)
-        free = max(0, self.prefetch_io_concurrency - running)
-        for entry in heapq.nsmallest(free, ready, key=lambda e: e.order_key):
-            entry.dispatched = entry.holds_slot = True
+                q.unkeyed[seq] = entry
+        q.agreed = reduced[0]
+
+        # Dispatch from agreed values only, in order key order, from the
+        # queued operations with a row in the next step. An operation every
+        # rank has seen cut (deadline, abort) reads nothing, so it needs no
+        # slot.
+        window = self._prefetch_queued_window(q)
+        running = sum(entry.holds_slot for entry in q.dispatched.values())
+        free = self.prefetch_io_concurrency - running
+        started = False
+        for _, entry in q.queued[:window]:
+            if not entry.terminated:
+                if free <= 0:
+                    continue
+                entry.holds_slot = True
+                free -= 1
+                running += 1
+            entry.dispatched = started = True
+            q.dispatched[entry.seq] = entry
             self._prefetch_dispatch_queue.put(entry.operation)
-            running += 1
-        dispatched = sum(entry.dispatched for entry in pending.values())
+        if started:
+            q.queued[:window] = [
+                item for item in q.queued[:window] if not item[1].dispatched
+            ]
         self._prefetch_io_depths = {
             "io_inflight": running,
-            "io_queued": len(pending) - dispatched + len(arrived),
+            "io_queued": len(q.pending) - len(q.dispatched) + len(q.arrived),
+            "io_sync_rows": len(rows),
         }
-        return dispatched
+        return len(q.dispatched)
 
     @staticmethod
     def _check_prefetch_dispatch_agreed(

@@ -295,6 +295,8 @@ class FileReadProcessPool:
         self.threads = self.processes[0].threads
         self.broken = False
         self._idle: Queue = Queue()
+        # Guards broken together with putting a helper back into _idle.
+        self._lock = threading.Lock()
 
     def start(self) -> bool:
         for process in self.processes:
@@ -328,22 +330,28 @@ class FileReadProcessPool:
                 break
             except Empty:
                 continue
-        out = None
         try:
-            out = process.read(items, consume)
+            return process.read(items, consume)
         finally:
-            if process.broken and not self.broken:
-                self.broken = True
-                self._close_idle()
-            if self.broken:
-                process.close()
-            else:
-                self._idle.put(process)
-        return out
+            self._give_back(process)
 
-    def _close_idle(self) -> None:
-        while True:
-            try:
-                self._idle.get_nowait().close()
-            except Empty:
+    def _give_back(self, process: FileReadProcess) -> None:
+        """Put a helper back after a read, or close it and every idle one once
+        the pool is disabled. Marking the pool broken and putting a helper
+        back happen under one lock, so no helper goes back into _idle after
+        another thread emptied it (it would stay alive, unused)."""
+        retired = []
+        with self._lock:
+            if process.broken:
+                self.broken = True
+            if not self.broken:
+                self._idle.put(process)
                 return
+            retired.append(process)
+            while True:
+                try:
+                    retired.append(self._idle.get_nowait())
+                except Empty:
+                    break
+        for helper in retired:
+            helper.close()
