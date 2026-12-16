@@ -63,7 +63,6 @@ import os
 import random
 import shutil
 import signal
-import socket
 import sys
 import tempfile
 import threading
@@ -2322,13 +2321,14 @@ def _gloo_spans(n_ops, seed=0):
     return spans
 
 
-def _free_port():
-    with socket.socket() as s:
-        s.bind(("127.0.0.1", 0))
-        return s.getsockname()[1]
+def _rendezvous(directory):
+    """A file rendezvous for the two ranks: unlike a TCP port picked in
+    advance, no other process on the host can take it before rank 0
+    binds it."""
+    return "file://" + os.path.join(directory, "gloo-rendezvous")
 
 
-def _gloo_rank(rank, port, store_dir, keys, spans, result_q):
+def _gloo_rank(rank, init_method, store_dir, keys, spans, result_q):
     """One rank: the stepped IO with the controller's real _all_reduce over a
     gloo group, its own random arrival delays and read times, for each
     order; rank 0 reports both ranks' records."""
@@ -2337,7 +2337,7 @@ def _gloo_rank(rank, port, store_dir, keys, spans, result_q):
     faulthandler.dump_traceback_later(GLOO_TIMEOUT_S - 10, exit=False)
     try:
         torch.distributed.init_process_group(
-            "gloo", init_method=f"tcp://127.0.0.1:{port}", rank=rank, world_size=2
+            "gloo", init_method=init_method, rank=rank, world_size=2
         )
         # The completion group is a separate gloo group, as in the controller.
         group = torch.distributed.new_group(backend="gloo")
@@ -2398,7 +2398,7 @@ def _gloo_rank(rank, port, store_dir, keys, spans, result_q):
         raise
 
 
-def _gloo_knob_rank(rank, port, concurrency, result_q):
+def _gloo_knob_rank(rank, init_method, concurrency, result_q):
     """One rank of the settings mismatch: the real _all_reduce over a gloo
     group, work pending for its mode; reports what its sync thread raised."""
     import faulthandler
@@ -2406,7 +2406,7 @@ def _gloo_knob_rank(rank, port, concurrency, result_q):
     faulthandler.dump_traceback_later(GLOO_TIMEOUT_S - 10, exit=False)
     try:
         torch.distributed.init_process_group(
-            "gloo", init_method=f"tcp://127.0.0.1:{port}", rank=rank, world_size=2
+            "gloo", init_method=init_method, rank=rank, world_size=2
         )
         group = torch.distributed.new_group(backend="gloo")
         cc = _controller(rank, None, SimpleNamespace(supports_concurrent_reads=True))
@@ -2441,11 +2441,11 @@ class TestTwoProcessGloo(_Store):
         spans = _gloo_spans(GLOO_OPS)
         ctx = torch.multiprocessing.get_context("spawn")
         result_q = ctx.Queue()
-        port = _free_port()
+        init_method = _rendezvous(tempfile.mkdtemp(dir=self.dir))
         procs = [
             ctx.Process(
                 target=_gloo_rank,
-                args=(rank, port, self.dir, self.keys, spans, result_q),
+                args=(rank, init_method, self.dir, self.keys, spans, result_q),
             )
             for rank in range(2)
         ]
@@ -2513,9 +2513,9 @@ class TestTwoProcessGloo(_Store):
         their first collective instead of a gloo error or a hang."""
         ctx = torch.multiprocessing.get_context("spawn")
         result_q = ctx.Queue()
-        port = _free_port()
+        init_method = _rendezvous(tempfile.mkdtemp(dir=self.dir))
         procs = [
-            ctx.Process(target=_gloo_knob_rank, args=(rank, port, k, result_q))
+            ctx.Process(target=_gloo_knob_rank, args=(rank, init_method, k, result_q))
             for rank, k in enumerate((1, 4))
         ]
         for proc in procs:
