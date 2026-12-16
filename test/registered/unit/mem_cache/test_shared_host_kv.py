@@ -1,16 +1,20 @@
 """SGLANG_HICACHE_SHARED_HOST_KV: one host KV buffer for all TP ranks.
 
-CPU only. cudaHostRegister/mlock (``common._cuda_host_register``), the host's
-available memory (``host_memory.available_host_memory_bytes``), the L2 copy
-engine and CUDA events are replaced by fakes; the multi-rank cases spawn a
-gloo world of four processes.
+CPU only, Linux only (memfd_create, /proc/<pid>/fd, /proc/self/numa_maps).
+cudaHostRegister/mlock (``common._cuda_host_register``), the host's available
+memory (``host_memory.available_host_memory_bytes``), the L2 copy engine and
+CUDA events are replaced by fakes; the multi-rank cases spawn gloo worlds of
+four processes.
 """
 
 import contextlib
 import datetime
 import mmap
 import os
+import queue as queue_module
 import socket
+import sys
+import time
 import traceback
 import unittest
 from types import SimpleNamespace
@@ -40,7 +44,14 @@ from sglang.srt.mem_cache.pool_host.mla import MLAHostAllocation, MLATokenToKVPo
 from sglang.srt.mem_cache.unified_radix_cache import UnifiedRadixCache
 from sglang.test.ci.ci_register import register_cpu_ci
 
-register_cpu_ci(est_time=90, suite="base-a-test-cpu")
+register_cpu_ci(est_time=150, suite="base-a-test-cpu")
+
+_LINUX_ONLY = unittest.skipUnless(
+    sys.platform == "linux"
+    and hasattr(os, "memfd_create")
+    and os.path.isdir("/proc/self/fd"),
+    "needs Linux memfd_create and /proc",
+)
 
 WORLD = 4
 PAGE = 4
@@ -177,11 +188,14 @@ def _pages_to_tokens(pages) -> torch.Tensor:
 
 
 class _FakeEvent:
+    def __init__(self, ready=True):
+        self.ready = ready
+
     def record(self, *a, **k):
         pass
 
     def query(self):
-        return True
+        return self.ready
 
     def synchronize(self):
         pass
@@ -191,11 +205,19 @@ class _FakeEngine:
     def __init__(self):
         self.d2h = []
         self.h2d = []
+        # Set to make the next D2H submission raise, or finish later.
+        self.fail_next_d2h = False
+        self.pending_next_d2h = False
 
     def submit_device_to_host(self, transfers):
+        if self.fail_next_d2h:
+            self.fail_next_d2h = False
+            raise RuntimeError("submit failed")
         self.d2h.append(list(transfers))
+        finish = _FakeEvent(ready=not self.pending_next_d2h)
+        self.pending_next_d2h = False
         return SimpleNamespace(
-            start_event=_FakeEvent(), finish_event=_FakeEvent(), timing_enabled=False
+            start_event=_FakeEvent(), finish_event=finish, timing_enabled=False
         )
 
     def submit_host_to_device(self, transfers, **kwargs):
@@ -286,28 +308,44 @@ def _free_port() -> int:
         return s.getsockname()[1]
 
 
+# A collective whose peers never arrive fails after this long, so a scenario
+# that breaks on some ranks only does not hang its world for long.
+GLOO_TIMEOUT_S = 60
+
+# Set in each worker: reports the scenario a rank starts, for timeout messages.
+_progress = None
+
+
 def _worker(rank, world, port, target, args, queue):
+    global _progress
+
+    def _progress(key):
+        queue.put((rank, "start", key))
+
     try:
         dist.init_process_group(
             "gloo",
             rank=rank,
             world_size=world,
             init_method=f"tcp://127.0.0.1:{port}",
-            timeout=datetime.timedelta(seconds=300),
+            timeout=datetime.timedelta(seconds=GLOO_TIMEOUT_S),
         )
         group = shk.SharingGroup(
             cpu_group=dist.group.WORLD, ranks=tuple(range(world)), rank_in_group=rank
         )
         shk.set_sharing_group_override(group)
         try:
-            queue.put((rank, True, target(rank, world, group, *args)))
+            queue.put((rank, "ok", target(rank, world, group, *args)))
         finally:
             dist.destroy_process_group()
     except BaseException:
-        queue.put((rank, False, traceback.format_exc()))
+        queue.put((rank, "error", traceback.format_exc()))
 
 
-def _run_world(target, *args, world=WORLD, timeout=120):
+def _run_world(target, *args, world=WORLD, timeout=240):
+    """Run ``target`` on every rank of a fresh gloo world; {rank: (ok, value)}.
+    A rank with no result after ``timeout`` seconds is reported with the
+    scenario it started last, and the world is killed."""
     ctx = torch_mp.get_context("spawn")
     queue = ctx.Queue()
     port = _free_port()
@@ -318,15 +356,32 @@ def _run_world(target, *args, world=WORLD, timeout=120):
     for p in procs:
         p.start()
     results = {}
+    started = {}
+    deadline = time.monotonic() + timeout
     try:
-        for _ in range(world):
-            rank, ok, value = queue.get(timeout=timeout)
-            results[rank] = (ok, value)
+        while len(results) < world:
+            remaining = deadline - time.monotonic()
+            if remaining <= 0:
+                break
+            try:
+                rank, kind, value = queue.get(timeout=remaining)
+            except queue_module.Empty:
+                break
+            if kind == "start":
+                started[rank] = value
+            else:
+                results[rank] = (kind == "ok", value)
     finally:
         for p in procs:
             p.join(timeout=10)
             if p.is_alive():
                 p.kill()
+    for rank in range(world):
+        if rank not in results:
+            results[rank] = (
+                False,
+                f"no result within {timeout} s; last scenario started: {started.get(rank)}",
+            )
     return results
 
 
@@ -520,11 +575,13 @@ def _t_digest_sync(rank, world, group, divergent_rank):
 
 
 def _t_generations(rank, world, group, scenario, strict):
+    """``strict`` None keeps the default that SharedHostKVState.create reads."""
     anchor = _dummy_mla_pool()
     state = shk.SharedHostKVState.create(
         anchor_pool=anchor, shared_pools=[anchor], group=group
     )
-    state.strict = strict
+    if strict is not None:
+        state.strict = strict
     tokens = _pages_to_tokens([1, 2, 3])
     write_ack = None
     load_ack = None
@@ -558,6 +615,171 @@ def _t_generations(rank, world, group, scenario, strict):
         except shk.SharedHostKVError:
             return {"torn": state.torn_reads, "raised": True}
     return {"torn": state.torn_reads, "raised": False, "gens": state.gens[1:4].tolist()}
+
+
+def _wiring_cache(cc, group, world):
+    """A UnifiedRadixCache stub on which the real check_hicache_events,
+    _sync_hicache_ready_counts, writing_check and loading_check run; the tree
+    bookkeeping they call is recorded, not modelled."""
+    cache = _radix_stub(cc)
+    cache.attn_tp_group = group.cpu_group
+    cache.tp_group = group.cpu_group
+    cache.tp_world_size = world
+    cache.linker = None
+    cache.enable_storage_metrics = False
+    cache.buffer_pipeline = None
+    cache.metrics_collector = None
+    cache.components = {}
+    cache.ongoing_write_through = {}
+    cache.ongoing_load_back = {}
+    cache.finished = []
+    cache._bound_async_work = lambda: None
+    cache.flush_pending_backups = lambda: None
+    cache.dec_lock_ref = lambda *a, **k: None
+    cache.dec_host_lock_ref = lambda *a, **k: None
+    cache.tree_core.finish_write_through = lambda ids, ack_id: cache.finished.append(
+        ("write", ack_id)
+    )
+    cache.tree_core.finish_load_back = lambda node: cache.finished.append(
+        ("load", node)
+    )
+    return cache
+
+
+def _t_wiring(rank, world, group):
+    """The shared state through the real wiring on every rank:
+    _apply_stack_result attaches it, HiCacheController.write/start_writing
+    submit, the scheduler tick (check_hicache_events) runs the ready-count
+    sync and pops the acks, HiCacheController.load/start_loading load. The
+    copies themselves are fakes (no GPU); the host pools, the memfd buffers
+    and the gloo collectives are real."""
+    from sglang.srt.mem_cache.hybrid_cache import hybrid_pool_assembler as assembler
+    from sglang.srt.mem_cache.pool_host import HostPoolGroup, PoolEntry
+
+    avail = base.HICACHE_HOST_MEMORY_RESERVE_BYTES + 64 * GiB
+    with (
+        mock.patch.object(common, "_cuda_host_register"),
+        mock.patch(
+            "sglang.srt.mem_cache.host_memory.available_host_memory_bytes",
+            return_value=avail,
+        ),
+    ):
+        kv = _real_mla_pool(allocator_type=shk.SHARED_HOST_KV_ALLOCATOR, tokens=32)
+        index = _real_indexer_pool(kv, allocator_type=shk.SHARED_HOST_KV_ALLOCATOR)
+    mamba = object()  # the per-rank state pool's place in the transfers
+    pool_group = HostPoolGroup(
+        [
+            PoolEntry(
+                name="kv",
+                host_pool=kv,
+                device_pool=None,
+                layer_mapper=lambda i: i,
+                is_primary_index_anchor=True,
+            ),
+            PoolEntry(
+                name="indexer",
+                host_pool=index,
+                device_pool=None,
+                layer_mapper=lambda i: i,
+            ),
+        ]
+    )
+    cc = _controller(_transfers(kv, index, mamba), None)
+    cc.mem_pool_host = kv
+    cc.mem_pool_device_allocator = SimpleNamespace(
+        alloc=lambda n: torch.arange(n, dtype=torch.int64)
+    )
+    cache = _wiring_cache(cc, group, world)
+    result = SimpleNamespace(
+        host_pool_group=pool_group,
+        cache_controller=cc,
+        component_host_pools={},
+        sidecars=[],
+        loads_state_layer_wise=False,
+        pools_desc="test",
+    )
+    kvcache = SimpleNamespace(register_layer_transfer_counter=lambda counter: None)
+    with envs.SGLANG_HICACHE_SHARED_HOST_KV.override(True):
+        assembler._apply_stack_result(cache, kvcache, None, result)
+    state = shk.shared_host_kv_state(cc)
+    assert state is not None, "_apply_stack_result did not attach the shared state"
+    assert len(state.shared_pool_labels) == 2, state.shared_pool_labels
+
+    trace = {}
+    with mock.patch.object(UnifiedRadixCache, "_shm_count_exchange", return_value=None):
+        hosts = []
+        for step in range(2):
+            write_id, load_id = 100 + step, 200 + step
+            if step == 0 and rank == 0:
+                cc.l2_transfer_engine.pending_next_d2h = True  # rank 0's copy lags
+            host = cc.write(torch.arange(2 * PAGE, dtype=torch.int64), node_id=write_id)
+            hosts.append(host)
+            cache.ongoing_write_through[write_id] = (None, None, [write_id])
+            cache.check_hicache_events()
+            if step == 0:
+                # The readers' acks were ready, rank 0's was not: no rank may
+                # pop the write ack (or load its slots) yet.
+                trace["held"] = (
+                    len(cc.ack_write_queue),
+                    write_id in cache.ongoing_write_through,
+                )
+                trace["odd_while_held"] = int(state.gens[int(host[0]) // PAGE]) % 2
+                cc.ack_write_queue[0].finish_event.ready = True
+                cache.check_hicache_events()
+            assert (
+                not cc.ack_write_queue and write_id not in cache.ongoing_write_through
+            ), step
+            device = cc.load(host, node_id=load_id)
+            cache.ongoing_load_back[load_id] = (load_id, None, None)
+            cc.start_loading()
+            cache.check_hicache_events()
+            assert not cc.ack_load_queue and load_id not in cache.ongoing_load_back, (
+                step
+            )
+            assert device is not None
+        written_pages = sorted({int(i) // PAGE for host in hosts for i in host})
+        trace["gens"] = [int(state.gens[p]) for p in written_pages]
+        trace["stats"] = state.stats()
+        trace["finished"] = list(cache.finished)
+        trace["d2h_pools"] = [
+            [type(t.host_pool).__name__ for t in sub]
+            for sub in cc.l2_transfer_engine.d2h
+        ]
+        # A protocol violation through the same path: rank 0 rewrites the
+        # slots of a load in flight. The default (strict) stops every rank.
+        cc.load(hosts[0], node_id=300)
+        cache.ongoing_load_back[300] = (300, None, None)
+        cc.start_loading()
+        # Test staging: every rank's load is submitted before rank 0's write,
+        # and every rank checks after it.
+        dist.barrier()
+        if rank == 0:
+            cc.write_queue.append(CacheOperation(hosts[0], hosts[0].clone(), 301, 0))
+            cc.start_writing()
+        dist.barrier()
+        try:
+            cache.check_hicache_events()
+            trace["violation"] = "not raised"
+        except shk.SharedHostKVError as error:
+            trace["violation"] = "raised: " + str(error)[:60]
+    return trace
+
+
+def _t_placement_disagree(rank, world, group):
+    """One rank reads another placement: every rank stops at the first
+    collective instead of issuing different ones."""
+    placement = "owner" if rank == 3 else "ranks"
+    try:
+        shk.rendezvous_memfd(
+            nbytes=4096,
+            fingerprint=("d",),
+            name="t_disagree",
+            group=group,
+            placement=placement,
+        )
+    except shk.SharedHostKVError as error:
+        return ("raised", str(error))
+    return ("no error", "")
 
 
 # --- NUMA placement helpers -------------------------------------------------
@@ -740,36 +962,58 @@ def _t_placement(rank, world, group, placement, refuse_mbind):
     }
 
 
-# Every multi-rank scenario runs in one spawned world (importing SGLang in four
-# fresh processes dominates the run time); each test reads its own scenario.
-_SCENARIOS = [
-    ("shared_buffer", _t_shared_buffer, ()),
-    ("mismatch_fingerprint", _t_layout_mismatch, (2, "fingerprint")),
-    ("mismatch_size", _t_layout_mismatch, (3, "size")),
-    ("mismatch_owner", _t_layout_mismatch, (0, "owner")),
-    ("real_pools", _t_real_pools, ()),
-    ("budget_refused", _t_budget_refused, ()),
-    ("digest_same", _t_digest_sync, (-1,)),
-    ("digest_divergent", _t_digest_sync, (2,)),
-    ("gens_normal", _t_generations, ("normal", False)),
-    ("gens_overwrite", _t_generations, ("overwrite_during_load", False)),
-    ("gens_overwrite_strict", _t_generations, ("overwrite_during_load", True)),
-    ("gens_load_before_ack", _t_generations, ("load_before_write_ack", False)),
-    ("placement_ranks", _t_placement, ("ranks", False)),
-    ("placement_owner", _t_placement, ("owner", False)),
-    ("placement_interleave", _t_placement, ("interleave", False)),
-    ("placement_interleave_refused", _t_placement, ("interleave", True)),
-]
+# The multi-rank scenarios run in a few spawned worlds, each scenario after
+# the other (importing SGLang in four fresh processes dominates the run time);
+# each test reads its own scenario. After an unexpected error on any rank a
+# world runs no further scenario, since its ranks may no longer issue matching
+# collectives.
+_WORLDS = {
+    "buffer": [
+        ("shared_buffer", _t_shared_buffer, ()),
+        ("mismatch_fingerprint", _t_layout_mismatch, (2, "fingerprint")),
+        ("mismatch_size", _t_layout_mismatch, (3, "size")),
+        ("mismatch_owner", _t_layout_mismatch, (0, "owner")),
+        ("real_pools", _t_real_pools, ()),
+        ("budget_refused", _t_budget_refused, ()),
+        ("placement_disagree", _t_placement_disagree, ()),
+    ],
+    "sync": [
+        ("digest_same", _t_digest_sync, (-1,)),
+        ("digest_divergent", _t_digest_sync, (2,)),
+        ("gens_normal", _t_generations, ("normal", None)),
+        ("gens_overwrite_default", _t_generations, ("overwrite_during_load", None)),
+        ("gens_overwrite_lenient", _t_generations, ("overwrite_during_load", False)),
+        ("gens_load_before_ack", _t_generations, ("load_before_write_ack", False)),
+        ("wiring", _t_wiring, ()),
+    ],
+    "placement": [
+        ("placement_ranks", _t_placement, ("ranks", False)),
+        ("placement_owner", _t_placement, ("owner", False)),
+        ("placement_interleave", _t_placement, ("interleave", False)),
+        ("placement_interleave_refused", _t_placement, ("interleave", True)),
+    ],
+}
+_SCENARIO_WORLD = {
+    key: world for world, items in _WORLDS.items() for key, _, _ in items
+}
 
 
-def _t_all(rank, world, group):
+def _t_all(rank, world, group, world_key):
     out = {}
-    for key, target, args in _SCENARIOS:
+    stopped = None
+    for key, target, args in _WORLDS[world_key]:
+        if stopped is not None:
+            out[key] = (False, f"not run: scenario {stopped!r} failed on some rank")
+            continue
+        _progress(key)
         try:
             out[key] = (True, target(rank, world, group, *args))
         except BaseException:
             out[key] = (False, traceback.format_exc())
-        dist.barrier()
+        status = torch.tensor([1 if out[key][0] else 0], dtype=torch.int32)
+        dist.all_reduce(status, op=dist.ReduceOp.MIN)
+        if int(status.item()) == 0:
+            stopped = key
     return out
 
 
@@ -777,10 +1021,11 @@ _WORLD_CACHE: dict = {}
 
 
 def _scenario(key):
-    if "all" not in _WORLD_CACHE:
-        _WORLD_CACHE["all"] = _run_world(_t_all, timeout=600)
+    world_key = _SCENARIO_WORLD[key]
+    if world_key not in _WORLD_CACHE:
+        _WORLD_CACHE[world_key] = _run_world(_t_all, world_key)
     per_rank = {}
-    for rank, (ok, value) in _WORLD_CACHE["all"].items():
+    for rank, (ok, value) in _WORLD_CACHE[world_key].items():
         per_rank[rank] = value[key] if ok else (False, value)
     return per_rank
 
@@ -790,6 +1035,7 @@ def _scenario(key):
 # ---------------------------------------------------------------------------
 
 
+@_LINUX_ONLY
 class TestSharedBufferAcrossRanks(unittest.TestCase):
     def test_rank0_buffer_is_visible_to_all_ranks(self):
         values = _assert_all_ok(self, _scenario("shared_buffer"))
@@ -811,6 +1057,15 @@ class TestSharedBufferAcrossRanks(unittest.TestCase):
             "Not enough host memory for the shared host KV buffer", values[0][1]
         )
 
+    def test_placement_disagreement_stops_every_rank(self):
+        values = _assert_all_ok(self, _scenario("placement_disagree"))
+        for rank, (outcome, message) in values.items():
+            self.assertEqual(outcome, "raised", f"rank {rank} did not stop")
+            self.assertIn(
+                "disagree on SGLANG_HICACHE_SHARED_HOST_KV_PLACEMENT", message
+            )
+            self.assertIn("['ranks', 'ranks', 'ranks', 'owner']", message)
+
     def test_layout_mismatch_stops_every_rank(self):
         for mode, bad_rank in (("fingerprint", 2), ("size", 3), ("owner", 0)):
             with self.subTest(mode=mode):
@@ -831,9 +1086,13 @@ class TestSharedBufferAcrossRanks(unittest.TestCase):
             # No rank can fail the per-pool check before the rendezvous.
             self.assertEqual(shared, [(0, 0), (0, 0)], value["seen"])
             if rank == 0:
-                # Charged once against the whole host, not a quarter share.
+                # Charged once against the whole host, not a quarter share,
+                # with the page tables of every rank's mapping of it.
+                kv_charge = value["kv_bytes"] + shk.shared_page_table_bytes(
+                    value["kv_bytes"], WORLD
+                )
                 self.assertEqual(
-                    value["kv_budget"], [(value["kv_bytes"], 2 * value["kv_bytes"])]
+                    value["kv_budget"], [(kv_charge, 2 * value["kv_bytes"])]
                 )
                 self.assertEqual(len(value["index_budget"]), 1)
             else:
@@ -844,6 +1103,7 @@ class TestSharedBufferAcrossRanks(unittest.TestCase):
             self.assertEqual(value["registered"], 2)  # each rank pins its own mapping
 
 
+@_LINUX_ONLY
 class TestAllocationDigest(unittest.TestCase):
     def test_same_sequence_passes_and_one_divergent_rank_stops_all(self):
         values = _assert_all_ok(self, _scenario("digest_same"))
@@ -949,6 +1209,7 @@ class TestAllocationDigest(unittest.TestCase):
         self.assertEqual(cache._hicache_sync_digest(), 12345)
 
 
+@_LINUX_ONLY
 class TestSingleWriter(unittest.TestCase):
     def setUp(self):
         self.kv, self.index, self.mamba = object(), object(), object()
@@ -1007,6 +1268,44 @@ class TestSingleWriter(unittest.TestCase):
         self.assertIsNone(cc.ack_load_queue[0].shared_host)
         self.assertEqual(HiCacheAck(None, None, []).shared_host, None)
 
+    def test_failed_submit_leaves_no_page_mid_write(self):
+        state, cc = self._run_write(writer=True)
+        state.on_ready_counts(cc.ack_write_queue, 1, [], 0)
+        cc.ack_write_queue.clear()
+        self.assertEqual(state.gens[[2, 5]].tolist(), [2, 2])
+        cc.l2_transfer_engine.fail_next_d2h = True
+        host = _pages_to_tokens([2, 5])
+        cc.write_queue.append(CacheOperation(host, host.clone(), 8, 0))
+        with self.assertRaisesRegex(RuntimeError, "submit failed"):
+            cc.start_writing()
+        self.assertEqual(cc.ack_write_queue, [])
+        # Even again, and not the value a load before the failed write saw.
+        self.assertEqual(state.gens[[2, 5]].tolist(), [4, 4])
+        load = SimpleNamespace(shared_host=state.on_load_submit(host))
+        state.on_ready_counts([], 0, [load], 1)
+        self.assertEqual(state.torn_reads, 0)
+
+    def test_reset_leaves_every_generation_even(self):
+        state, cc = self._run_write(writer=True)
+        self.assertEqual(state.gens[[2, 5]].tolist(), [1, 1])  # ack still pending
+        cc.enable_storage = False
+        cc._stop_storage_threads = lambda: None
+        cc.storage_stop_event = SimpleNamespace(clear=lambda: None)
+        cc.reset()
+        self.assertEqual(cc.ack_write_queue, [])
+        self.assertEqual(state.gens[[2, 5]].tolist(), [2, 2])
+        self.assertTrue(((state.gens & 1) == 0).all())
+        # A later load of those pages (refilled without a backup, e.g. by an
+        # L3 prefetch) is not a torn read.
+        load = SimpleNamespace(shared_host=state.on_load_submit(_pages_to_tokens([2])))
+        state.on_ready_counts([], 0, [load], 1)
+        self.assertEqual(state.torn_reads, 0)
+        # A reader never writes the words.
+        reader = _local_state(writer=False)
+        reader.gens[3] = 5
+        reader.on_reset()
+        self.assertEqual(int(reader.gens[3]), 5)
+
     def test_load_records_generations(self):
         state = _local_state(writer=False, shared_pools=[self.kv, self.index])
         state.gens[4] = 6
@@ -1020,18 +1319,23 @@ class TestSingleWriter(unittest.TestCase):
         self.assertEqual(info.snapshot.tolist(), [6])
 
 
+@_LINUX_ONLY
 class TestTornReads(unittest.TestCase):
     def test_cross_process_scenarios(self):
         values = _assert_all_ok(self, _scenario("gens_normal"))
         for value in values.values():
             self.assertEqual(value["torn"], 0)
             self.assertEqual(value["gens"], [2, 2, 2])
-        values = _assert_all_ok(self, _scenario("gens_overwrite"))
+        # The default stops at a torn read (fail-closed).
+        values = _assert_all_ok(self, _scenario("gens_overwrite_default"))
         for rank, value in values.items():
-            self.assertEqual(value["torn"], 3, f"rank {rank}")
-        values = _assert_all_ok(self, _scenario("gens_overwrite_strict"))
-        for value in values.values():
-            self.assertTrue(value["raised"])
+            self.assertTrue(value["raised"], f"rank {rank}")
+        # STRICT=0 only counts and logs.
+        values = _assert_all_ok(self, _scenario("gens_overwrite_lenient"))
+        for rank, value in values.items():
+            self.assertEqual(
+                (value["torn"], value["raised"]), (3, False), f"rank {rank}"
+            )
         values = _assert_all_ok(self, _scenario("gens_load_before_ack"))
         for rank, value in values.items():
             self.assertEqual(value["torn"], 3, f"rank {rank}")
@@ -1051,6 +1355,29 @@ class TestTornReads(unittest.TestCase):
         self.assertEqual(state.torn_events, 1)
         state.on_ready_counts([], 0, [ack], 1)  # checked once
         self.assertEqual(state.torn_reads, 1)
+
+    def test_strict_is_the_default(self):
+        self.assertTrue(envs.SGLANG_HICACHE_SHARED_HOST_KV_STRICT.get())
+        anchor = _dummy_mla_pool()
+        mm = mmap.mmap(-1, mmap.PAGESIZE)
+        mapping = shk.SharedMapping(
+            mm=mm,
+            nbytes=len(mm),
+            is_owner=True,
+            owner_pid=os.getpid(),
+            owner_fd=-1,
+            fd=None,
+            numa="test",
+        )
+        state = shk.SharedHostKVState(
+            group=_FakeGroup(1),
+            anchor_pool=anchor,
+            shared_pools=(),
+            gens_mapping=mapping,
+            page_size=PAGE,
+            page_num=8,
+        )
+        self.assertTrue(state.strict)
 
     def test_strict_raises(self):
         state = _local_state(writer=False, strict=True)
@@ -1078,12 +1405,52 @@ class TestTornReads(unittest.TestCase):
         self.assertFalse(state.maybe_log(now=110.0))
 
 
+@_LINUX_ONLY
+class TestRealWiring(unittest.TestCase):
+    def test_write_sync_pop_load_through_the_real_calls(self):
+        values = _assert_all_ok(self, _scenario("wiring"))
+        for rank, value in values.items():
+            with self.subTest(rank=rank):
+                # Rank 0's late copy held every rank's ack and kept its pages
+                # odd (read on rank 0 only: a reader may read after rank 0
+                # already released them in the next tick).
+                self.assertEqual(value["held"], (1, True))
+                if rank == 0:
+                    self.assertEqual(value["odd_while_held"], 1)
+                self.assertEqual(
+                    value["finished"],
+                    [("write", 100), ("load", 200), ("write", 101), ("load", 201)],
+                )
+                self.assertTrue(
+                    value["gens"] and all(g == 2 for g in value["gens"]), value["gens"]
+                )
+                stats = value["stats"]
+                self.assertEqual(
+                    (stats["torn"], stats["checked_loads"], stats["write_submits"]),
+                    (0, 2, 2),
+                )
+                self.assertGreaterEqual(stats["digest_checks"], 5)
+                if rank == 0:
+                    self.assertEqual(
+                        (stats["released_writes"], stats["skipped_transfers"]), (2, 0)
+                    )
+                    pools = ["MLATokenToKVPoolHost", "DSAIndexerPoolHost", "object"]
+                else:
+                    self.assertEqual(
+                        (stats["released_writes"], stats["skipped_transfers"]), (0, 4)
+                    )
+                    pools = ["object"]
+                self.assertEqual(value["d2h_pools"], [pools, pools])
+                self.assertTrue(
+                    value["violation"].startswith("raised: SHARED-HOST-KV torn read"),
+                    value["violation"],
+                )
+
+
+@_LINUX_ONLY
 class TestBudgetAndConditions(unittest.TestCase):
     def test_shared_pools_report_nothing_and_the_owner_charges_once(self):
-        owner = object.__new__(shk.SharedHostKVTensorAllocator)
-        owner.shared_host_kv_owner = True
-        other = object.__new__(shk.SharedHostKVTensorAllocator)
-        other.shared_host_kv_owner = False
+        shared = object.__new__(shk.SharedHostKVTensorAllocator)
         avail = base.HICACHE_HOST_MEMORY_RESERVE_BYTES + 100 * GiB
         with (
             mock.patch(
@@ -1093,16 +1460,38 @@ class TestBudgetAndConditions(unittest.TestCase):
             mock.patch.object(base, "ranks_per_host", return_value=4),
         ):
             self.assertEqual(
-                tuple(base.host_memory_preflight([60 * GiB], owner, "cpu")), (0, 0)
-            )
-            self.assertEqual(
-                tuple(base.host_memory_preflight([60 * GiB], other, "cpu")), (0, 0)
+                tuple(base.host_memory_preflight([60 * GiB], shared, "cpu")), (0, 0)
             )
             self.assertEqual(shk.owner_budget_check(60 * GiB), 100 * GiB)  # not 25 GiB
             with self.assertRaisesRegex(
                 shk.SharedHostKVError, "Not enough host memory"
             ):
                 shk.owner_budget_check(101 * GiB)
+
+    def test_owner_charge_includes_every_ranks_page_tables(self):
+        # 8 B per base page per rank that maps the whole buffer.
+        self.assertEqual(
+            shk.shared_page_table_bytes(64 * GiB, 4),
+            4 * (64 * GiB // mmap.PAGESIZE) * 8,
+        )
+        allocator = object.__new__(shk.SharedHostKVTensorAllocator)
+        allocator.group = _FakeGroup(0)
+        allocator.budget_checks = []
+        page_tables = shk.shared_page_table_bytes(64 * GiB, WORLD)
+        avail = base.HICACHE_HOST_MEMORY_RESERVE_BYTES + 64 * GiB + page_tables
+        with mock.patch(
+            "sglang.srt.mem_cache.host_memory.available_host_memory_bytes",
+            return_value=avail,
+        ):
+            allocator._budget_check(64 * GiB)
+            self.assertEqual(
+                allocator.budget_checks,
+                [(64 * GiB + page_tables, 64 * GiB + page_tables)],
+            )
+            with self.assertRaisesRegex(
+                shk.SharedHostKVError, "Not enough host memory"
+            ):
+                allocator._budget_check(64 * GiB + mmap.PAGESIZE)
 
     def test_stand_in_allocators_keep_the_per_rank_path(self):
         # A mock or another allocator that happens to answer any attribute
@@ -1139,6 +1528,8 @@ class TestBudgetAndConditions(unittest.TestCase):
             enable_kv_cache_sharding=False,
             device="cuda",
             hicache_host_memory_mode="cache",
+            disaggregation_mode="prefill",
+            hicache_host_memory_fraction=None,  # resolved so by --hicache-ratio/--hicache-size
         )
         with envs.SGLANG_HICACHE_SHARED_HOST_KV.override(False):
             shk.validate_shared_host_kv_server_args(
@@ -1146,12 +1537,25 @@ class TestBudgetAndConditions(unittest.TestCase):
             )  # flag off: no-op
         with envs.SGLANG_HICACHE_SHARED_HOST_KV.override(True):
             shk.validate_shared_host_kv_server_args(good)
+            shk.validate_shared_host_kv_server_args(
+                SimpleNamespace(**{**vars(good), "disaggregation_mode": "null"})
+            )
             for field, value, needle in (
                 ("pp_size", 2, "--pp-size"),
                 ("tp_size", 1, "--tp-size"),
                 ("hicache_write_policy", "write_back", "write-policy"),
                 ("enable_hierarchical_cache", False, "hierarchical"),
                 ("enable_kv_cache_sharding", True, "sharding"),
+                (
+                    "disaggregation_mode",
+                    "decode",
+                    "'decode'; the flag is for the prefill server only",
+                ),
+                (
+                    "hicache_host_memory_fraction",
+                    0.8,
+                    "auto-sizing is on .* pass --hicache-ratio or --hicache-size",
+                ),
             ):
                 bad = SimpleNamespace(**{**vars(good), field: value})
                 with self.subTest(field=field):
@@ -1287,6 +1691,7 @@ class TestBudgetAndConditions(unittest.TestCase):
         )
 
 
+@_LINUX_ONLY
 class TestPlacementUnits(unittest.TestCase):
     def test_chunk_assignment_is_round_robin_and_covers_the_buffer(self):
         nbytes = 9 * CHUNK + 4096
@@ -1397,26 +1802,29 @@ class TestPlacementUnits(unittest.TestCase):
             self.assertEqual(sum(pages.values()), 2 * CHUNK_PAGES)
 
 
+@_LINUX_ONLY
 class TestPlacementAcrossRanks(unittest.TestCase):
     """Each rank prefers its 'GPU node' through its task memory policy (ranks
     0/1 the first test node, 2/3 the second), standing in for the numactl CPU
-    binding without leaving the cores the test runs on."""
+    binding without leaving the cores the test runs on. On a one-node host
+    only the per-node counts are not checked; the page totals, the barrier,
+    the logs and the placement agreement are."""
 
     def _values(self, key):
-        values = _assert_all_ok(self, _scenario(key))
-        if values[0]["nodes"] is None:
-            self.skipTest("one NUMA node")
-        return values
+        return _assert_all_ok(self, _scenario(key))
 
     @staticmethod
     def _exact(values):
-        """Per-node counts are deterministic: every rank's preference took and
-        both nodes have room (else the kernel may place pages elsewhere)."""
-        return all(v["policy_applied"] and v["roomy"] for v in values.values())
+        """Per-node counts are deterministic: two test nodes, every rank's
+        preference took and both nodes have room (else the kernel may place
+        pages elsewhere)."""
+        return values[0]["nodes"] is not None and all(
+            v["policy_applied"] and v["roomy"] for v in values.values()
+        )
 
     def _expect_split(self, values):
-        a, b = values[0]["nodes"]
         if self._exact(values):
+            a, b = values[0]["nodes"]
             self.assertEqual(
                 values[0]["final"], {a: 16 * CHUNK_PAGES, b: 16 * CHUNK_PAGES}
             )
@@ -1425,7 +1833,6 @@ class TestPlacementAcrossRanks(unittest.TestCase):
 
     def test_ranks_placement_first_touches_own_chunks_on_own_node(self):
         values = self._values("placement_ranks")
-        a, b = values[0]["nodes"]
         for rank, value in values.items():
             self.assertEqual(value["placement"], "ranks")
             # Before the barrier a rank has mapped its 8 chunks only.
@@ -1464,6 +1871,7 @@ class TestPlacementAcrossRanks(unittest.TestCase):
             owner_lines[0],
         )
         if self._exact(values):
+            a, b = values[0]["nodes"]
             self.assertIn(
                 f"numa_pages=N{a}:{16 * CHUNK_PAGES},N{b}:{16 * CHUNK_PAGES}",
                 owner_lines[0],
@@ -1492,11 +1900,23 @@ class TestPlacementAcrossRanks(unittest.TestCase):
 
     def test_interleave_uses_the_ranks_nodes_only(self):
         values = self._values("placement_interleave")
-        a, b = values[0]["nodes"]
         placements = {v["placement"] for v in values.values()}
         self.assertEqual(len(placements), 1, placements)
+        if values[0]["nodes"] is None:
+            # One node: nothing to interleave over; every rank falls back.
+            self.assertEqual(placements, {"ranks"})
+            self.assertTrue(values[0]["numa"].startswith("skipped"), values[0]["numa"])
+            return
+        a, b = values[0]["nodes"]
         if placements == {"ranks"}:
-            self.skipTest(f"mbind not permitted here: {values[0]['numa']}")
+            # A refusal is legitimate only where this process cannot mbind either.
+            probe = mmap.mmap(-1, 64 * mmap.PAGESIZE)
+            applied, note = shk.interleave_mapping(probe, len(probe), [a, b])
+            self.assertFalse(
+                applied,
+                f"mbind works here, but the group fell back: {values[0]['numa']}",
+            )
+            self.skipTest(f"mbind not permitted here: {note}")
         self.assertEqual(placements, {"interleave"})
         self.assertEqual(values[0]["numa"], f"interleave nodes={[a, b]}")
         self.assertTrue(
