@@ -128,6 +128,17 @@ def fnv1a_words(words) -> int:
     return h
 
 
+def clear_boundary_mark(s: "PolicyStats") -> None:
+    """The node's S2/S4 state left both tiers: the mark said "this node's
+    state is an extra state", so it goes with it (a later state landing here,
+    such as a fork state, is an ordinary one: written to L3 and under the
+    path cap). The class the mark replaced is restored from the fan-out
+    (see clear_boundary_mark in cache_policy.rs)."""
+    s.pin_flags &= ~PIN_BOUNDARY
+    if s.klass == CLASS_POLICY_BOUNDARY:
+        s.klass = CLASS_SHARED_BOUNDARY if s.fanout_seen >= 2 else CLASS_UNKNOWN
+
+
 def _fanout_bucket(f: int) -> int:
     if f <= 2:
         return f
@@ -309,6 +320,10 @@ class PolicyCore:
                 self.counters["pin_evicted_device"] += 1
             if host_tokens:
                 self.counters["pin_evicted_host"] += 1
+        if is_state and node.policy.pin_flags & PIN_BOUNDARY:
+            cd = node.component_data[component_type]
+            if cd.value is None and cd.host_value is None:
+                clear_boundary_mark(node.policy)
         if not self.export_evictions:
             return
         if len(self.evicted) >= self.evicted_cap:

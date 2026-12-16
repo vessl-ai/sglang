@@ -1600,11 +1600,15 @@ class MambaComponent(TreeComponent):
         x = host_lru.get_lru_no_host_lock()
         while tracker[ct] < num_tokens:
             if pass2 is not None:
+                # A device tombstone puts a node into the host LRU without
+                # checking its host lock (an L3 write or a load-back may hold
+                # it), so pass 2 skips host-locked states as pass 1 does.
                 x, pass2 = policy.next_pinned(
                     self.tree_core._node_arena,
                     pass2,
                     lambda n: host_lru.in_list(n)
-                    and n.component_data[ct].host_value is not None,
+                    and n.component_data[ct].host_value is not None
+                    and n.component_data[ct].host_lock_ref == 0,
                 )
                 if x is None:
                     break

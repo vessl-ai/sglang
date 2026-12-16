@@ -1106,9 +1106,14 @@ impl<K: ChildKeyType> TreeComponent<K> for MambaComponent {
                 break;
             }
             let (cur, x_next) = if let Some(mut pos) = pass2 {
-                // Only pinned host states are left: lowest value first.
+                // Only pinned host states are left: lowest value first. A
+                // device tombstone puts a node into the host LRU without
+                // checking its host lock (an L3 write or a load-back may hold
+                // it), so pass 2 skips host-locked states as pass 1 does.
                 let found = tree_core.policy_next_pinned_(&mut pos, |tc, x| {
-                    tc.host_lru_list(MAMBA).in_list(Some(x)) && tc.arena.has_host_value(x, MAMBA)
+                    tc.host_lru_list(MAMBA).in_list(Some(x))
+                        && tc.arena.has_host_value(x, MAMBA)
+                        && tc.arena.host_lock_ref(x, MAMBA) == 0
                 });
                 pass2 = Some(pos);
                 let Some(cur) = found else {

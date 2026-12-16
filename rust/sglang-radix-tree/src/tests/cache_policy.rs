@@ -518,3 +518,37 @@ fn s1_path_cap_keeps_pinned_states_and_forks() {
     let _ = tc.evict_excess_path_states(c).expect("live");
     assert!(has_state(&tc, a) && !has_state(&tc, b) && has_state(&tc, c));
 }
+
+#[test]
+fn s2_boundary_mark_leaves_with_the_state() {
+    // A marked state evicted from its only tier takes the mark with it, so a
+    // later state on the node is an ordinary one (L3, path cap).
+    let mut tc = mamba_policy_core(None);
+    let a = insert_state(&mut tc, &[1], Some(7));
+    let _leaf = insert_state(&mut tc, &[1, 2], None);
+    tc.set_policy_clock(1.0);
+    assert!(tc.policy_mark_boundary(a));
+    assert_eq!(tc.policy_pin_flags(a), Some(PIN_BOUNDARY));
+    assert_eq!(stats(&tc, a).class, CLASS_POLICY_BOUNDARY);
+    tc.evict_device_start(MAMBA, 1);
+    let (leaf, _) = tc.evict_device_next_node(MAMBA, &HashMap::from([(MAMBA, 0)]));
+    tc.evict_device_end(MAMBA);
+    assert_eq!(leaf, None);
+    assert!(!has_state(&tc, a));
+    assert_eq!(tc.policy_pin_flags(a), Some(0));
+    assert_eq!(stats(&tc, a).class, CLASS_UNKNOWN);
+    // A fork keeps its shared-boundary class once the mark is gone.
+    let mut tc = mamba_policy_core(None);
+    let a = insert_state(&mut tc, &[1], Some(7));
+    let _leaf = insert_state(&mut tc, &[1, 2], None);
+    tc.set_policy_clock(1.0);
+    admit(&mut tc, &[1, 5]).unwrap();
+    admit(&mut tc, &[1, 6]).unwrap();
+    assert_eq!(stats(&tc, a).fanout_seen, 2);
+    assert!(tc.policy_mark_boundary(a));
+    tc.evict_device_start(MAMBA, 1);
+    let _ = tc.evict_device_next_node(MAMBA, &HashMap::from([(MAMBA, 0)]));
+    tc.evict_device_end(MAMBA);
+    assert!(!has_state(&tc, a));
+    assert_eq!(stats(&tc, a).class, CLASS_SHARED_BOUNDARY);
+}
