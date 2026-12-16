@@ -54,8 +54,10 @@ then every rank write-faults its own 2 MiB chunks (chunk i belongs to group
 rank i % world) from its scheduler thread, a barrier follows, and only then
 does each rank map the whole buffer. ``owner`` has TP rank 0 fault the whole
 buffer (every page on rank 0's node). ``interleave`` mbinds the buffer over the
-NUMA nodes of the group's CPU bindings, which needs CAP_SYS_NICE; when the
-kernel refuses it the group falls back to ``ranks``.
+NUMA nodes of the group's CPU bindings, which needs CAP_SYS_NICE; the group
+falls back to ``ranks``, with a warning, when the bindings cover at most one
+node, the CPU architecture has no known mbind syscall number (only x86_64 and
+aarch64 have one), or the kernel refuses the call.
 
 Only the ``file`` storage backend (or none) is allowed with the flag: the
 proof that late L3 reads cannot land in a reused shared page covers its
