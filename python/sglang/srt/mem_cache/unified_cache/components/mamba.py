@@ -1125,7 +1125,7 @@ class MambaComponent(TreeComponent):
                 new_slot = self._try_alloc_mamba_slot(req)
                 if new_slot is None:
                     if get_cache_policy().is_boundary(req, cache_len):
-                        get_cache_policy().count("s2_skipped_no_slot")
+                        get_cache_policy().on_no_slot(req, cache_len)
                     return 0
                 storage, sub_pool = self._state()
                 mamba_value_donated = storage.donate_tracking_slot(

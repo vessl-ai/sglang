@@ -1838,22 +1838,25 @@ class PrefillAdder:
             # No progress this pass: wait rather than run an empty chunk.
             return req
         policy = get_cache_policy()
-        if policy.s2_truncate_on and not truncated and self.dllm_config is None:
+        s2_cut = None
+        if (
+            not truncated
+            and self.dllm_config is None
+            and policy.s2_truncate_allowed(self.rem_chunk_tokens)
+        ):
             # S2/S4 (INF-1099): the continuing request's last chunk crosses a
             # position: end this chunk there. It stays the one unfinished
-            # chunked request.
-            cut = policy.truncate_extend(
+            # chunked request. Counted once the chunk is added (below).
+            s2_cut = policy.truncate_extend(
                 req,
                 req.prefix_len,
                 new_len,
                 (self.page_size, self.mamba_chunk_grid, self.kv_shard_granule),
                 busy=self.s2_truncated_this_pass,
             )
-            if cut is not None:
-                new_len = cut
+            if s2_cut is not None:
+                new_len = s2_cut
                 truncated = True
-                self.s2_truncated_this_pass = True
-                policy.on_truncated(req)
         request_slot_reserve = self._request_slot_reserve_for_req(
             req, extend_input_len=new_len
         )
@@ -1873,6 +1876,9 @@ class PrefillAdder:
             admitted_chunk_limit=_rem_tokens,
             cached_tokens=req.prefix_len,
         ):
+            if s2_cut is not None:
+                # The request waits: the cut did not run.
+                policy.cancel_cut(req, req.prefix_len + s2_cut)
             return req
         # The continuing chunk must fit. Keep reservation outside assert for -O.
         reserved = self._kv_shard_reserve_scratch(
@@ -1882,6 +1888,9 @@ class PrefillAdder:
             raise RuntimeError("chunked request exceeds the sharded assembly scratch")
         req.extend_end = req.prefix_len + new_len
         self.can_run_list.append(req)
+        if s2_cut is not None:
+            self.s2_truncated_this_pass = True
+            policy.on_truncated(req)
         self._update_prefill_budget(
             prefix_tokens,
             req.extend_len,
@@ -2285,6 +2294,29 @@ class PrefillAdder:
                         extend_len = min(
                             extend_len, len(req.full_untruncated_fill_ids) - prefix_len
                         )
+                    s2_truncated = False
+                    if admission.s2_truncated and self.dllm_config is None:
+                        # S2 (INF-1099): the shifted extend still ends at the
+                        # position it was cut at, or at the next one inside it
+                        # when the load covered that one; else no cut.
+                        s2_cut = get_cache_policy().truncate_extend(
+                            req,
+                            prefix_len,
+                            extend_len,
+                            (
+                                truncation_align_size,
+                                self.page_size,
+                                self.mamba_chunk_grid,
+                            ),
+                            busy=(
+                                has_chunked_req
+                                or self.new_chunked_req is not None
+                                or self.s2_truncated_this_pass
+                            ),
+                        )
+                        if s2_cut is not None:
+                            extend_len = s2_cut
+                            s2_truncated = True
                     is_chunked = admission.is_chunked and (
                         prefix_len + extend_len < len(req.full_untruncated_fill_ids)
                     )
@@ -2300,7 +2332,7 @@ class PrefillAdder:
                         is_chunked,
                         self._replay_len(req, prefix_len),
                         admission.chunk_limit,
-                        admission.s2_truncated and is_chunked,
+                        s2_truncated,
                     )
                 elif req.host_loaded_length < promised_host_hit:
                     # No FULL was loaded; recomputation may no longer fit.
@@ -2447,11 +2479,16 @@ class PrefillAdder:
 
         s2_truncated = False
         policy = get_cache_policy()
-        if policy.s2_truncate_on and not is_chunked and self.dllm_config is None:
+        if (
+            not is_chunked
+            and self.dllm_config is None
+            and policy.s2_truncate_allowed(self.rem_chunk_tokens)
+        ):
             # S2/S4 (INF-1099): cut the final extend at a branch point, a
             # boundary or a mid position so it ends there (a non-final chunk
             # publishes that state; the rest publishes the prompt end). Only
-            # one unfinished chunked request can be tracked.
+            # one unfinished chunked request can be tracked, and only with
+            # chunked prefill on (a cut request is a chunked request).
             cut = policy.truncate_extend(
                 req,
                 prefix_len,
