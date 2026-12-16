@@ -10,23 +10,29 @@ ranks as threads of one process with a recorded MIN collective, and check:
 - ranks with different arrival timing and skewed clocks issue the same
   collectives, publish the same acks and read in the same order; "edf" picks
   the earliest deadline from the rank-agreed (MIN) submit times,
+- with a queue much deeper than K each step has rows only for the
+  dispatched operations and the next queued ones (2K keyed rows at most),
 - an operation every rank has seen cut needs no IO slot; one only some ranks
   saw cut takes a slot, completes with the MIN tokens and frees the slot,
 - a stop (detach, reset()) with operations in flight completes every
   operation on every rank and the threads restart; an exception escaping a
   transfer ends the IO worker and dead_storage_workers() names it, and a stop
   after that, with operations nothing will run, reports the failure promptly,
-- the file backend's reader processes: K helpers read at the same time, and a
-  killed helper sends reads back to the in-process path,
+- the file backend's reader processes: K helpers read at the same time, a
+  killed helper sends reads back to the in-process path, and once one helper
+  fails every helper is closed (also one given back at that moment),
 - the staging cap is the scheduler's and the stepped IO allocates nothing,
 - the hybrid sidecar ack is MIN-reduced per pool; PP ticket operations,
-  an agreed miss among them, are published to their PP state; with the state
-  overlap the state read runs beside the KV reads on a fixed set of reader
-  threads, is dropped when the KV falls short (also when the operation is cut
+  an agreed miss among them, are published to their PP state; in stepped
+  mode a window tail the sidecar read trims is released by the sync thread
+  before the agreed completion, in the same order on every rank; with the
+  state overlap the state read runs beside the KV reads on a fixed set of
+  reader threads, is dropped when the KV falls short (also when the operation is cut
   during the read, whose completion ack then waits for the read), and a host
   layout compaction during it does not hang,
 - reads at once lease the host layout per storage batch, so a compaction
-  waits for one batch; the serial path keeps one lease per operation,
+  waits for one batch; the serial path, and the stepped IO with one slot
+  ("edf"), keep one lease per operation,
 - with reads at once only reads whose host writes go by physical address
   (zero-copy, a backend without host_writes_lease_per_page) hold that lease;
   the file backend writes each page under its own lease, so a compaction
@@ -74,6 +80,7 @@ from sglang.srt.mem_cache.hicache_storage import (
     HiCacheFile,
     HiCacheStorage,
     HiCacheStorageConfig,
+    PoolHitPolicy,
     PoolName,
     PoolTransfer,
 )
@@ -253,6 +260,16 @@ def _stop(cc):
         assert not thread.is_alive(), thread
 
 
+def _wait_steps(group, steps, timeout=30):
+    """Wait until every simulated rank has issued `steps` more collectives
+    (sync steps), however slow the host is."""
+    targets = [len(calls) + steps for calls in group.calls]
+    deadline = time.monotonic() + timeout
+    while any(len(calls) < t for calls, t in zip(group.calls, targets)):
+        assert time.monotonic() < deadline, "the sync steps stalled"
+        time.sleep(0.001)
+
+
 def _acks_until_complete(cc, count, timeout=60):
     acks, done = [], 0
     while done < count:
@@ -284,18 +301,25 @@ def _final_tokens(acks):
     return final
 
 
-def _track_transfers(cc, delay):
-    """Count concurrent _page_transfer calls and record their start order."""
-    state = {"now": 0, "max": 0, "order": []}
+def _track_transfers(cc, delay, meet=0):
+    """Count concurrent _page_transfer calls and record their start order.
+    With meet, the first `meet` reading transfers wait for each other at a
+    barrier, so at least that many run at once (or the barrier times out)."""
+    state = {"now": 0, "max": 0, "order": [], "gated": 0}
     lock = threading.Lock()
     inner = cc._page_transfer
+    barrier = threading.Barrier(meet, timeout=30) if meet else None
 
     def page_transfer(operation):
         with lock:
             state["now"] += 1
             state["max"] = max(state["max"], state["now"])
             state["order"].append(operation.request_id)
+            gated = not operation.is_terminated() and state["gated"] < meet
+            state["gated"] += gated
         try:
+            if gated:
+                barrier.wait()
             time.sleep(delay())
             return inner(operation)
         finally:
@@ -326,7 +350,9 @@ class _Store(unittest.TestCase):
         with _env(**env):
             return HiCacheFile(_config(), file_path=cls.dir)
 
-    def _run(self, ranks, concurrency, order="fifo", jitter=0.0, feed_delay=0.0):
+    def _run(
+        self, ranks, concurrency, order="fifo", jitter=0.0, feed_delay=0.0, meet=0
+    ):
         """Run every operation on `ranks` simulated ranks; return per rank
         (acks, host pool, transfer stats) and the collective log."""
         group = _MinGroup(ranks)
@@ -335,7 +361,9 @@ class _Store(unittest.TestCase):
             cc = _controller(rank, group, self._backend())
             rng = random.Random(rank)
             stats.append(
-                _track_transfers(cc, lambda rng=rng: jitter * (0.5 + rng.random()))
+                _track_transfers(
+                    cc, lambda rng=rng: jitter * (0.5 + rng.random()), meet=meet
+                )
             )
             ccs.append(cc)
         with (
@@ -424,7 +452,8 @@ class TestDefaultIsSerial(_Store):
 class TestConcurrentReads(_Store):
     def test_k3_matches_k1_bytes_and_overlaps(self):
         acks1, bufs1, _, _ = self._run(1, concurrency=1)
-        acks3, bufs3, stats3, calls = self._run(2, concurrency=3, jitter=0.03)
+        # The first two transfers on each rank wait for each other.
+        acks3, bufs3, stats3, calls = self._run(2, concurrency=3, jitter=0.03, meet=2)
         for rank in range(2):
             self.assertTrue(torch.equal(bufs3[rank], bufs1[0]))
             self.assertEqual(_final_tokens(acks3[rank]), _final_tokens(acks1[0]))
@@ -517,6 +546,60 @@ class TestOrder(_Store):
                 cc._read_prefetch_io_knobs()
 
 
+class TestDeepQueue(_Store):
+    def test_step_rows_are_bounded_by_the_concurrency(self):
+        """A queue much deeper than K (30 operations, K = 2, paced reads):
+        each step has rows only for the dispatched operations and the next
+        queued ones, 2K keyed rows at most (with "edf", plus one step with a
+        row for each operation still without an order key), not one per
+        queued operation. Operations every rank has seen cut, deep in the
+        queue, complete once they move up; both ranks issue the same steps,
+        acks and dispatch."""
+        n, k, cut = 30, 2, {12, 20}
+        for order in ("fifo", "edf"):
+            with self.subTest(order=order):
+                group = _MinGroup(2)
+                ccs = []
+                for rank in range(2):
+                    cc = _controller(rank, group, self._backend())
+                    _track_transfers(cc, lambda: 0.005)
+                    for i in range(n):
+                        op = PrefetchOperation(f"r{i}", list(range(PS)))
+                        op.hash_value = self.keys[i : i + 1]
+                        op.host_indices = _slots(i, i + 1)
+                        if i in cut:
+                            op.mark_terminate()
+                        cc.prefetch_buffer.put(op)
+                    ccs.append(cc)
+                with _env(k, order):
+                    for cc in ccs:
+                        _start(cc)
+                    acks = [_acks_until_complete(cc, n) for cc in ccs]
+                    for cc in ccs:
+                        _stop(cc)
+                self.assertEqual(_summary(acks[0]), _summary(acks[1]))
+                self.assertEqual(group.calls[0], group.calls[1])
+                self.assertEqual(
+                    ccs[0]._prefetch_dispatch_queue.record,
+                    ccs[1]._prefetch_dispatch_queue.record,
+                )
+                completed = [a.rid for a in acks[0] if a.completed_req]
+                self.assertEqual(sorted(completed), sorted(f"r{i}" for i in range(n)))
+                self.assertEqual(
+                    _final_tokens(acks[0]),
+                    {f"r{i}": PS for i in range(n) if i not in cut and i != MISSING},
+                )
+                # After the settings agreement: rows per step (8 values each).
+                rows = [(len(call) - 1) // 8 for call in group.calls[0][1:]]
+                keyed = [r for r in rows if r <= 2 * k]
+                if order == "edf":
+                    self.assertEqual(sorted(set(rows) - set(keyed)), [n])
+                    self.assertEqual(rows.count(n), 1)
+                else:
+                    self.assertEqual(rows, keyed)
+                self.assertLessEqual(ccs[0].prefetch_io_depths()["io_sync_rows"], 2 * k)
+
+
 class TestCutOperations(_Store):
     def test_agreed_cut_operation_needs_no_slot(self):
         """One slot (stepped IO forced) with r0 reading (gated): r1, cut on
@@ -592,7 +675,9 @@ class TestCutOperations(_Store):
             for cc in ccs:
                 _start(cc, force_stepped=True)
             # Several steps pass while r0 holds the slot: r1 does not finish.
-            time.sleep(0.3)
+            # (The settings agreement, the step that agrees the arrivals, then
+            # steps with r1's row.)
+            _wait_steps(group, 8)
             for cc in ccs:
                 early = list(cc.ack_prefetch_queue.queue)
                 self.assertFalse(any(a.completed_req for a in early), early)
@@ -895,6 +980,131 @@ class TestReaderProcesses(_Store):
         self.assertFalse(backend._process_usable())
         self.assertTrue(torch.equal(cc.storage_host_pool.buf, bufs1[0]))
 
+    def test_one_failing_helper_retires_every_helper(self):
+        """K = 3: one helper fails (its copy-out raises) while the other two
+        are blocked inside their copy-out. Once their reads return, every
+        helper process has exited."""
+        backend = self._pool_backend(3)
+        pool = backend._read_process
+        pids = [process.pid for process in pool.processes]
+        size = _page(0).numel() * _page(0).element_size()
+        inside = threading.Barrier(3, timeout=10)
+        release = threading.Event()
+
+        def paths(keys):
+            return [
+                (os.path.join(self.dir, f"{backend._get_suffixed_key(k)}.bin"), size)
+                for k in keys
+            ]
+
+        def blocked(result):
+            inside.wait()
+            assert release.wait(10)
+
+        def failing(result):
+            raise RuntimeError("injected copy failure")
+
+        readers = [
+            threading.Thread(
+                target=pool.read, args=(paths(self.keys[i : i + 1]), blocked)
+            )
+            for i in range(2)
+        ]
+        for reader in readers:
+            reader.start()
+        inside.wait()
+        self.assertIsNone(pool.read(paths(self.keys[2:3]), failing))
+        self.assertTrue(pool.broken)
+        release.set()
+        for reader in readers:
+            reader.join(timeout=30)
+            self.assertFalse(reader.is_alive())
+        for pid in pids:
+            with self.assertRaises(ProcessLookupError):
+                os.kill(pid, 0)
+        self.assertTrue(pool._idle.empty())
+
+
+class _FakeHelper:
+    """A reader process stand-in for FileReadProcessPool: read runs consume
+    and reports broken like FileReadProcess.read."""
+
+    def __init__(self, threads, timeout_s, name=""):
+        self.threads = threads
+        self.broken = False
+        self.closed = False
+        self.pid = None
+
+    def start(self):
+        return True
+
+    def close(self):
+        self.closed = True
+
+    def read(self, items, consume):
+        out = consume(self)
+        return None if self.broken else (out,)
+
+
+class TestReaderPoolRetire(unittest.TestCase):
+    def test_no_helper_goes_back_after_the_pool_is_disabled(self):
+        """Thread B gives its healthy helper back just as thread A's helper
+        fails and A disables the pool. B's helper must not go back into the
+        idle queue after A emptied it (it would stay alive, unused, for the
+        backend's life): every helper ends up closed. The race is forced: B's
+        put back first waits (up to 0.5 s) for A to finish."""
+        from sglang.srt.mem_cache.storage.file import read_process
+
+        with patch.object(read_process, "FileReadProcess", _FakeHelper):
+            pool = read_process.FileReadProcessPool(2, threads=1, timeout_s=1)
+        self.assertTrue(pool.start())
+        b_has, a_has = threading.Event(), threading.Event()
+        b_putting, a_done = threading.Event(), threading.Event()
+
+        class HookedIdle(Queue):
+            armed = False
+
+            def put(self, item, *args, **kwargs):
+                if self.armed:
+                    self.armed = False
+                    b_putting.set()
+                    a_done.wait(0.5)
+                super().put(item, *args, **kwargs)
+
+        idle = HookedIdle()
+        while not pool._idle.empty():
+            idle.put(pool._idle.get_nowait())
+        pool._idle = idle
+
+        def consume_b(helper):
+            b_has.set()
+            assert a_has.wait(10)
+            idle.armed = True
+
+        def consume_a(helper):
+            a_has.set()
+            assert b_putting.wait(10)
+            helper.broken = True
+
+        def run_a():
+            try:
+                pool.read([], consume_a)
+            finally:
+                a_done.set()
+
+        reader_b = threading.Thread(target=pool.read, args=([], consume_b))
+        reader_b.start()
+        self.assertTrue(b_has.wait(10))
+        reader_a = threading.Thread(target=run_a)
+        reader_a.start()
+        for reader in (reader_a, reader_b):
+            reader.join(timeout=10)
+            self.assertFalse(reader.is_alive())
+        self.assertTrue(pool.broken)
+        self.assertEqual([helper.closed for helper in pool.processes], [True, True])
+        self.assertTrue(pool._idle.empty())
+        self.assertIsNone(pool.read([], lambda helper: None))
+
 
 def _hybrid_controller(rank, group, batch_get_v2):
     cc = _controller(
@@ -1032,6 +1242,102 @@ class TestHybrid(unittest.TestCase):
                 self.assertEqual(op.hash_value, ["h0", "h1"])
                 self.assertTrue(op.pool_transfers_done)
 
+    def test_stepped_window_tails_are_released_in_agreed_order(self):
+        """K = 2: two operations whose hit is shorter than their SWA window
+        buffer, so each sidecar read trims the buffer, finish those reads in
+        opposite orders on the two ranks. The sync thread releases each tail
+        just before the operation's agreed completion, so both ranks enqueue
+        the tails in the same order (the scheduler drains the release queues
+        by a rank-MIN count), not in reader order."""
+        group = _MinGroup(2)
+        ccs, logs = [], []
+
+        def batch_get_v2(transfers, extra_info=None):
+            return {str(t.name): [True] * len(t.keys) for t in transfers}
+
+        def windowed(rid, base):
+            # Two hit pages, a two-page window buffer for a one-page window.
+            op = HybridPrefetchOperation(
+                CacheRequestHandle(rid, 0),
+                list(range(2 * PS)),
+                pool_transfers=[
+                    PoolTransfer(
+                        name=PoolName.SWA,
+                        keys=[f"{rid}1"],
+                        hit_policy=PoolHitPolicy.TRAILING_PAGES,
+                        host_indices=torch.arange(2 * PS) + base,
+                    )
+                ],
+            )
+            op.hash_value = [f"{rid}0", f"{rid}1"]
+            op.host_indices = torch.arange(2 * PS)
+            return op
+
+        for rank in range(2):
+            log = []
+            first = "b" if rank == 0 else "a"
+            read_done = {rid: threading.Event() for rid in "ab"}
+            cc = _hybrid_controller(rank, group, batch_get_v2)
+            del cc._sync_trailing_keys  # the real one, which trims
+
+            def release(host_indices=None, extra_pools=None, log=log):
+                log.append(
+                    (
+                        "release",
+                        [int(t.host_indices[0]) for t in extra_pools or []],
+                        threading.current_thread(),
+                    )
+                )
+
+            cc.append_host_mem_release = release
+
+            class AckLog(Queue):
+                def put(self, ack, *args, log=log, **kwargs):
+                    if ack.completed_req:
+                        log.append(("completed", ack.rid))
+                    super().put(ack, *args, **kwargs)
+
+            cc.ack_prefetch_queue = AckLog()
+            inner_read = cc._read_sidecar_pools
+
+            def read_sidecar_pools(op, pages, inner=inner_read, done=read_done):
+                try:
+                    return inner(op, pages)
+                finally:
+                    done[op.request_id].set()
+
+            def kv_batch(op, hashes, *_, first=first, done=read_done):
+                if op.request_id != first:
+                    assert done[first].wait(30)
+                return len(hashes)
+
+            cc._read_sidecar_pools = read_sidecar_pools
+            cc._page_transfer_kv_batch = kv_batch
+            cc.prefetch_buffer.put(windowed("a", 0))
+            cc.prefetch_buffer.put(windowed("b", 100))
+            ccs.append(cc)
+            logs.append(log)
+        with _env(2), patch.object(cache_controller, "STORAGE_BATCH_SIZE", BATCH):
+            for cc in ccs:
+                _start(cc)
+            for cc in ccs:
+                _acks_until_complete(cc, 2)
+                _stop(cc)
+        self.assertEqual(group.calls[0], group.calls[1])
+        for cc, log in zip(ccs, logs):
+            released = [e for e in log if e[0] == "release"]
+            self.assertEqual(len(released), 2)
+            self.assertTrue(all(e[2] is cc.prefetch_sync_thread for e in released))
+        shown = [[e[:2] for e in log] for log in logs]
+        self.assertEqual(shown[0], shown[1])
+        # Each tail (the second buffer page) right before its completion.
+        tail = {"a": PS, "b": 100 + PS}
+        for i in range(0, 4, 2):
+            rid = shown[0][i + 1][1]
+            self.assertEqual(
+                shown[0][i : i + 2], [("release", [tail[rid]]), ("completed", rid)]
+            )
+
     def _overlap_run(self, overlap, kv_pages_read, wait_s):
         started = threading.Event()
         seen = []
@@ -1102,7 +1408,8 @@ class TestHybrid(unittest.TestCase):
                 state_done.set()
             return {str(t.name): [True] * len(t.keys) for t in transfers}
 
-        cc = _hybrid_controller(0, _MinGroup(1), batch_get_v2)
+        group = _MinGroup(1)
+        cc = _hybrid_controller(0, group, batch_get_v2)
         cc._register_thread_trace_info = lambda role: registered.append(
             threading.current_thread().name
         )
@@ -1136,7 +1443,7 @@ class TestHybrid(unittest.TestCase):
                 self.assertEqual([a.rid for a in acks if a.completed_req], ["ok"])
                 # Steps go on every 10 ms; none may complete the cut operation
                 # while its state read runs.
-                time.sleep(0.3)
+                _wait_steps(group, 10)
                 while not cc.ack_prefetch_queue.empty():
                     acks.append(cc.ack_prefetch_queue.get_nowait())
                 self.assertEqual([a.rid for a in acks if a.completed_req], ["ok"])
@@ -1252,8 +1559,9 @@ class TestStateOverlapCompaction(unittest.TestCase):
 
 
 class TestLeasePerBatch(unittest.TestCase):
-    def _batches_and_compaction(self, stepped):
-        """A 2-batch KV read on a shared-layout host pool; an allocation on
+    def _batches_and_compaction(self, **knobs):
+        """A 2-batch KV read on a shared-layout host pool, with the controller
+        attributes `knobs` (prefetch_io_concurrency, ...); an allocation on
         another thread compacts during the first batch. Returns the order of
         the batches and the compaction."""
         backing = _lease_backing()
@@ -1283,8 +1591,8 @@ class TestLeasePerBatch(unittest.TestCase):
 
         cc = _hybrid_controller(0, _MinGroup(1), batch_get_v2)
         cc.mem_pool_host.layout_lease = backing.layout_lease
-        if stepped:
-            cc._prefetch_io_stepped = lambda: True
+        for name, value in knobs.items():
+            setattr(cc, name, value)
         cc._page_transfer_kv_batch = kv_batch
         runner = threading.Thread(
             target=cc._page_transfer,
@@ -1304,17 +1612,35 @@ class TestLeasePerBatch(unittest.TestCase):
         return events
 
     def test_reads_at_once_let_a_compaction_in_between_batches(self):
-        """Stepped IO: the KV read leases the layout per storage batch, so a
-        compaction (which blocks the allocating scheduler or PP ticket
-        thread) waits for the batch in flight, not for the whole operation."""
-        self.assertEqual(
-            self._batches_and_compaction(stepped=True),
-            ["batch", "compacted", "batch"],
-        )
+        """Reads at once (IO concurrency 2, or the state overlap): the KV read
+        leases the layout per storage batch, so a compaction (which blocks
+        the allocating scheduler or PP ticket thread) waits for the batch in
+        flight, not for the whole operation."""
+        for knobs in (
+            dict(prefetch_io_concurrency=2),
+            dict(prefetch_io_concurrency=2, prefetch_io_order="edf"),
+        ):
+            with self.subTest(**knobs):
+                self.assertEqual(
+                    self._batches_and_compaction(**knobs),
+                    ["batch", "compacted", "batch"],
+                )
 
     def test_serial_path_keeps_one_lease_per_operation(self):
         self.assertEqual(
-            self._batches_and_compaction(stepped=False),
+            self._batches_and_compaction(), ["batch", "batch", "compacted"]
+        )
+
+    def test_one_slot_edf_keeps_one_lease_per_operation(self):
+        """Order "edf" with one slot is the stepped IO, but it reads one
+        operation at a time, so it keeps the serial path's lease shape (and
+        needs no supports_concurrent_reads; TestConcurrentReadCapability)."""
+        cc = _hybrid_controller(0, _MinGroup(1), None)
+        cc.prefetch_io_order = "edf"
+        self.assertTrue(cc._prefetch_io_stepped())
+        self.assertFalse(cc._prefetch_lease_per_batch())
+        self.assertEqual(
+            self._batches_and_compaction(prefetch_io_order="edf"),
             ["batch", "batch", "compacted"],
         )
 
@@ -1354,7 +1680,7 @@ class TestReadLeaseCapability(unittest.TestCase):
         compaction finished during the batch."""
         backing = _lease_backing()
         cc.mem_pool_host.layout_lease = backing.layout_lease
-        cc._prefetch_io_stepped = lambda: True
+        cc.prefetch_io_concurrency = 2
         finished = []
         compactors = []
 
@@ -1592,7 +1918,7 @@ class TestSharedLayoutReads(unittest.TestCase):
         cc.storage_backend = backend
         cc.storage_host_pool = kv
         cc.mem_pool_host.layout_lease = backing.layout_lease
-        cc._prefetch_io_stepped = lambda: True
+        cc.prefetch_io_concurrency = 2  # reads at once: no outer lease
         self.assertFalse(cc._prefetch_reads_need_layout_lease())
         inner_batch = cc._page_transfer_kv_batch
         batches = []
@@ -1845,7 +2171,7 @@ class TestConcurrentReadCapability(unittest.TestCase):
         (a state read beside each KV read): the storage workers refuse to
         start (attach, reset) with a backend that does not declare
         concurrent reads, naming the setting. Concurrency 1 without the
-        overlap starts."""
+        overlap starts, in either order."""
         for backend in (
             SimpleNamespace(),
             SimpleNamespace(supports_concurrent_reads=False),
@@ -1867,11 +2193,14 @@ class TestConcurrentReadCapability(unittest.TestCase):
                     self.assertEqual(cc._storage_worker_threads(), [])
                     with _env(**settings), self.assertRaisesRegex(ValueError, named):
                         cc._read_prefetch_io_knobs()
-            cc = _controller(0, _MinGroup(1), backend)
-            with _env(1):
-                cc._read_prefetch_io_knobs()
-            self.assertEqual(cc.prefetch_io_concurrency, 1)
-            self.assertFalse(cc.prefetch_state_overlap)
+            for order in ("fifo", "edf"):
+                # One reader at a time, also as the stepped IO ("edf").
+                cc = _controller(0, _MinGroup(1), backend)
+                with _env(1, order):
+                    cc._read_prefetch_io_knobs()
+                self.assertEqual(cc.prefetch_io_concurrency, 1)
+                self.assertEqual(cc.prefetch_io_order, order)
+                self.assertFalse(cc.prefetch_state_overlap)
         cc = _controller(
             0, _MinGroup(1), SimpleNamespace(supports_concurrent_reads=True)
         )
@@ -1939,7 +2268,8 @@ def _gloo_rank(rank, port, store_dir, keys, spans, result_q):
                 return inner(*args)
 
             cc.page_get_func = slow_get
-            stats = _track_transfers(cc, lambda: 0.0)
+            # The first two transfers wait for each other: two at once.
+            stats = _track_transfers(cc, lambda: 0.0, meet=2)
             feed_rng = random.Random(100 + rank)
             with (
                 _env(GLOO_K, order),

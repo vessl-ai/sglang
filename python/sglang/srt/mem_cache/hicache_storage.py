@@ -1055,7 +1055,9 @@ class HiCacheFile(HiCacheStorage):
                 )
                 # One helper per storage call that can run at once: each
                 # concurrent prefetch reads its KV, and with the state overlap
-                # its state pools beside it.
+                # its state pools beside it. Any helper may serve any call, so
+                # each one's staging grows to the largest batch it has read:
+                # up to helpers x the largest KV batch of memfd per rank.
                 helpers = max(1, envs.SGLANG_HICACHE_PREFETCH_IO_CONCURRENCY.get()) * (
                     2 if envs.SGLANG_HICACHE_PREFETCH_STATE_OVERLAP.get() else 1
                 )

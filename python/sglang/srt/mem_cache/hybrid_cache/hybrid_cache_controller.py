@@ -209,6 +209,9 @@ class PrefetchOperation(StorageOperation):
         pool_transfers: Optional[list[PoolTransfer]] = None,
         assume_stored: bool = False,
     ):
+        # Stepped prefetch IO: window tails the sidecar read trimmed, released
+        # by the sync thread with the agreed completion.
+        self.deferred_host_releases: list[PoolTransfer] = []
         self.handle = handle
         self.request_id = handle.rid
         self._lock = threading.Lock()
@@ -1896,12 +1899,14 @@ class HybridCacheController(BaseHiCacheController):
 
     def _prefetch_lease_per_batch(self) -> bool:
         """Whether a prefetch read leases the host layout per storage batch
-        rather than for the whole operation: with reads at once (stepped IO or
-        the state overlap). A host layout compaction waits for every lease
-        while it blocks the allocating thread (scheduler or PP ticket), so it
-        then waits for one batch per reader instead of whole operations. The
-        serial path keeps one lease per operation."""
-        return self._prefetch_io_stepped() or self.prefetch_state_overlap
+        rather than for the whole operation: with reads at once (IO
+        concurrency above 1 or the state overlap), the settings that need
+        supports_concurrent_reads. A host layout compaction waits for every
+        lease while it blocks the allocating thread (scheduler or PP ticket),
+        so it then waits for one batch per reader instead of whole operations.
+        With one reader at a time (the serial path, and the stepped IO with
+        one slot, order "edf") a read keeps one lease per operation."""
+        return self.prefetch_io_concurrency > 1 or self.prefetch_state_overlap
 
     def _prefetch_reads_need_layout_lease(self) -> bool:
         """With reads at once (_prefetch_lease_per_batch): whether a storage
@@ -2027,7 +2032,14 @@ class HybridCacheController(BaseHiCacheController):
             if operation.sidecar_hash_values is not None
             else kv_completed_pages
         )
-        self._sync_trailing_keys(transfers_nonkv, sidecar_hashes, sidecar_hit_pages)
+        trailing = (transfers_nonkv, sidecar_hashes, sidecar_hit_pages)
+        if self._prefetch_io_stepped():
+            # Reads finish in an order that differs by rank, and the scheduler
+            # drains the release queues by a rank-MIN count in queue order, so
+            # the sync thread releases a trimmed window tail when it publishes
+            # the completion, in agreed order (_publish_prefetch_ack).
+            trailing += (operation.deferred_host_releases.extend,)
+        self._sync_trailing_keys(*trailing)
         self._resolve_sidecar_nonkv_derived_pool_transfers(operation)
         try:
             results = {}
@@ -2286,6 +2298,7 @@ class HybridCacheController(BaseHiCacheController):
         pool_transfers: list[PoolTransfer],
         all_hashes: list[str],
         kv_hit_pages: int,
+        release: Optional[Callable[[list[PoolTransfer]], None]] = None,
     ) -> None:
         """Re-align trailing-page sidecar keys after KV hit truncation.
 
@@ -2294,6 +2307,9 @@ class HybridCacheController(BaseHiCacheController):
         hit range instead of the last N hashes of the original target range.
         For mamba (N=1) this is just the last hit page hash; for SWA (N>1) it
         is a sliding window of the last N hit pages.
+
+        A buffer tail the shorter hit leaves unused goes to release when
+        given, otherwise to append_host_mem_release at once.
         """
         for transfer in pool_transfers:
             if transfer.hit_policy == PoolHitPolicy.TRAILING_PAGES:
@@ -2321,14 +2337,16 @@ class HybridCacheController(BaseHiCacheController):
                 # transfer to match and release the tail now — otherwise the
                 # length mismatch makes batch_get_v2 fetch nothing and the
                 # whole window is silently lost downstream.
-                self.append_host_mem_release(
-                    extra_pools=[
-                        PoolTransfer(
-                            name=transfer.name,
-                            host_indices=transfer.host_indices[needed:],
-                        )
-                    ]
-                )
+                tail = [
+                    PoolTransfer(
+                        name=transfer.name,
+                        host_indices=transfer.host_indices[needed:],
+                    )
+                ]
+                if release is not None:
+                    release(tail)
+                else:
+                    self.append_host_mem_release(extra_pools=tail)
                 transfer.host_indices = transfer.host_indices[:needed]
 
     def _resolve_device_transfers(
@@ -2438,7 +2456,14 @@ class HybridCacheController(BaseHiCacheController):
 
     def _publish_prefetch_ack(self, ack: PrefetchAck) -> None:
         """Hand an agreed ack to the scheduler, or apply a PP ticket's ack to
-        its operation and publish the ticket's completion."""
+        its operation and publish the ticket's completion. Before an agreed
+        completion, release the window tails its sidecar read trimmed in
+        stepped mode (_read_sidecar_pools)."""
+        if ack.completed_req and getattr(ack.operation, "deferred_host_releases", None):
+            self.append_host_mem_release(
+                extra_pools=ack.operation.deferred_host_releases
+            )
+            ack.operation.deferred_host_releases = []
         if not getattr(ack.operation, "is_pp_broadcast", False):
             self.ack_prefetch_queue.put(ack)
             return
