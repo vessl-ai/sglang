@@ -2232,7 +2232,13 @@ class PrefillAdder:
                 # Only one unfinished chunked request can be tracked; a
                 # continuation cut short by memory, an S2 cut, or an S2 cut a
                 # load-back moved (it stays chunked, below its chunk budget)
-                # leaves chunk budget to spare.
+                # leaves chunk budget to spare. The `new_chunked_req` term is
+                # not behind a cache-policy switch: with every switch unset it
+                # also refuses a second request that needs chunking after a
+                # request of this pass was chunked below `rem_chunk_tokens`.
+                # The base would chunk it and overwrite `new_chunked_req`, and
+                # the scheduler would then run the first request's unfinished
+                # prompt as its last chunk; refused, it waits for the next pass.
                 return AddReqResult.OTHER
             if self.exact_chunk_fill:
                 # Take the remainder verbatim so the batch hits exactly

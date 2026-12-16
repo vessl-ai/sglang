@@ -982,6 +982,13 @@ class Envs:
     # loaded span, so the lost span is looked up in L3 again (counted in the
     # CACHEOBS summary as loaded_span_requery). Off: unchanged.
     SGLANG_HICACHE_GUARD_LOADED_SPAN = EnvBool(False)
+    # The SGLANG_CACHE_POLICY* switches below say "Off: unchanged". One
+    # INF-1099 change is behind no switch and applies with every switch off:
+    # the prefill adder refuses to chunk a second new request in a pass that
+    # already has a new chunked request (PrefillAdder._select_prefill_admission).
+    # The base would chunk it and overwrite new_chunked_req, so the scheduler
+    # would run the first request's unfinished prompt as its last chunk; no
+    # admission the base gets right changes.
     # Statistics-driven cache placement policy (INF-1099), stage 1: per-node
     # reuse statistics in the tree core (decayed admission count, gap EWMA,
     # fan-out, prompt-end stamps), a cache clock stamped once on attention-TP
