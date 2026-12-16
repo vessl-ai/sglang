@@ -1002,9 +1002,11 @@ class TestReaderProcesses(_Store):
         self.assertTrue(torch.equal(cc.storage_host_pool.buf, bufs1[0]))
 
     def test_one_failing_helper_retires_every_helper(self):
-        """K = 3: one helper fails (its copy-out raises) while the other two
-        are blocked inside their copy-out. Once their reads return, every
-        helper process has exited."""
+        """K = 3: one helper fails (its request to the helper process
+        raises) while the other two are blocked inside their copy-out. Once
+        their reads return, every helper process has exited. In this tree's
+        reader process a copy-out error goes to the caller and leaves the
+        helper usable, so the failure is injected in the request."""
         backend = self._pool_backend(3)
         pool = backend._read_process
         pids = [process.pid for process in pool.processes]
@@ -1022,8 +1024,8 @@ class TestReaderProcesses(_Store):
             inside.wait()
             assert release.wait(10)
 
-        def failing(result):
-            raise RuntimeError("injected copy failure")
+        def failing_request(msg, fds=()):
+            raise OSError("injected request failure")
 
         readers = [
             threading.Thread(
@@ -1034,7 +1036,11 @@ class TestReaderProcesses(_Store):
         for reader in readers:
             reader.start()
         inside.wait()
-        self.assertIsNone(pool.read(paths(self.keys[2:3]), failing))
+        # The two blocked readers are past their requests; only the idle
+        # third helper sends one now.
+        for process in pool.processes:
+            process._request = failing_request
+        self.assertIsNone(pool.read(paths(self.keys[2:3]), lambda result: None))
         self.assertTrue(pool.broken)
         release.set()
         for reader in readers:
