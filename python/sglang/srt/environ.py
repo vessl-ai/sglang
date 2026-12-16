@@ -979,7 +979,10 @@ class Envs:
     #          i % world) under its GPU's NUMA CPU binding; needs no capability.
     #   owner: TP rank 0 prefaults the whole buffer (all pages on its node).
     #   interleave: mbind(MPOL_INTERLEAVE) over the NUMA nodes of the group's
-    #          CPU bindings (needs CAP_SYS_NICE); falls back to ranks if refused.
+    #          CPU bindings (needs CAP_SYS_NICE); falls back to ranks, with a
+    #          warning, when the bindings cover at most one node, the CPU
+    #          architecture has no known mbind syscall number (only x86_64 and
+    #          aarch64 have one), or the kernel refuses the call.
     SGLANG_HICACHE_SHARED_HOST_KV_PLACEMENT = EnvStr("ranks")
     # A torn read of a shared host page stops the server (default); 0 only
     # counts and logs it.
