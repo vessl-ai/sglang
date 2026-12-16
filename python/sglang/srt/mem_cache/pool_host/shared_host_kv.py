@@ -147,6 +147,25 @@ def check_shared_host_kv_storage_backend(controller: Any, storage_backend: str) 
         )
 
 
+def shared_host_kv_write_policy_problem(
+    controller: Any, write_policy: Optional[str]
+) -> Optional[str]:
+    """Why a run-time switch to ``write_policy`` (the admin storage-backend
+    API) is refused for a controller with a shared host buffer, or None.
+
+    Start-up allows write_through only; any other policy releases or backs up
+    host pages outside the single-writer protocol."""
+    if write_policy is None or write_policy == "write_through":
+        return None
+    if shared_host_kv_state(controller) is None:
+        return None
+    return (
+        f"{SHARED_HOST_KV_ENV}=1 cannot switch the HiCache write policy: "
+        f"hicache_write_policy is {write_policy!r}, not 'write_through'. "
+        f"Keep write_through, or restart without {SHARED_HOST_KV_ENV}."
+    )
+
+
 # ---------------------------------------------------------------------------
 # The ranks that share one buffer
 # ---------------------------------------------------------------------------

@@ -1690,6 +1690,65 @@ class TestBudgetAndConditions(unittest.TestCase):
             "only the 'file' backend", shk.shared_host_kv_storage_problem("hf3fs")
         )
 
+    def test_run_time_write_policy_change_is_refused(self):
+        """The admin storage-backend API may not leave write_through, neither
+        on a new attach nor on a same-backend policy update."""
+        from sglang.srt.mem_cache.unified_cache.storage_attachment import (
+            StorageAttachment,
+        )
+
+        def cache(state, enable_storage):
+            controller = SimpleNamespace(
+                shared_host_kv=state,
+                storage_backend_type="file",
+                write_policy="write_through",
+            )
+            return SimpleNamespace(
+                cache_controller=controller,
+                host_memory_mode="cache",
+                is_write_back=False,
+                enable_storage=enable_storage,
+                token_to_kv_pool_allocator=None,
+                write_through_threshold=1,
+                prefetch_stop_policy="best_effort",
+            )
+
+        state = _local_state(writer=True)
+        for enable_storage in (True, False):  # policy update / new attach
+            for policy in ("write_back", "write_through_selective"):
+                with self.subTest(enable_storage=enable_storage, policy=policy):
+                    c = cache(state, enable_storage)
+                    ok, message = StorageAttachment(c).attach(
+                        storage_backend="file", hicache_write_policy=policy
+                    )
+                    self.assertFalse(ok)
+                    self.assertIn(
+                        "SGLANG_HICACHE_SHARED_HOST_KV=1 cannot switch", message
+                    )
+                    self.assertIn(f"{policy!r}, not 'write_through'", message)
+                    self.assertFalse(c.is_write_back)
+                    self.assertEqual(c.cache_controller.write_policy, "write_through")
+                    self.assertEqual(c.write_through_threshold, 1)
+        for policy in (None, "write_through"):
+            c = cache(state, True)
+            ok, message = StorageAttachment(c).attach(
+                storage_backend="file", hicache_write_policy=policy
+            )
+            self.assertTrue(ok, message)
+            self.assertIn("policies updated", message)
+        # Without shared state the policy update is unchanged.
+        c = cache(None, True)
+        ok, message = StorageAttachment(c).attach(
+            storage_backend="file", hicache_write_policy="write_back"
+        )
+        self.assertTrue(ok, message)
+        self.assertTrue(c.is_write_back)
+        self.assertIsNone(
+            shk.shared_host_kv_write_policy_problem(
+                SimpleNamespace(shared_host_kv=state), "write_through"
+            )
+        )
+
 
 @_LINUX_ONLY
 class TestPlacementUnits(unittest.TestCase):
