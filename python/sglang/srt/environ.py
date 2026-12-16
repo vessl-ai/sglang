@@ -1000,6 +1000,28 @@ class Envs:
     # Thresholds in SGLANG_CACHE_POLICY (x_s, y_on/y_off, f_on/f_off,
     # state_pin_slots, pin_period_s). Turns the statistics on. Off: unchanged.
     SGLANG_CACHE_POLICY_STATE_PIN = EnvBool(False)
+    # Stage 2, S2: boundary states, a comma list of kinds (w23 names):
+    # c = cut a final extend at its branch point, so its state and the prompt
+    # end are both published and the whole prompt is inserted; m = a state at
+    # the newest message's start; h = a state at the end of the system part
+    # (shared harness), both found by role tokens; p = keep S2/S4 states out
+    # of the per-path state cap. Empty: off, unchanged. Turns the stats on.
+    SGLANG_CACHE_POLICY_BOUNDARY_STATES = EnvStr("")
+    # S2/S4: a position inside a request's final extend may cut the extend
+    # there (one more scheduling round for that request; at most one cut per
+    # pass and never beside another chunked request). 0: positions are taken
+    # only where an extend already crosses them.
+    SGLANG_CACHE_POLICY_BOUNDARY_TRUNCATE = EnvBool(True)
+    # S2 role tokens: comma-separated ids, the user role token first; empty =
+    # the GLM <|user|>,<|observation|> ids from the model's tokenizer.json.
+    SGLANG_CACHE_POLICY_ROLE_TOKENS = EnvStr("")
+    # Stage 2, S4: a state at every multiple of s4_interval tokens (default
+    # 32768) a prefill crosses, within s4_states_per_s (SGLANG_CACHE_POLICY).
+    # Turns the stats on. Off: unchanged.
+    SGLANG_CACHE_POLICY_MID_STATES = EnvBool(False)
+    # Also write the extra states (S2 m and h, S4) to L3. Off (default): they
+    # stay in GPU/DRAM and their nodes' L3 files carry KV only.
+    SGLANG_CACHE_POLICY_EXTRA_STATES_L3 = EnvBool(False)
     SGLANG_HICACHE_FILE_BACKEND_STORAGE_DIR = EnvStr(None)
     # File-backend LRU eviction (opt-in; sizes accept SI/IEC suffixes, "0" disables).
     SGLANG_HICACHE_FILE_BACKEND_MAX_SIZE = EnvStr(None)

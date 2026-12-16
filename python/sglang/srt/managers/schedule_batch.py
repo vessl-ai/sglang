@@ -2802,6 +2802,22 @@ class ScheduleBatch(ScheduleBatchDisaggregationDecodeMixin):
                 # See _force_track_h() for more details.
                 mamba_track_seqlen = _force_track_h(branch)
                 mamba_track_seqlen_aligned = branch
+            elif (
+                seq_end < len(req.origin_input_ids)
+                and (
+                    boundary := get_cache_policy().boundary_in_extend(
+                        req, req.prefix_len, mamba_track_seqlen, cache_chunk_size
+                    )
+                )
+                is not None
+            ):
+                # S2/S4 (INF-1099): a non-final extend tracks a boundary or mid
+                # position inside it the same way as a branch point; its state
+                # is published (`MambaComponent._defers_checkpoint`). A final
+                # extend keeps its prompt-end state (a position there is taken
+                # by cutting the extend in the adder instead).
+                mamba_track_seqlen = _force_track_h(boundary)
+                mamba_track_seqlen_aligned = boundary
             kv_storage_of(
                 self.req_to_token_pool, self.token_to_kv_pool_allocator
             ).advance(

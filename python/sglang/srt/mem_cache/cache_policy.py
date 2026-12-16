@@ -39,6 +39,8 @@ import time
 from collections import defaultdict
 from typing import Any, Optional
 
+import numpy as np
+
 from sglang.srt.environ import envs
 from sglang.srt.utils.rank_consensus_checker import rank_consensus
 
@@ -80,6 +82,13 @@ class CachePolicyParams:
     f_off: int = 2
     pin_period_s: float = 5.0
     pin_cost_bonus: float = 1e12
+    # S4 (SGLANG_CACHE_POLICY_MID_STATES=1): a state at every multiple of
+    # s4_interval tokens a prefill crosses, within a budget of s4_states_per_s
+    # published states (bucket of s4_burst) on the cache clock. Defaults and
+    # their evidence: w24 REPORT.md (w23 simulation: N = 32k, range 16k-64k).
+    s4_interval: int = 32768
+    s4_states_per_s: float = 4.0
+    s4_burst: float = 16.0
 
     def __post_init__(self):
         if not self.half_life_s > 0:
@@ -105,6 +114,8 @@ class CachePolicyParams:
             raise ValueError("need 1 <= f_off <= f_on")
         if not (self.x_s >= 0 and self.pin_period_s >= 0 and self.pin_cost_bonus >= 0):
             raise ValueError("x_s, pin_period_s and pin_cost_bonus must be >= 0")
+        if self.s4_interval <= 0 or self.s4_states_per_s < 0 or self.s4_burst < 1:
+            raise ValueError("need s4_interval > 0, s4_states_per_s >= 0, s4_burst >= 1")
 
     def canonical_json(self) -> str:
         return json.dumps(dataclasses.asdict(self), sort_keys=True, separators=(",", ":"))
@@ -243,8 +254,94 @@ _STAMP_ON: Optional[bool] = None
 def stats_wanted() -> bool:
     """The statistics are on when asked for or when a rule needs them."""
     return bool(
-        envs.SGLANG_CACHE_POLICY_STATS.get() or envs.SGLANG_CACHE_POLICY_STATE_PIN.get()
+        envs.SGLANG_CACHE_POLICY_STATS.get()
+        or envs.SGLANG_CACHE_POLICY_STATE_PIN.get()
+        or (envs.SGLANG_CACHE_POLICY_BOUNDARY_STATES.get() or "").strip()
+        or envs.SGLANG_CACHE_POLICY_MID_STATES.get()
     )
+
+
+# S2 boundary kinds (w23 names): c = cut a final extend at its branch point so
+# the prompt end is published and inserted too; m = the newest message's
+# start; h = the end of the system part (shared harness); p = keep S2/S4
+# states out of the per-path state cap.
+BOUNDARY_KINDS = ("c", "m", "h", "p")
+
+
+def parse_boundary_kinds(raw: Optional[str]) -> frozenset:
+    """SGLANG_CACHE_POLICY_BOUNDARY_STATES: a comma list of BOUNDARY_KINDS;
+    empty = none."""
+    kinds = frozenset(k.strip() for k in (raw or "").split(",") if k.strip())
+    unknown = sorted(kinds - set(BOUNDARY_KINDS))
+    if unknown:
+        raise ValueError(
+            f"SGLANG_CACHE_POLICY_BOUNDARY_STATES: unknown kinds {unknown}; "
+            f"use a comma list of {','.join(BOUNDARY_KINDS)}"
+        )
+    return kinds
+
+
+def parse_role_tokens(raw: Optional[str]) -> Optional[tuple[int, ...]]:
+    """SGLANG_CACHE_POLICY_ROLE_TOKENS: comma-separated token ids, the first
+    being the user role token (the end of the system part), the rest the other
+    message-start tokens; empty = None (resolve the GLM set from the
+    tokenizer)."""
+    raw = (raw or "").strip()
+    if not raw:
+        return None
+    ids = tuple(int(x) for x in raw.split(",") if x.strip())
+    if not ids or any(i < 0 for i in ids):
+        raise ValueError(f"SGLANG_CACHE_POLICY_ROLE_TOKENS={raw!r}: need token ids")
+    return ids
+
+
+def glm_role_tokens() -> tuple[int, ...]:
+    """The GLM chat template's ``<|user|>`` and ``<|observation|>`` ids from the
+    model's tokenizer.json (the observer's lookup); () when unavailable."""
+    from sglang.srt.mem_cache.cache_observer import get_cache_observer
+
+    sp = get_cache_observer().special_ids()
+    if "<|user|>" not in sp:
+        return ()
+    return tuple(sp[t] for t in ("<|user|>", "<|observation|>") if t in sp)
+
+
+def structural_boundaries(
+    token_ids,
+    role_ids: tuple[int, ...],
+    grid: int,
+    kinds,
+    mid_interval: int = 0,
+) -> tuple[tuple[int, str], ...]:
+    """The prompt's static S2/S4 positions, a pure function of its token ids
+    and the params (so every rank computes the same), as sorted (position,
+    kind) pairs strictly inside the prompt, each floored onto the checkpoint
+    grid: "h" the system part's end (the first ``role_ids[0]``), "m" the
+    newest message's start (the last of ``role_ids``), "s" every multiple of
+    ``mid_interval`` (S4; 0 = none). A position named twice keeps the first
+    kind in h, m, s order."""
+    n = len(token_ids)
+    if n == 0 or grid <= 0:
+        return ()
+    found: dict[int, str] = {}
+    if role_ids and ("h" in kinds or "m" in kinds):
+        if hasattr(token_ids, "itemsize") and not isinstance(token_ids, list):
+            arr = np.frombuffer(token_ids, dtype=np.int64)
+        else:
+            arr = np.asarray(token_ids, dtype=np.int64)
+        if "h" in kinds:
+            first = np.flatnonzero(arr == role_ids[0])
+            if len(first):
+                found.setdefault(int(first[0]) // grid * grid, "h")
+        if "m" in kinds:
+            starts = np.flatnonzero(np.isin(arr, role_ids))
+            if len(starts):
+                found.setdefault(int(starts[-1]) // grid * grid, "m")
+    if mid_interval > 0:
+        step = max(mid_interval // grid * grid, grid)
+        for b in range(step, n, step):
+            found.setdefault(b, "s")
+    return tuple(sorted((b, k) for b, k in found.items() if 0 < b < n))
 
 
 def stamp_cache_ts(recv_reqs) -> None:
@@ -278,11 +375,30 @@ class CachePolicyRuntime:
         dryrun_on: bool,
         raw_params: Optional[str],
         state_pin: bool = False,
+        boundary_kinds=(),
+        boundary_truncate: bool = True,
+        role_tokens: Optional[tuple[int, ...]] = None,
+        mid_states: bool = False,
+        extra_states_l3: bool = False,
     ):
+        kinds = frozenset(boundary_kinds)
         # A rule needs the statistics, so it turns them on.
-        stats_on = stats_on or state_pin
+        stats_on = stats_on or state_pin or bool(kinds) or mid_states
         self.stats_on = stats_on
         self.state_pin = state_pin
+        self.boundary_kinds = kinds
+        self.mid_states = mid_states
+        # Positions S2/S4 add (h, m, s), and whether any S2/S4 work runs.
+        self.boundary_states = bool(kinds & {"c", "m", "h"}) or mid_states
+        self.boundary_truncate = self.boundary_states and boundary_truncate
+        # Whether the extra states (m, h, S4) are also written to L3.
+        self.extra_states_l3 = extra_states_l3
+        # None: the GLM set, resolved from the tokenizer at attach.
+        self.role_tokens = role_tokens
+        self.s2_grid = 1
+        self.s2_chunk = 1
+        self._s4_tokens = 0.0
+        self._s4_clock: Optional[float] = None
         self._last_pin_clock: Optional[float] = None
         self.last_pins: Optional[tuple] = None
         self.dryrun_on = dryrun_on and stats_on
@@ -311,8 +427,21 @@ class CachePolicyRuntime:
         and the request stream: the parameters and the rule switches."""
         return {
             "params": dataclasses.asdict(self.params),
-            "rules": {"state_pin": self.state_pin},
+            "rules": {
+                "state_pin": self.state_pin,
+                "boundary_kinds": sorted(self.boundary_kinds),
+                "boundary_truncate": self.boundary_truncate,
+                "mid_states": self.mid_states,
+                "extra_states_l3": self.extra_states_l3,
+                "role_tokens": list(self.role_tokens or ()),
+                "s2_grid": self.s2_grid,
+                "s2_chunk": self.s2_chunk,
+            },
         }
+
+    @property
+    def s2_truncate_on(self) -> bool:
+        return self.enabled and self.boundary_truncate
 
     def decision_digest(self) -> str:
         blob = json.dumps(self.decision_config(), sort_keys=True, separators=(",", ":"))
@@ -352,13 +481,16 @@ class CachePolicyRuntime:
             return False
         self.tree_core = tree_core
         self.page_size = max(1, int(getattr(tree_cache, "page_size", 1) or 1))
-        # Before any decision: every rank must hold the same config.
+        if self.boundary_states:
+            self._setup_boundaries(tree_cache)
+        # Before any decision: every rank must hold the same config (the
+        # resolved role tokens and checkpoint grid included).
         agree_across_ranks(self.decision_digest(), cpu_group)
-        if self.state_pin:
+        if self.state_pin or "p" in self.boundary_kinds:
             try:
                 tree_core.set_policy_rules(
-                    True,
-                    False,
+                    self.state_pin,
+                    "p" in self.boundary_kinds,
                     p.x_s,
                     p.y_on,
                     p.y_off,
@@ -370,11 +502,12 @@ class CachePolicyRuntime:
             except (AttributeError, NotImplementedError) as e:
                 # Every rank loads the same module, so every rank lands here.
                 logger.warning(
-                    "SGLANG_CACHE_POLICY_STATE_PIN=1 but the tree core lacks the "
-                    "stage-2 rules (%s); S1 off. Overlay the matching TreeCore module.",
+                    "A stage-2 rule is on but the tree core lacks the rules (%s); "
+                    "S1 and S2 off. Overlay the matching TreeCore module.",
                     e,
                 )
                 self.state_pin = False
+                self.boundary_kinds = self.boundary_kinds - {"p"}
         self.enabled = True
         obs.summary_hooks.append(self.summary_blocks)
         logger.info(
@@ -481,6 +614,213 @@ class CachePolicyRuntime:
     def _record_release(self, node_id, tail):
         return self.tree_core.record_policy_release(node_id, tail)
 
+    def _setup_boundaries(self, tree_cache) -> None:
+        """S2/S4 inputs: the role tokens (h, m), the cache's checkpoint grid (a
+        position must land where the tree can name a state) and the state
+        chunk (where a kernel snapshot exists)."""
+        from sglang.srt.mem_cache.unified_cache.component_type import ComponentType
+
+        components = getattr(tree_cache, "components", None) or {}
+        mamba = components.get(ComponentType.MAMBA)
+        if mamba is None:
+            logger.warning("A boundary or mid-state rule is on but the tree has no Mamba state; off")
+            self.boundary_kinds = frozenset()
+            self.mid_states = self.boundary_states = self.boundary_truncate = False
+            return
+        self.s2_grid = int(mamba.mamba_checkpoint_grid)
+        self.s2_chunk = int(mamba.mamba_cache_chunk_size)
+        if self.boundary_kinds & {"m", "h"}:
+            if self.role_tokens is None:
+                self.role_tokens = glm_role_tokens()
+            if not self.role_tokens:
+                logger.warning("Boundary kinds m/h need role tokens; none resolved; m and h off")
+                self.boundary_kinds = self.boundary_kinds - {"m", "h"}
+                self.boundary_states = bool(self.boundary_kinds & {"c"}) or self.mid_states
+                self.boundary_truncate = self.boundary_truncate and self.boundary_states
+
+    # ---- S2/S4: boundary and mid states (every rank, same order) ----
+
+    def s2_boundaries(self, req) -> tuple[tuple[int, str], ...]:
+        """The request's static positions (h, m, S4) as sorted (position,
+        kind), computed once from its prompt and cached on it; () when off."""
+        if not self.enabled or not self.boundary_states:
+            return ()
+        bounds = getattr(req, "policy_bounds", None)
+        if bounds is None:
+            t0 = time.perf_counter_ns()
+            bounds = self._boundaries_of(req.rid, req.origin_input_ids)
+            self.ns["s2_scan"] += time.perf_counter_ns() - t0
+            req.policy_bounds = bounds
+        return bounds
+
+    @rank_consensus(same_params=["rid"], same_results=True)
+    def _boundaries_of(self, rid, token_ids) -> tuple[tuple[int, str], ...]:
+        return structural_boundaries(
+            token_ids,
+            self.role_tokens or (),
+            self.s2_grid,
+            self.boundary_kinds,
+            self.params.s4_interval if self.mid_states else 0,
+        )
+
+    def _s4_budget_left(self) -> bool:
+        """Whether the S4 bucket holds a state; refilled on the cache clock
+        (rank-identical), spent when an S4 state is published."""
+        p = self.params
+        if self._s4_clock is None:
+            self._s4_clock, self._s4_tokens = self.clock, p.s4_burst
+        elif self.clock > self._s4_clock:
+            self._s4_tokens = min(
+                p.s4_burst, self._s4_tokens + (self.clock - self._s4_clock) * p.s4_states_per_s
+            )
+            self._s4_clock = self.clock
+        return self._s4_tokens >= 1.0
+
+    def _candidates(self, req, lo: int, hi: int) -> list[tuple[int, str]]:
+        """Positions strictly inside (lo, hi): the static ones (S4 only while
+        its budget lasts or already picked for this request) and, for kind c,
+        the request's branch point."""
+        picked = getattr(req, "policy_picked", None) or ()
+        out = []
+        s4_ok = None
+        for b, kind in self.s2_boundaries(req):
+            if not lo < b < hi:
+                continue
+            if kind == "s" and b not in picked:
+                if s4_ok is None:
+                    s4_ok = self._s4_budget_left()
+                if not s4_ok:
+                    self.counters["s4_skipped_budget"] += 1
+                    continue
+            out.append((b, kind))
+        if "c" in self.boundary_kinds:
+            branch = getattr(req, "mamba_branching_seqlen", None)
+            if branch is not None and lo < branch < hi:
+                out.append((branch, "c"))
+                out.sort()
+        return out
+
+    def _pick(self, req, b: int, kind: str) -> None:
+        picked = getattr(req, "policy_picked", None)
+        if picked is None:
+            picked = req.policy_picked = {}
+        picked[b] = kind
+
+    def boundary_in_extend(
+        self, req, prefix_len: int, track_seqlen: int, chunk: int
+    ) -> Optional[int]:
+        """The position an extend over (prefix_len, track_seqlen) tracks
+        instead of its own checkpoint: the deepest static position inside it
+        on the state-chunk grid past the prefix (as `branch_checkpoint`
+        requires). None when its own checkpoint is itself a position (it is
+        published as is) or nothing qualifies."""
+        if not self.enabled or not self.boundary_states:
+            return None
+        cands = [
+            (b, k)
+            for b, k in self._candidates(req, prefix_len, track_seqlen)
+            if k != "c" and (b - prefix_len) % chunk == 0
+        ]
+        if not cands:
+            return None
+        b, kind = cands[-1]
+        self._pick(req, b, kind)
+        self.counters[f"s2_tracked_{kind}"] += 1
+        return b
+
+    def is_boundary(self, req, checkpoint_len: int) -> bool:
+        """Whether a running request's checkpoint at ``checkpoint_len`` is an
+        S2/S4 state to publish (never deferred)."""
+        if not self.enabled or not self.boundary_states:
+            return False
+        picked = getattr(req, "policy_picked", None)
+        if picked and checkpoint_len in picked:
+            return True
+        for b, kind in self.s2_boundaries(req):
+            if b == checkpoint_len:
+                if kind == "s" and not self._s4_budget_left():
+                    return False
+                self._pick(req, b, kind)
+                return True
+        return False
+
+    def truncate_extend(
+        self, req, prefix_len: int, extend_len: int, aligns, busy: bool
+    ) -> Optional[int]:
+        """Voluntary truncation: the extend length that ends this final
+        extend at its first position (c, m, h or S4), or None. Refused
+        (counted once per request and reason) when another chunked request
+        exists or was made in this pass (only one unfinished chunked request
+        can be tracked) or when the cut would leave the grids."""
+        if not self.boundary_truncate:
+            return None
+        cands = self._candidates(req, prefix_len, prefix_len + extend_len)
+        if not cands:
+            return None
+        b, kind = cands[0]
+        cut = b - prefix_len
+        reason = None
+        if busy:
+            reason = "s2_skipped_chunk_busy"
+        elif cut % self.s2_grid or any(a and cut % a for a in aligns):
+            reason = "s2_skipped_unaligned"
+        if reason is not None:
+            key = f"{reason}_{kind}"
+            if getattr(req, "policy_s2_skip", None) != key:
+                req.policy_s2_skip = key
+                self.counters[key] += 1
+            return None
+        self._pick(req, b, kind)
+        req.policy_cut_kind = kind
+        return cut
+
+    def count(self, name: str, n: int = 1) -> None:
+        if self.enabled:
+            self.counters[name] += n
+
+    def on_truncated(self, req) -> None:
+        """The adder committed a cut made by `truncate_extend`."""
+        self.counters[f"s2_truncations_{getattr(req, 'policy_cut_kind', '?')}"] += 1
+
+    def on_checkpoint_insert(
+        self, req, tree_cache, node_id, cache_len: int, existed: bool
+    ) -> None:
+        """After a running request's checkpoint insert at a picked position:
+        count it; an extra state (m, h, S4) is marked on its node (class 3:
+        kept out of L3 unless SGLANG_CACHE_POLICY_EXTRA_STATES_L3=1, and out
+        of the path cap with kind p); an S4 state spends its budget."""
+        if not self.enabled or not self.boundary_states:
+            return
+        picked = getattr(req, "policy_picked", None)
+        kind = picked.get(cache_len) if picked else None
+        if kind is None:
+            return
+        if existed:
+            self.counters[f"s2_skipped_exists_{kind}"] += 1
+            return
+        self.counters[f"s2_published_{kind}"] += 1
+        if kind == "s":
+            self._s4_budget_left()
+            self._s4_tokens -= 1.0
+        if kind != "c":
+            self._mark_boundary(node_id)
+
+    @rank_consensus(same_params=True, same_results=True)
+    def _mark_boundary(self, node_id) -> bool:
+        return self.tree_core.policy_mark_boundary(node_id)
+
+    def skip_l3_state(self, tree_core, node_id) -> bool:
+        """Whether the L3 write of ``node_id`` leaves out its Mamba state: an
+        extra state (m, h, S4) while SGLANG_CACHE_POLICY_EXTRA_STATES_L3=0.
+        Its KV is written as before."""
+        if not self.enabled or not self.boundary_states or self.extra_states_l3:
+            return False
+        flags = tree_core.policy_pin_flags(node_id)
+        if flags is not None and flags & 2:  # PIN_BOUNDARY
+            self.counters["l3_state_skipped"] += 1
+            return True
+        return False
+
     # ---- stage-2 rules (scheduler loop, every rank, same step) ----
 
     def tick(self, tree_cache) -> None:
@@ -520,7 +860,7 @@ class CachePolicyRuntime:
         return self.tree_core.policy_recompute_state_pins()
 
     def rules_block(self) -> Optional[dict[str, Any]]:
-        if not self.state_pin:
+        if not self.state_pin and not self.boundary_states and not self.boundary_kinds:
             return None
         from sglang.srt.mem_cache.unified_cache.cache_policy_stats import (
             RULE_COUNTER_FIELDS,
@@ -701,6 +1041,13 @@ def get_cache_policy() -> CachePolicyRuntime:
             bool(envs.SGLANG_CACHE_POLICY_DRYRUN.get()),
             envs.SGLANG_CACHE_POLICY.get(),
             state_pin=bool(envs.SGLANG_CACHE_POLICY_STATE_PIN.get()),
+            boundary_kinds=parse_boundary_kinds(
+                envs.SGLANG_CACHE_POLICY_BOUNDARY_STATES.get()
+            ),
+            boundary_truncate=bool(envs.SGLANG_CACHE_POLICY_BOUNDARY_TRUNCATE.get()),
+            role_tokens=parse_role_tokens(envs.SGLANG_CACHE_POLICY_ROLE_TOKENS.get()),
+            mid_states=bool(envs.SGLANG_CACHE_POLICY_MID_STATES.get()),
+            extra_states_l3=bool(envs.SGLANG_CACHE_POLICY_EXTRA_STATES_L3.get()),
         )
     return _RUNTIME
 
