@@ -4,12 +4,25 @@
 from __future__ import annotations
 
 import logging
-from typing import Any
+from typing import Any, Optional
 
 from sglang.srt.arg_groups.model_override_base import resolving_view, use_mla_backend
 from sglang.srt.arg_groups.overrides import declare_resolution
 
 logger = logging.getLogger(__name__)
+
+
+def _model_uses_mla(server_args: Any) -> Optional[bool]:
+    """Whether the model uses MLA attention, or None for an instance
+    connector (no hf_config to read)."""
+    from sglang.srt.connector import ConnectorType
+    from sglang.srt.utils.common import parse_connector_type
+
+    if parse_connector_type(resolving_view(server_args).model_path) == (
+        ConnectorType.INSTANCE
+    ):
+        return None
+    return use_mla_backend(server_args)
 
 
 def handle_hicache(server_args: Any):
@@ -28,7 +41,9 @@ def handle_hicache(server_args: Any):
         parse_linker_load_options,
     )
 
-    validate_shared_host_kv_server_args(cfg)
+    validate_shared_host_kv_server_args(
+        cfg, is_mla_model=lambda: _model_uses_mla(server_args)
+    )
 
     config = cfg.unified_cache_external_linker_config
     _, _, backend_config = parse_linker_load_options(config)

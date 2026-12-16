@@ -1614,6 +1614,9 @@ class TestBudgetAndConditions(unittest.TestCase):
             enable_unified_cache_external_linker=False,
             pp_size=1,
             tp_size=4,
+            nnodes=1,
+            dcp_size=1,
+            attn_cp_size=1,
             attn_dp_size=1,
             hicache_write_policy="write_through",
             enable_kv_cache_sharding=False,
@@ -1634,6 +1637,9 @@ class TestBudgetAndConditions(unittest.TestCase):
             for field, value, needle in (
                 ("pp_size", 2, "--pp-size"),
                 ("tp_size", 1, "--tp-size"),
+                ("nnodes", 2, "--nnodes is 2; the TP ranks must share one host"),
+                ("dcp_size", 2, "--dcp-size is 2"),
+                ("attn_cp_size", 2, "--attn-cp-size is 2"),
                 ("attn_dp_size", 2, "--attn-dp-size is 2; attention DP"),
                 ("hicache_write_policy", "write_back", "write-policy"),
                 ("enable_hierarchical_cache", False, "hierarchical"),
@@ -1656,6 +1662,15 @@ class TestBudgetAndConditions(unittest.TestCase):
             with envs.SGLANG_HUGEPAGE_SIZE.override("2MB"):
                 with self.assertRaisesRegex(ValueError, "HUGEPAGE"):
                     shk.validate_shared_host_kv_server_args(good)
+            # The model's attention, when the config is known at this point.
+            for is_mla in (True, None):
+                shk.validate_shared_host_kv_server_args(
+                    good, is_mla_model=lambda: is_mla
+                )
+            with self.assertRaisesRegex(ValueError, "does not use MLA attention"):
+                shk.validate_shared_host_kv_server_args(
+                    good, is_mla_model=lambda: False
+                )
             for backend in (None, "file"):
                 shk.validate_shared_host_kv_server_args(
                     SimpleNamespace(
@@ -1723,7 +1738,11 @@ class TestBudgetAndConditions(unittest.TestCase):
         group = SimpleNamespace(
             anchor_entry=SimpleNamespace(host_pool=pool), entry_map={}
         )
-        with self.assertRaisesRegex(ValueError, "no rank-replicated MLA KV host pool"):
+        with self.assertRaisesRegex(
+            ValueError,
+            "this HiCache stack type does not wire the shared host buffer .*"
+            "anchor host pool: MLATokenToKVPoolHost",
+        ):
             shk.attach_shared_host_kv(group, SimpleNamespace())
 
     def test_interleave_policy_is_applied_to_the_given_nodes_only(self):
@@ -2119,9 +2138,33 @@ class TestPlacementAcrossRanks(unittest.TestCase):
         self._expect_split(values)
 
 
-# A real config.json, so resolution runs past the dummy-model early return and
-# reaches handle_hicache (test/registered/unit/server_args/test_attn_dp_size.py).
-_MINI_CONFIG = {
+# Real config.json files, so resolution runs past the dummy-model early return
+# and reaches handle_hicache (test/registered/unit/server_args/test_attn_dp_size.py,
+# test_resolution_is_reproducible.py): an MLA model, and one that is not.
+_MLA_MINI_CONFIG = {
+    "architectures": ["DeepseekV3ForCausalLM"],
+    "model_type": "deepseek_v3",
+    "hidden_size": 16,
+    "intermediate_size": 32,
+    "moe_intermediate_size": 32,
+    "num_attention_heads": 8,
+    "num_key_value_heads": 8,
+    "num_hidden_layers": 2,
+    "n_routed_experts": 8,
+    "n_shared_experts": 1,
+    "num_experts_per_tok": 2,
+    "first_k_dense_replace": 1,
+    "vocab_size": 128,
+    "max_position_embeddings": 2048,
+    "kv_lora_rank": 8,
+    "q_lora_rank": 8,
+    "qk_nope_head_dim": 8,
+    "qk_rope_head_dim": 8,
+    "v_head_dim": 8,
+    "topk_method": "greedy",
+    "scoring_func": "softmax",
+}
+_MHA_MINI_CONFIG = {
     "architectures": ["LlamaForCausalLM"],
     "model_type": "llama",
     "hidden_size": 16,
@@ -2144,16 +2187,19 @@ class TestServerArgResolution(unittest.TestCase):
         import shutil
         import tempfile
 
-        self.path = tempfile.mkdtemp(prefix="shared_host_kv_args_")
-        self.addCleanup(shutil.rmtree, self.path, ignore_errors=True)
-        with open(os.path.join(self.path, "config.json"), "w") as handle:
-            json.dump(_MINI_CONFIG, handle)
+        self.paths = {}
+        for name, config in (("mla", _MLA_MINI_CONFIG), ("mha", _MHA_MINI_CONFIG)):
+            path = tempfile.mkdtemp(prefix=f"shared_host_kv_args_{name}_")
+            self.addCleanup(shutil.rmtree, path, ignore_errors=True)
+            with open(os.path.join(path, "config.json"), "w") as handle:
+                json.dump(config, handle)
+            self.paths[name] = path
 
-    def resolve(self, flag, **fields):
+    def resolve(self, flag, model="mla", **fields):
         from sglang.srt.server_args import ServerArgs
 
         server_args = ServerArgs(
-            model_path=self.path,
+            model_path=self.paths[model],
             device="cuda",
             random_seed=42,
             tp_size=4,
@@ -2182,6 +2228,15 @@ class TestServerArgResolution(unittest.TestCase):
         with self.assertRaisesRegex(ValueError, "--attn-dp-size is 2; attention DP"):
             self.resolve(True, hicache_ratio=3.0, attn_dp_size=2)
         self.resolve(False, hicache_ratio=3.0, attn_dp_size=2)
+
+    def test_non_mla_model_and_multi_node_are_refused(self):
+        with self.assertRaisesRegex(ValueError, "does not use MLA attention"):
+            self.resolve(True, model="mha", hicache_ratio=3.0)
+        with self.assertRaisesRegex(ValueError, "--nnodes is 2"):
+            self.resolve(True, hicache_ratio=3.0, nnodes=2)
+        # The flag off resolves both as before.
+        self.resolve(False, model="mha", hicache_ratio=3.0)
+        self.resolve(False, hicache_ratio=3.0, nnodes=2)
 
 
 if __name__ == "__main__":

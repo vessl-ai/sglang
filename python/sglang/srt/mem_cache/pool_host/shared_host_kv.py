@@ -69,7 +69,7 @@ import os
 import platform
 import time
 from dataclasses import dataclass
-from typing import Any, Optional, Sequence
+from typing import Any, Callable, Optional, Sequence
 
 import numpy as np
 import torch
@@ -223,18 +223,26 @@ def sharing_group() -> SharingGroup:
 # ---------------------------------------------------------------------------
 
 
-def validate_shared_host_kv_server_args(cfg: Any) -> None:
+def validate_shared_host_kv_server_args(
+    cfg: Any, is_mla_model: Optional[Callable[[], Optional[bool]]] = None
+) -> None:
     """Refuse to start when the flag is on and a static condition fails.
 
-    The conditions that need the built device pools (MLA KV, no DCP, no
-    layer or page sharding, attention-TP width) are checked again when the
-    host pools are built (``check_shared_host_kv_pool``).
+    ``is_mla_model`` says whether the model uses MLA attention (None when the
+    model config is not available at argument resolution). The pool-level
+    conditions (MLA KV, no DCP or attention CP, no layer or page sharding,
+    attention-TP width) are checked again when the host pools are built
+    (``check_shared_host_kv_pool``).
     """
     if not shared_host_kv_enabled():
         return
     problems = []
     if not cfg.enable_hierarchical_cache:
         problems.append("--enable-hierarchical-cache is not set")
+    if is_mla_model is not None and is_mla_model() is False:
+        problems.append(
+            "the model does not use MLA attention (its KV is not rank-replicated)"
+        )
     if getattr(cfg, "disaggregation_mode", None) == "decode":
         problems.append(
             "--disaggregation-mode is 'decode'; the flag is for the prefill server only"
@@ -252,6 +260,12 @@ def validate_shared_host_kv_server_args(cfg: Any) -> None:
         problems.append(f"--pp-size is {cfg.pp_size}, not 1")
     if cfg.tp_size <= 1:
         problems.append(f"--tp-size is {cfg.tp_size}; sharing needs TP > 1")
+    if cfg.nnodes > 1:
+        problems.append(f"--nnodes is {cfg.nnodes}; the TP ranks must share one host")
+    if cfg.dcp_size > 1:
+        problems.append(f"--dcp-size is {cfg.dcp_size}, not 1")
+    if cfg.attn_cp_size > 1:
+        problems.append(f"--attn-cp-size is {cfg.attn_cp_size}, not 1")
     if cfg.attn_dp_size > 1:
         problems.append(
             f"--attn-dp-size is {cfg.attn_dp_size}; attention DP is not supported "
@@ -1270,9 +1284,11 @@ def attach_shared_host_kv(host_pool_group: Any, cache_controller: Any) -> None:
     anchor = host_pool_group.anchor_entry.host_pool
     if not is_shared_host_pool(anchor):
         raise ValueError(
-            f"{SHARED_HOST_KV_ENV}=1, but this model's HiCache stack has no "
-            f"rank-replicated MLA KV host pool to share (anchor host pool: "
-            f"{type(anchor).__name__}). Unset {SHARED_HOST_KV_ENV}."
+            f"{SHARED_HOST_KV_ENV}=1, but this HiCache stack type does not wire "
+            "the shared host buffer (only the KV stack and the hybrid Mamba "
+            "stack, with an MLA KV pool and an optional DSA index-K pool, do; "
+            f"anchor host pool: {type(anchor).__name__}). "
+            f"Unset {SHARED_HOST_KV_ENV}."
         )
     shared_pools = [
         entry.host_pool
