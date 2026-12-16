@@ -46,8 +46,9 @@ ranks as threads of one process with a recorded MIN collective, and check:
 - ranks with different IO settings (a serial and a stepped rank among
   them) fail at the sync thread's first collective, the settings agreement,
   before any other collective, instead of pairing different collectives;
-  the agreement waits for the first operation, so a stop with no work
-  enters no collective (also when the peers' threads never started);
+  the agreement waits for the first operation (also one without pages,
+  which gives the serial mode only a completion ack), so a stop with no
+  work enters no collective (also when the peers' threads never started);
   ranks that dispatch differently all the same fail at the same step instead
   of waiting forever,
 - IO concurrency above 1 or the state overlap (also at concurrency 1)
@@ -444,8 +445,8 @@ class TestDefaultIsSerial(_Store):
                 expected.append((f"r{i}", done * PS, None, None))
             expected.append((f"r{i}", None, None, True))
         self.assertEqual(_summary(acks), expected)
-        # The settings agreement just before the first ack's MIN, then one MIN
-        # per progress ack, as before.
+        # The settings agreement before the first ack, then one MIN per
+        # progress ack, as before.
         self.assertEqual(group.calls[0][0], [1, 0, 0, -1, 0, 0])
         self.assertEqual(
             len(group.calls[0]), 1 + sum(a[1] is not None for a in expected)
@@ -2167,6 +2168,54 @@ class TestKnobAgreement(unittest.TestCase):
                     self.assertIn(name, failure)
                     self.assertEqual(len(group.calls[rank]), 1)
                     self.assertTrue(cc.ack_prefetch_queue.empty())
+
+    def test_first_operation_without_pages_still_meets_the_agreement(self):
+        """A serial rank (1) and a stepped one (4) whose first operation has
+        no pages and no sidecar pools (a PP ticket miss: no hash values,
+        terminated): the serial IO worker gives it only a completion ack,
+        which issues no collective. Both sync threads still raise the
+        settings mismatch, with exactly one collective each, instead of the
+        stepped rank waiting in the agreement for the serial one."""
+        group = _MinGroup(2)
+        ccs = []
+        for rank, concurrency in enumerate((1, 4)):
+            cc = _controller(
+                rank, group, SimpleNamespace(supports_concurrent_reads=True)
+            )
+            with _env(concurrency):
+                cc._read_prefetch_io_knobs()
+            op = PrefetchOperation("miss", list(range(PS)))
+            op.hash_value = []
+            op.host_indices = torch.empty(0, dtype=torch.int64)
+            op.mark_terminate()
+            cc.prefetch_buffer.put(op)
+            ccs.append(cc)
+        serial = ccs[0]
+        self.assertFalse(serial._prefetch_io_stepped())
+        self.assertTrue(ccs[1]._prefetch_io_stepped())
+        serial.prefetch_io_aux_thread = serial._start_storage_worker(
+            "hicache-prefetch-io", serial.prefetch_io_aux_func
+        )
+        with self.assertLogs(cache_controller.logger, level="ERROR"):
+            for cc in ccs:
+                cc.prefetch_sync_thread = cc._start_storage_worker(
+                    "hicache-prefetch-sync", cc.prefetch_sync_thread_func
+                )
+            for cc in ccs:
+                cc.prefetch_sync_thread.join(timeout=30)
+                self.assertFalse(cc.prefetch_sync_thread.is_alive())
+        serial.storage_stop_event.set()
+        serial.prefetch_io_aux_thread.join(timeout=30)
+        self.assertFalse(serial.prefetch_io_aux_thread.is_alive())
+        for rank, cc in enumerate(ccs):
+            self.assertEqual(
+                list(cc._storage_worker_failures), ["hicache-prefetch-sync"]
+            )
+            failure = cc._storage_worker_failures["hicache-prefetch-sync"]
+            self.assertIn("settings differ across ranks", failure)
+            self.assertIn("SGLANG_HICACHE_PREFETCH_IO_CONCURRENCY", failure)
+            self.assertEqual(len(group.calls[rank]), 1)
+            self.assertTrue(cc.ack_prefetch_queue.empty())
 
     def test_same_settings_pass_the_agreement(self):
         group = _MinGroup(2)

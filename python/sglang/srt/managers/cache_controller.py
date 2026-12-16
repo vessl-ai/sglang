@@ -2031,19 +2031,26 @@ class HiCacheController:
                 ack = self.prefetch_sync_queue.get(block=True, timeout=1)
                 if ack is None:
                     continue
+                # Before any ack, not only one that reduces: an operation with
+                # no pages and no sidecar pools gives only a completion ack,
+                # and the stepped mode steps for it.
+                self._ensure_prefetch_io_knobs_agreed()
                 self._reduce_prefetch_ack(ack)
                 self._publish_prefetch_ack(ack)
             except Empty:
                 continue
 
     def _ensure_prefetch_io_knobs_agreed(self) -> None:
-        """Agree the settings once per run of the sync thread, just before its
-        first collective on prefetch_completion_sync_groups in either mode
-        (the serial path's first ack reduce, the stepped loop's first step).
-        Both modes get there only for an operation that every rank receives,
-        and every rank gets to its own first collective for it, so the
-        agreement is the first collective on the groups on every rank. A stop
-        with no work enters no collective."""
+        """Agree the settings once per run of the sync thread, before it
+        handles its first operation: in the serial mode before its first ack of
+        any kind, in the stepped mode before its first step. Every operation
+        reaches every rank and gives at least its completion ack on each, and
+        the serial IO handles operations in arrival order, so on every rank the
+        first ack belongs to the first operation, the one the stepped mode
+        first steps for. So every rank enters the agreement for the same
+        operation, before any other collective on
+        prefetch_completion_sync_groups. A stop with no work enters no
+        collective."""
         if not self._prefetch_io_knobs_agreed:
             self._agree_prefetch_io_knobs()
             self._prefetch_io_knobs_agreed = True
@@ -2387,7 +2394,6 @@ class HiCacheController:
     def _reduce_prefetch_ack(self, ack: PrefetchAck) -> None:
         """Synchronize all ranks to agree on a PrefetchAck."""
         if ack.completed_tokens is not None:
-            self._ensure_prefetch_io_knobs_agreed()
             # Determine the minimal successful prefix of tokens.
             completed_tokens_tensor = torch.tensor(
                 ack.completed_tokens, dtype=torch.int
