@@ -707,7 +707,7 @@ class HiCacheController:
         """
         if self.enable_storage:
             raise RuntimeError("Storage backend already attached.")
-        check_shared_host_kv_storage_backend(self, storage_backend)
+        check_shared_host_kv_storage_backend(storage_backend)
         key_scheme = get_memory().hicache_storage_key_scheme
         if key_scheme != "unified" and self.storage_host_pool.layout == "page_unified":
             raise ValueError(

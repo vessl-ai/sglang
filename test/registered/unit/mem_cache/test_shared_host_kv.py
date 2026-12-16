@@ -470,8 +470,19 @@ def _t_real_pools(rank, world, group):
         seen.append((type(allocator).__name__, tuple(result)))
         return result
 
+    budget = []
+    real_budget_check = shk.owner_budget_check
+
+    def recording_budget_check(nbytes):
+        available = real_budget_check(nbytes)
+        budget.append((nbytes, available))
+        return available
+
     with (
         mock.patch.object(common, "_cuda_host_register") as register,
+        mock.patch.object(
+            shk, "owner_budget_check", side_effect=recording_budget_check
+        ),
         mock.patch(
             "sglang.srt.mem_cache.host_memory.available_host_memory_bytes",
             side_effect=available,
@@ -493,8 +504,10 @@ def _t_real_pools(rank, world, group):
         fake_avail["bytes"] = base.HICACHE_HOST_MEMORY_RESERVE_BYTES + 2 * kv_bytes
         kv = _real_mla_pool(allocator_type=shk.SHARED_HOST_KV_ALLOCATOR, tokens=tokens)
         assert shk.is_shared_host_pool(kv)
+        kv_budget = list(budget)
         index = _real_indexer_pool(kv, allocator_type=shk.SHARED_HOST_KV_ALLOCATOR)
         assert shk.is_shared_host_pool(index)
+        index_budget = budget[len(kv_budget) :]
         # A per-rank pool of the same size is still held to the rank share.
         private_refused = False
         try:
@@ -529,8 +542,8 @@ def _t_real_pools(rank, world, group):
         "private_refused": private_refused,
         "registered": registered,
         "kv_bytes": kv_bytes,
-        "kv_budget": kv.allocator.budget_checks,
-        "index_budget": index.allocator.budget_checks,
+        "kv_budget": kv_budget,
+        "index_budget": index_budget,
         "alloc_logs": [
             line for line in kv_logs.lines + index_logs.lines if "Allocating" in line
         ],
@@ -1735,17 +1748,29 @@ class TestBudgetAndConditions(unittest.TestCase):
         )
         allocator = object.__new__(shk.SharedHostKVTensorAllocator)
         allocator.group = _FakeGroup(0)
-        allocator.budget_checks = []
         page_tables = shk.shared_page_table_bytes(64 * GiB, WORLD)
         avail = base.HICACHE_HOST_MEMORY_RESERVE_BYTES + 64 * GiB + page_tables
-        with mock.patch(
-            "sglang.srt.mem_cache.host_memory.available_host_memory_bytes",
-            return_value=avail,
+        charges = []
+        real_budget_check = shk.owner_budget_check
+
+        def recording_budget_check(nbytes):
+            available = real_budget_check(nbytes)
+            charges.append((nbytes, available))
+            return available
+
+        with (
+            mock.patch(
+                "sglang.srt.mem_cache.host_memory.available_host_memory_bytes",
+                return_value=avail,
+            ),
+            mock.patch.object(
+                shk, "owner_budget_check", side_effect=recording_budget_check
+            ),
         ):
             allocator._budget_check(64 * GiB)
+            # Exactly the buffer and its page tables fit.
             self.assertEqual(
-                allocator.budget_checks,
-                [(64 * GiB + page_tables, 64 * GiB + page_tables)],
+                charges, [(64 * GiB + page_tables, 64 * GiB + page_tables)]
             )
             with self.assertRaisesRegex(
                 shk.SharedHostKVError, "Not enough host memory"
@@ -1983,18 +2008,17 @@ class TestBudgetAndConditions(unittest.TestCase):
                         cc.attach_storage_backend(storage_backend=backend)
                     # The admin API attaches here too: no CLI argument names.
                     self.assertNotIn("--hicache-storage-backend", str(caught.exception))
-        # Flag off, but the controller carries shared state (run-time attach).
-        cc.shared_host_kv = _local_state(writer=True)
-        with self.assertRaisesRegex(
-            ValueError, "SGLANG_HICACHE_SHARED_HOST_KV=1 cannot attach"
-        ):
-            cc.attach_storage_backend(storage_backend="hf3fs")
-        shk.check_shared_host_kv_storage_backend(cc, "file")  # allowed
+            # A run-time attach: the controller now carries its shared state.
+            cc.shared_host_kv = _local_state(writer=True)
+            with self.assertRaisesRegex(
+                ValueError, "SGLANG_HICACHE_SHARED_HOST_KV=1 cannot attach"
+            ):
+                cc.attach_storage_backend(storage_backend="hf3fs")
+            shk.check_shared_host_kv_storage_backend("file")  # allowed
 
     def test_storage_backend_check_is_off_without_the_flag(self):
-        cc = object.__new__(HiCacheController)
         with envs.SGLANG_HICACHE_SHARED_HOST_KV.override(False):
-            shk.check_shared_host_kv_storage_backend(cc, "mooncake")
+            shk.check_shared_host_kv_storage_backend("mooncake")
         self.assertIsNone(shk.shared_host_kv_storage_problem(None))
         self.assertIsNone(shk.shared_host_kv_storage_problem("file"))
         self.assertEqual(

@@ -158,10 +158,13 @@ def shared_host_kv_storage_problem(
     )
 
 
-def check_shared_host_kv_storage_backend(controller: Any, storage_backend: str) -> None:
+def check_shared_host_kv_storage_backend(storage_backend: str) -> None:
     """Refuse a storage backend attach (at start-up or at run time) that the
-    shared host buffer does not support."""
-    if not (shared_host_kv_enabled() or shared_host_kv_state(controller) is not None):
+    shared host buffer does not support.
+
+    The flag alone decides: the start-up attach runs before the controller
+    carries its shared state, and that state exists only with the flag."""
+    if not shared_host_kv_enabled():
         return
     problem = shared_host_kv_storage_problem(storage_backend)
     if problem is not None:
@@ -916,12 +919,10 @@ class SharedHostKVTensorAllocator(HostTensorAllocator):
         # Set by the pool before allocate(); it joins the layout fingerprint.
         self.layout_tag: tuple = ()
         self.mappings: list[SharedMapping] = []
-        # (bytes, available bytes) of each budget charge this rank made.
-        self.budget_checks: list[tuple[int, int]] = []
 
     def _budget_check(self, nbytes: int) -> None:
         charged = nbytes + shared_page_table_bytes(nbytes, self.group.world_size)
-        self.budget_checks.append((charged, owner_budget_check(charged)))
+        owner_budget_check(charged)
 
     def allocate(self, dims: tuple, dtype: torch.dtype, device: str) -> torch.Tensor:
         assert device == "cpu", (
