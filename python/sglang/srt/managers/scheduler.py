@@ -725,9 +725,9 @@ class Scheduler(
         self.disable_radix_cache = result.disable_radix_cache
         self.tree_cache = result.tree_cache
         self.mm_prefix_page_size = self._mm_cache_proof_page_size()
-        # INF-1099: node reuse statistics and the cache-policy rules; the TP
-        # CPU group's ranks must agree on the policy's decision config.
-        get_cache_policy().attach(self.tree_cache, getattr(self, "tp_cpu_group", None))
+        # INF-1099: node reuse statistics and the cache-policy rules; every
+        # TP and PP rank must agree on the policy's decision config.
+        get_cache_policy().attach(self.tree_cache, self.cache_policy_agreement_groups())
         if self.enable_hierarchical_cache:
             cache_controller = self.tree_cache.cache_controller
             if cache_controller is not None:
@@ -4645,6 +4645,28 @@ class Scheduler(
             self.tree_cache.check_hicache_events()
             if self.enable_hicache_storage and should_retry_storage_prefetch:
                 self._process_storage_prefetch_retries()
+
+    def cache_policy_agreement_groups(self) -> Optional[tuple]:
+        """The CPU groups whose ranks must hold the same cache-policy
+        decision config (INF-1099, `CachePolicyRuntime.attach`): the TP group
+        and the PP group. Together they connect every rank of this server's
+        TP x PP world, every rank that makes cache decisions: attention-DP and
+        attention-CP ranks are inside the TP group, and DP replicas without
+        DP attention are separate worlds that decide independently. These are
+        the groups `init_rank_consensus_checker` checks too, and every rank of
+        them runs this startup. None (no check) for an elastic-EP recover
+        joiner: it rejoins TP and PP groups whose other ranks are already
+        serving and take part in no startup collective, so a collective here
+        would block or pair with theirs. A scale joiner's TP and PP groups
+        are its own launch cohort, which runs this startup with it."""
+        moe = get_exec().moe
+        if moe.is_ep_joiner and not moe.is_ep_scale_joiner:
+            return None
+        groups = [getattr(self, "tp_cpu_group", None)]
+        pp_group = getattr(self, "pp_group", None)
+        if pp_group is not None:
+            groups.append(pp_group.cpu_group)
+        return tuple(g for g in groups if g is not None)
 
     def _tick_cache_policy(self) -> None:
         """INF-1099 stage 2: the periodic S1 pin recompute (only with
