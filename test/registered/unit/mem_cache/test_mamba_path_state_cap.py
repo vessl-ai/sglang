@@ -13,6 +13,7 @@ from unittest import mock
 import torch
 
 from sglang.srt.mem_cache.unified_cache.cache_action import MambaEvictExcessPathStates
+from sglang.srt.mem_cache.unified_cache.cache_policy_stats import PolicyCore
 from sglang.srt.mem_cache.unified_cache.component_type import ComponentType
 from sglang.srt.mem_cache.unified_cache.components.mamba import (
     MambaComponent,
@@ -57,6 +58,9 @@ class _FakeTreeCore:
         # write-through drop counter; this fake never tracks a walk.
         self._is_tracking_unbacked_tokens = False
         self._tracked_unbacked_tokens = 0
+        # The real eviction helper offers each eviction to the cache-policy
+        # statistics' export; it stays off here.
+        self.policy = PolicyCore()
 
     def _evict_component_and_detach_lru(self, node, component, *args, **kwargs):
         self.evicted.append(node)

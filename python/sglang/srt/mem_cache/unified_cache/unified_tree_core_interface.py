@@ -868,3 +868,63 @@ class UnifiedTreeCoreInterface(ABC):
     def pretty_print(self) -> None:
         """Print the tree structure for debugging."""
         ...
+
+    # ==== Placement-policy statistics (INF-1099 stage 1) ====
+    # Not abstract: a tree core without them simply has no statistics, and the
+    # scheduler-side runtime (mem_cache/cache_policy.py) stays off. None of
+    # them changes a cache decision.
+
+    def set_policy_params(
+        self,
+        enabled: bool,
+        export_evictions: bool,
+        half_life_s: float,
+        gap_alpha: float,
+        evicted_cap: int,
+    ) -> None:
+        """Turn the per-node reuse statistics on or off; off writes no field."""
+        raise NotImplementedError
+
+    def set_policy_clock(self, now: float) -> float:
+        """Advance the cache clock to ``now`` (never backwards); returns it."""
+        raise NotImplementedError
+
+    def record_policy_admission(
+        self, last_visited: Optional[NodeId], fallback: NodeId, key_len: int
+    ) -> Optional[tuple]:
+        """Credit one admitted request's matched KV path, once per request:
+        (anchor, depth, credited, continues, fanout_seen, reuse_count, decayed,
+        gap_since_end, end_tail, class), or None."""
+        raise NotImplementedError
+
+    def record_policy_release(self, node_id: NodeId, tail: int) -> bool:
+        """Stamp a finished request's prompt-end node (end time, tail class)."""
+        raise NotImplementedError
+
+    def policy_stats_of(self, node_id: NodeId) -> Optional[tuple]:
+        """(depth, len, reuse_last_ts, reuse_decayed, reuse_gap_ewma,
+        reuse_count, fanout_seen, class, end_tail, end_ts, probe_ts)."""
+        raise NotImplementedError
+
+    def policy_stats_snapshot(self, top_k: int) -> tuple:
+        """(nodes, nodes ever reused, fan-out histogram, class histogram, log2
+        histogram of the decayed count, top-k rows by (value desc, node id))."""
+        raise NotImplementedError
+
+    def take_policy_evicted_stats(self) -> tuple[list[tuple], int]:
+        """Evicted (node, component) rows since the last call, and the rows
+        dropped because the buffer was full."""
+        raise NotImplementedError
+
+    def policy_dryrun(
+        self,
+        y_on: float,
+        f_on: int,
+        state_pin_slots: int,
+        kv_pin_tokens_device: int,
+        kv_pin_tokens_host: int,
+        s2_min_fanout: int,
+    ) -> list[int]:
+        """What S1/K1 would pin and which S2 boundaries would be created, in
+        `cache_policy_stats.DRYRUN_FIELDS` order; acts on nothing."""
+        raise NotImplementedError
