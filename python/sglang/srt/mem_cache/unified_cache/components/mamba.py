@@ -1039,6 +1039,18 @@ class MambaComponent(TreeComponent):
             and token_ids_len >= len(req.origin_input_ids)
         )
 
+    @staticmethod
+    def _checkpoint_found_no_slot(req: Req, cache_len: int) -> None:
+        """A running request's checkpoint at ``cache_len`` publishes nothing
+        (no free state slot, or no source slot for a host-only copy): an
+        S2/S4 position picked there (by `_defers_checkpoint`, a committed cut
+        or a tracked position) gives its S4 state back (INF-1099,
+        `CachePolicyRuntime.on_no_slot`). Slot allocation and the source slot
+        are rank-replicated, so every rank refunds the same."""
+        policy = get_cache_policy()
+        if policy.is_boundary(req, cache_len):
+            policy.on_no_slot(req, cache_len)
+
     def prepare_for_caching_req(
         self,
         req: Req,
@@ -1097,6 +1109,7 @@ class MambaComponent(TreeComponent):
                 else:
                     src_slot = req.kv.mamba_pool_idx
                 if int(src_slot.reshape(-1)[0].item()) < 0:
+                    self._checkpoint_found_no_slot(req, cache_len)
                     return 0
                 self._stash_host_checkpoint_source(insert_params, src_slot)
                 return cache_len
@@ -1105,6 +1118,7 @@ class MambaComponent(TreeComponent):
                 if self.cache.enable_mamba_extra_buffer:
                     new_slot = self._try_alloc_mamba_slot(req)
                     if new_slot is None:
+                        self._checkpoint_found_no_slot(req, cache_len)
                         return 0
                     storage, sub_pool = self._state()
                     src_active = storage.donate_tracking_slot(sub_pool, req, new_slot)
@@ -1117,8 +1131,7 @@ class MambaComponent(TreeComponent):
             elif self.cache.enable_mamba_extra_buffer:
                 new_slot = self._try_alloc_mamba_slot(req)
                 if new_slot is None:
-                    if get_cache_policy().is_boundary(req, cache_len):
-                        get_cache_policy().on_no_slot(req, cache_len)
+                    self._checkpoint_found_no_slot(req, cache_len)
                     return 0
                 storage, sub_pool = self._state()
                 mamba_value_donated = storage.donate_tracking_slot(
@@ -1127,6 +1140,7 @@ class MambaComponent(TreeComponent):
             else:
                 mamba_value_donated = self._try_alloc_mamba_slot(req)
                 if mamba_value_donated is None:
+                    self._checkpoint_found_no_slot(req, cache_len)
                     return 0
                 storage, sub_pool = self._state()
                 storage.copy_state(
