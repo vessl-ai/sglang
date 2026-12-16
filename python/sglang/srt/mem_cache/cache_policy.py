@@ -200,26 +200,42 @@ def off_digest() -> str:
     return hashlib.sha256(blob.encode()).hexdigest()
 
 
-def agree_across_ranks(digest_hex: str, cpu_group) -> None:
-    """Abort unless every rank of ``cpu_group`` computed the same decision
-    config digest (design Q7): MIN and MAX of its first 60 bits, all-reduced
-    over the CPU group, must match. A rule that changes cache decisions
-    must decide the same thing on every rank, so its parameters (and every
-    derived input such as resolved token ids) must be identical; a rank that
-    read another file or tokenizer stops the server here instead of
-    diverging silently later."""
-    if cpu_group is None:
-        return
+def agree_across_ranks(digest_hex: str, cpu_groups) -> bool:
+    """Abort unless every rank of ``cpu_groups`` computed the same decision
+    config digest (design Q7): MIN and MAX of its first 60 bits must match.
+    A rule that changes cache decisions must decide the same thing on every
+    rank, so its parameters (and every derived input such as resolved token
+    ids) must be identical; a rank that read another file or tokenizer stops
+    the server here instead of diverging silently later.
+
+    ``cpu_groups``: one CPU group, or a sequence of them that together
+    connect every rank to check, such as a server's TP group and PP group
+    (`Scheduler.cache_policy_agreement_groups`). MIN and MAX are all-reduced
+    over each group in turn, every rank taking part in every group it
+    belongs to, so on a TP x PP grid every rank ends with the MIN and MAX of
+    the whole grid and every rank raises or none does. None, an empty
+    sequence or groups of one rank skip the check. Returns whether another
+    rank was checked."""
+    if cpu_groups is None:
+        return False
+    if not isinstance(cpu_groups, (list, tuple)):
+        cpu_groups = (cpu_groups,)
     import torch
     import torch.distributed as dist
 
-    if not dist.is_initialized() or dist.get_world_size(group=cpu_group) <= 1:
-        return
+    if not dist.is_initialized():
+        return False
+    groups = [
+        g for g in cpu_groups if g is not None and dist.get_world_size(group=g) > 1
+    ]
+    if not groups:
+        return False
     value = int(digest_hex[:15], 16)
     lo = torch.tensor([value], dtype=torch.int64)
     hi = torch.tensor([value], dtype=torch.int64)
-    dist.all_reduce(lo, op=dist.ReduceOp.MIN, group=cpu_group)
-    dist.all_reduce(hi, op=dist.ReduceOp.MAX, group=cpu_group)
+    for group in groups:
+        dist.all_reduce(lo, op=dist.ReduceOp.MIN, group=group)
+        dist.all_reduce(hi, op=dist.ReduceOp.MAX, group=group)
     if int(lo.item()) != value or int(hi.item()) != value:
         raise RuntimeError(
             "SGLANG_CACHE_POLICY decision config differs across ranks "
@@ -230,6 +246,7 @@ def agree_across_ranks(digest_hex: str, cpu_group) -> None:
             "same SGLANG_CACHE_POLICY*, SGLANG_MAMBA_KEEP_FORK_STATES and "
             "SGLANG_HICACHE_GUARD_LOADED_SPAN env, files and tokenizer"
         )
+    return True
 
 
 # ---- prompt tail class (stored in the prompt-end node, u8) ----
@@ -515,12 +532,13 @@ class CachePolicyRuntime:
         blob = json.dumps(self.decision_config(), sort_keys=True, separators=(",", ":"))
         return hashlib.sha256(blob.encode()).hexdigest()
 
-    def attach(self, tree_cache, cpu_group=None) -> bool:
+    def attach(self, tree_cache, cpu_groups=None) -> bool:
         """Turn the statistics on in ``tree_cache``'s tree core. A cache
         without statistics (another cache type, an old extension) stays off.
-        ``cpu_group``: the TP CPU group whose ranks must agree on the decision
-        config (``agree_across_ranks``); None skips the check (one rank,
-        tests). Every rank takes part in the check, also one where the policy
+        ``cpu_groups``: the CPU group, or the groups, whose ranks must agree
+        on the decision config (``agree_across_ranks``; the scheduler passes
+        its TP and PP groups); None skips the check (one rank, tests). Every
+        rank takes part in the check, also one where the policy
         stays off (it offers `off_digest`: ``OFF_DIGEST`` unless a switch of
         `env_decision_switches` is set), so ranks that disagree on whether
         the policy is on, or on one of those switches, stop the server
@@ -528,7 +546,9 @@ class CachePolicyRuntime:
         on = self._prepare(tree_cache)
         # Before any decision: every rank must hold the same config (the
         # resolved role tokens and checkpoint grid included), or be off.
-        agree_across_ranks(self.decision_digest() if on else off_digest(), cpu_group)
+        agreed = agree_across_ranks(
+            self.decision_digest() if on else off_digest(), cpu_groups
+        )
         if not on:
             return False
         tree_core = self.tree_core
@@ -565,7 +585,7 @@ class CachePolicyRuntime:
             p.canonical_json(),
             p.digest(),
             self.decision_digest()[:16],
-            cpu_group is not None,
+            agreed,
             self.dryrun_on,
             self.export_evictions,
         )
