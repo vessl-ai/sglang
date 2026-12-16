@@ -1246,7 +1246,7 @@ class TestAllocationDigest(unittest.TestCase):
             self.assertEqual(
                 value["outcomes"][:2], ["sync1 ok", "sync2 raised"], f"rank {rank}"
             )
-            self.assertIn("SHARED-HOST-KV", value["outcomes"][2])
+            self.assertIn("SHARED-HOST-KV per-step sync digest", value["outcomes"][2])
 
     def test_digest_tracks_order_and_ops(self):
         p1, p2, p3 = _dummy_mla_pool(), _dummy_mla_pool(), _dummy_mla_pool()

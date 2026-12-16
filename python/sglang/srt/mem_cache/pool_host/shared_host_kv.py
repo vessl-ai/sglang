@@ -1272,12 +1272,15 @@ class SharedHostKVState:
 
     def raise_digest_mismatch(self, detail: str) -> None:
         raise SharedHostKVError(
-            "SHARED-HOST-KV host allocation digest diverged across TP ranks "
+            "SHARED-HOST-KV per-step sync digest diverged across TP ranks "
             f"(group rank {self.group.rank_in_group}, local alloc digest "
-            f"{self.anchor_pool.alloc_digest:#018x}, {detail}). The ranks no longer "
-            "hand out the same host KV slots, so the shared host buffer would "
-            "serve another prefix's KV; stopping. (This value also covers the "
-            "write_back reclaim order and the live storage prefetch set.)"
+            f"{self.anchor_pool.alloc_digest:#018x}, {detail}). The digest folds "
+            "three inputs and the mismatch is in one of them: the host KV "
+            "allocation order (the shared host buffer would then serve another "
+            "prefix's KV), the live storage prefetch set (only with a storage "
+            "backend and the timeout prefetch policy), or the write_back "
+            "duplicate-reclaim order (only changes under write_back, which the "
+            "flag refuses); stopping."
         )
 
     # -- reporting ----------------------------------------------------------
