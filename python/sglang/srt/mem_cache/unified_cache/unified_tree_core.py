@@ -45,7 +45,7 @@ from sglang.srt.mem_cache.hicache_storage import (
     PoolTransfer,
     PoolTransferResult,
 )
-from sglang.srt.mem_cache.kv.plan import TREE_STATE, TREE_WINDOW
+from sglang.srt.mem_cache.kv.plan import TREE_STATE, TREE_TOKEN, TREE_WINDOW
 from sglang.srt.mem_cache.radix_cache import RadixKey
 from sglang.srt.mem_cache.unified_cache.cache_action import (
     BackupKV,
@@ -54,6 +54,10 @@ from sglang.srt.mem_cache.unified_cache.cache_action import (
     FreeDeviceKV,
     FreeDeviceKVFullOnly,
     UpdatePendingBackupOnNodeSplit,
+)
+from sglang.srt.mem_cache.unified_cache.cache_policy_stats import (
+    PolicyCore,
+    PolicyStats,
 )
 from sglang.srt.mem_cache.unified_cache.component_type import tree_slot_ids
 from sglang.srt.mem_cache.unified_cache.components import (
@@ -142,6 +146,9 @@ class UnifiedTreeNode:
         self._tlru_history_len = 0
         self.external_cache_stored = False
         self.priority = priority
+        # Placement-policy reuse statistics (INF-1099); written only while
+        # the statistics are enabled.
+        self.policy = PolicyStats()
         # A device and a host LRU pointer per tree component (`lru_pointer_slot`).
         self.lru_prev: list[UnifiedTreeNode | None] = [None] * (
             2 * len(tree_components)
@@ -546,6 +553,9 @@ class UnifiedTreeCore(UnifiedTreeCoreInterface):
             dynamo_format=params.dynamo_kv_event_format,
             lora_names=params.kv_event_lora_names,
         )
+        # Placement-policy statistics settings and the cache clock; they
+        # survive reset, the eviction export does not.
+        self.policy = PolicyCore()
 
         self.reset()
 
@@ -574,6 +584,7 @@ class UnifiedTreeCore(UnifiedTreeCoreInterface):
 
         # The single in-flight resumable insert, if suspended at a barrier.
         self._ongoing_insert_walk_state: Optional[_InsertWalkState] = None
+        self.policy.take_evicted()
         self._tracked_unbacked_tokens = 0
         self._is_tracking_unbacked_tokens = False
         self._write_back_queued_count = 0
@@ -1202,6 +1213,14 @@ class UnifiedTreeCore(UnifiedTreeCoreInterface):
             node_update.last_access_time = cur_time
             cur_time -= 0.00001
             node_update = node_update.parent
+        if self.policy.enabled:
+            # Probes stamp the KV path (the walk's end), never a reuse count.
+            probe_end = (
+                self._node_arena.get(last_visited_node_id)
+                if last_visited_node_id is not None
+                else None
+            )
+            self.policy.on_match(probe_end if probe_end is not None else best_match_node)
 
         # last_host_node will be used as the starting node for the subsequent
         # `prefetch_from_storage` flow. We directly use best_match_node here,
@@ -1665,6 +1684,8 @@ class UnifiedTreeCore(UnifiedTreeCoreInterface):
         new_node.hit_count = child.hit_count
         new_node.external_cache_stored = child.external_cache_stored
         new_node.creation_time = child.creation_time
+        self.policy.on_new_node(new_node)
+        self.policy.on_split(new_node, child)
         if self.tlru_bookkeeping:
             # A split adds no depth to the branch: the new parent sits at
             # split_len tokens and inherits the branch's high-water mark, while
@@ -1739,6 +1760,7 @@ class UnifiedTreeCore(UnifiedTreeCoreInterface):
         new_node = self._new_node(priority=priority)
         new_node.parent = parent
         new_node.key = key
+        self.policy.on_new_node(new_node)
         if self.tlru_bookkeeping:
             _set_tlru_lens_and_raise_history(new_node, parent)
         # Chain-constant under sharding: the pre-flight decline in
@@ -2573,6 +2595,7 @@ class UnifiedTreeCore(UnifiedTreeCoreInterface):
             and not had_host_copy
         ):
             self._tracked_unbacked_tokens += device_freed
+        self.policy.on_evict(node, comp.component_type, device_freed, host_freed)
 
         # Detach from the appropriate LRU list(s)
         ct = comp.component_type
@@ -2860,6 +2883,7 @@ class UnifiedTreeCore(UnifiedTreeCoreInterface):
         new_node.parent = node
         new_node.key = key
         new_node.rotation_base = rotation_base
+        self.policy.on_new_node(new_node)
         if self.tlru_bookkeeping:
             _set_tlru_lens_and_raise_history(new_node, node)
         new_node.hash_value = hash_value
@@ -3767,6 +3791,87 @@ class UnifiedTreeCore(UnifiedTreeCoreInterface):
 
     def full_protected_size(self) -> int:
         return self.protected_size()
+
+    # ==== Placement-policy statistics (INF-1099 stage 1) ====
+
+    def set_policy_params(
+        self,
+        enabled: bool,
+        export_evictions: bool,
+        half_life_s: float,
+        gap_alpha: float,
+        evicted_cap: int,
+    ) -> None:
+        self.policy.set_params(
+            enabled, export_evictions, half_life_s, gap_alpha, evicted_cap
+        )
+
+    def set_policy_clock(self, now: float) -> float:
+        return self.policy.set_clock(now)
+
+    def record_policy_admission(
+        self, last_visited: Optional[NodeId], fallback: NodeId, key_len: int
+    ) -> Optional[tuple]:
+        if not self.policy.enabled:
+            return None
+        anchor = None
+        if last_visited is not None:
+            anchor = self._node_arena.get(last_visited)
+        if anchor is None:
+            anchor = self._node_arena.get(fallback)
+        return self.policy.record_admission(anchor, key_len, self.page_size)
+
+    def record_policy_release(self, node_id: NodeId, tail: int) -> bool:
+        if not self.policy.enabled:
+            return False
+        return self.policy.record_release(self._node_arena.get(node_id), tail)
+
+    def policy_stats_of(self, node_id: NodeId) -> Optional[tuple]:
+        node = self._node_arena.get(node_id)
+        return None if node is None else PolicyCore.stats_tuple(node)
+
+    def _policy_presence(self, node: UnifiedTreeNode) -> int:
+        flags = 0
+        state = self.slot_id(TREE_STATE)
+        if state is not None:
+            data = node.component_data[state]
+            flags |= (data.value is not None) | ((data.host_value is not None) << 1)
+        token = self.slot_id(TREE_TOKEN)
+        if token is not None:
+            data = node.component_data[token]
+            flags |= ((data.value is not None) << 2) | (
+                (data.host_value is not None) << 3
+            )
+        return flags
+
+    def _policy_nodes(self) -> list[UnifiedTreeNode]:
+        return [n for n in self._node_arena.values() if n.parent is not None]
+
+    def policy_stats_snapshot(self, top_k: int) -> tuple:
+        return self.policy.snapshot(self._policy_nodes(), top_k, self._policy_presence)
+
+    def take_policy_evicted_stats(self) -> tuple[list[tuple], int]:
+        return self.policy.take_evicted()
+
+    def policy_dryrun(
+        self,
+        y_on: float,
+        f_on: int,
+        state_pin_slots: int,
+        kv_pin_tokens_device: int,
+        kv_pin_tokens_host: int,
+        s2_min_fanout: int,
+    ) -> list[int]:
+        return self.policy.dryrun(
+            self._policy_nodes(),
+            self._policy_presence,
+            y_on,
+            f_on,
+            state_pin_slots,
+            kv_pin_tokens_device,
+            kv_pin_tokens_host,
+            s2_min_fanout,
+        )
 
     def slot_id(self, family: str) -> Optional[ComponentType]:
         """The id of the tree's slot of ``family``; None when it has none."""

@@ -1374,6 +1374,67 @@ class RustUnifiedTreeCore(UnifiedTreeCoreInterface):
     def dfs_weight_order(self, node_ids: Sequence[NodeId]) -> list[int]:
         return self._binding.dfs_weight_order(list(node_ids))
 
+    # ---- Placement-policy statistics (INF-1099 stage 1) ----
+
+    def set_policy_params(
+        self,
+        enabled: bool,
+        export_evictions: bool,
+        half_life_s: float,
+        gap_alpha: float,
+        evicted_cap: int,
+    ) -> None:
+        self._binding.set_policy_params(
+            bool(enabled),
+            bool(export_evictions),
+            float(half_life_s),
+            float(gap_alpha),
+            int(evicted_cap),
+        )
+
+    def set_policy_clock(self, now: float) -> float:
+        return self._binding.set_policy_clock(float(now))
+
+    def record_policy_admission(
+        self, last_visited: Optional[NodeId], fallback: NodeId, key_len: int
+    ) -> Optional[tuple]:
+        return self._binding.record_policy_admission(
+            last_visited, fallback, int(key_len)
+        )
+
+    def record_policy_release(self, node_id: NodeId, tail: int) -> bool:
+        return self._binding.record_policy_release(node_id, int(tail))
+
+    def policy_stats_of(self, node_id: NodeId) -> Optional[tuple]:
+        return self._binding.policy_stats_of(node_id)
+
+    def policy_stats_snapshot(self, top_k: int) -> tuple:
+        return self._binding.policy_stats_snapshot(int(top_k))
+
+    def take_policy_evicted_stats(self) -> tuple[list[tuple], int]:
+        rows, dropped = self._binding.take_policy_evicted_stats()
+        # The core keys components by its own ids; report the tree's.
+        tree = self._ids.tree
+        return [(r[0], tree(r[1]), *r[2:]) for r in rows], dropped
+
+    def policy_dryrun(
+        self,
+        y_on: float,
+        f_on: int,
+        state_pin_slots: int,
+        kv_pin_tokens_device: int,
+        kv_pin_tokens_host: int,
+        s2_min_fanout: int,
+    ) -> list[int]:
+        return self._binding.policy_dryrun(
+            float(y_on),
+            int(f_on),
+            int(state_pin_slots),
+            int(kv_pin_tokens_device),
+            int(kv_pin_tokens_host),
+            int(s2_min_fanout),
+        )
+
     def commit_hicache_transfers(
         self,
         node_id: NodeId,
