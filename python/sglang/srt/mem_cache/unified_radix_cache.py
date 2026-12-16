@@ -1804,6 +1804,14 @@ class UnifiedRadixCache(BasePrefixCache):
         # Update req fields
         req.kv.protect_prefix(len(new_indices))
         req.last_node = new_last_node
+        if (
+            req.mamba_branching_seqlen is not None
+            and page_aligned_len == req.mamba_branching_seqlen
+            and get_cache_observer().enabled
+        ):
+            get_cache_observer().on_fork_publish(
+                req, self, new_last_node, page_aligned_len
+            )
 
         # cleanup
         for comp in self._components_tuple:
@@ -2374,7 +2382,9 @@ class UnifiedRadixCache(BasePrefixCache):
             updated_node_ids,
         )
 
-    def _finish_write_through_ack(self, ack_id: int) -> None:
+    def _finish_write_through_ack(
+        self, ack_id: int, back_up_late_states: bool = False
+    ) -> None:
         if self.buffer_pipeline is not None:
             self.buffer_pipeline.finish_backup_ack(ack_id)
             return
@@ -2385,11 +2395,57 @@ class UnifiedRadixCache(BasePrefixCache):
         self.tree_core.finish_write_through(publish_node_ids, ack_id)
         if lock_params is not None:
             self.dec_lock_ref(lock_node_id, lock_params)
+        late_state_nodes = set()
+        if back_up_late_states and lock_params is not None:
+            late_state_nodes = self._back_up_late_mamba_states(publish_node_ids)
         if self.enable_storage:
             # Back up each fragment: after a split, lock_node only holds the
             # suffix; the prefix fragment must be persisted as well.
             for node_id in publish_node_ids:
-                self.write_backup_storage(node_id)
+                # A node with a late state goes to L3 when that copy is acked.
+                if node_id not in late_state_nodes:
+                    self.write_backup_storage(node_id)
+
+    def _back_up_late_mamba_states(self, node_ids: list[NodeId]) -> set[NodeId]:
+        """SGLANG_MAMBA_KEEP_FORK_STATES: back up the Mamba states the tree took
+        while these nodes' write-through was pending.
+
+        An insert backs up a new state on an existing node only when the node
+        is already backed up and not pending (`should_backup_after_insert_`).
+        A fork state taken at a node split off a fresh leaf misses both, and
+        nothing retries it, so it stays GPU-only and never reaches L3. Every
+        rank finishes the same acks in the same order over the same tree, so
+        the backups issued here are rank-identical.
+        """
+        if (
+            not envs.SGLANG_MAMBA_KEEP_FORK_STATES.get()
+            or not self.supports_mamba()
+            or self.linker is not None
+        ):
+            return set()
+        tree_core = self.tree_core
+        mamba = ComponentType.MAMBA
+        backed_up = set()
+        for node_id in node_ids:
+            if (
+                tree_core.get_component_device_value(node_id, mamba) is None
+                or tree_core.get_component_device_value(node_id, BASE_COMPONENT_TYPE)
+                is None
+                or not tree_core.is_backuped(node_id)
+                or any(
+                    node_id in pending.publish_node_ids
+                    for pending in self.ongoing_write_through.values()
+                )
+            ):
+                continue
+            _, comp_xfers = tree_core.build_backup_spec(node_id)
+            if mamba not in comp_xfers:
+                continue  # the state already has a host copy
+            self._execute_and_commit_kv_backup(BackupKV(node_ids=[node_id]))
+            if node_id in self.ongoing_write_through:
+                backed_up.add(node_id)
+                get_cache_observer().count("late_state_backup")
+        return backed_up
 
     def load_back(
         self,
@@ -4462,7 +4518,7 @@ class UnifiedRadixCache(BasePrefixCache):
             ack = cc.ack_write_queue.pop(0)
             ack.finish_event.synchronize()
             for ack_id in ack.node_ids:
-                self._finish_write_through_ack(ack_id)
+                self._finish_write_through_ack(ack_id, back_up_late_states=True)
             self._log_write_ack_metrics(ack)
             finish_count -= 1
 

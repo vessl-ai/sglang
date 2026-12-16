@@ -968,6 +968,20 @@ class Envs:
     # instead of after them; the result is dropped when the KV falls short,
     # as the serial path skips the read. Off: unchanged.
     SGLANG_HICACHE_PREFETCH_STATE_OVERLAP = EnvBool(False)
+    # A Mamba state the tree takes at a node whose write-through is still in
+    # flight (a fork split off a fresh leaf) gets no host copy: the insert
+    # skips the incremental backup of a pending node and the ack does not
+    # retry it, so the state never reaches DRAM or L3 and is lost with the GPU
+    # slot. On: the write-through ack backs up such a state (one more D->H copy
+    # of one Mamba slot) and writes the node to L3 after that copy. Off:
+    # unchanged.
+    SGLANG_MAMBA_KEEP_FORK_STATES = EnvBool(False)
+    # An L3-loaded span whose host nodes are evicted before admission is
+    # recomputed silently, because the shrink check compares with the match
+    # length before the L3 read. On: the check compares with the end of the
+    # loaded span, so the lost span is looked up in L3 again (counted in the
+    # CACHEOBS summary as loaded_span_requery). Off: unchanged.
+    SGLANG_HICACHE_GUARD_LOADED_SPAN = EnvBool(False)
     SGLANG_HICACHE_FILE_BACKEND_STORAGE_DIR = EnvStr(None)
     # File-backend LRU eviction (opt-in; sizes accept SI/IEC suffixes, "0" disables).
     SGLANG_HICACHE_FILE_BACKEND_MAX_SIZE = EnvStr(None)
