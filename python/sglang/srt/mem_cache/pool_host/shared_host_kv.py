@@ -931,7 +931,7 @@ class SharedHostKVState:
         gens_mapping: SharedMapping,
         page_size: int,
         page_num: int,
-        strict: bool = False,
+        strict: bool = True,
         log_interval_s: float = 60.0,
     ):
         self.group = group
@@ -1072,7 +1072,9 @@ class SharedHostKVState:
             f"now {now[bad][:8].tolist()}"
         )
         if self.strict:
-            raise SharedHostKVError(message)
+            raise SharedHostKVError(
+                message + f"; stopping ({SHARED_HOST_KV_ENV}_STRICT=0 only logs it)"
+            )
         logger.warning(message)
 
     # -- per-step hook --------------------------------------------------------

@@ -977,8 +977,9 @@ class Envs:
     #   interleave: mbind(MPOL_INTERLEAVE) over the NUMA nodes of the group's
     #          CPU bindings (needs CAP_SYS_NICE); falls back to ranks if refused.
     SGLANG_HICACHE_SHARED_HOST_KV_PLACEMENT = EnvStr("ranks")
-    # Raise instead of counting and logging a torn read of a shared host page.
-    SGLANG_HICACHE_SHARED_HOST_KV_STRICT = EnvBool(False)
+    # A torn read of a shared host page stops the server (default); 0 only
+    # counts and logs it.
+    SGLANG_HICACHE_SHARED_HOST_KV_STRICT = EnvBool(True)
     # Seconds between the shared host KV counter log lines; 0 disables them.
     SGLANG_HICACHE_SHARED_HOST_KV_LOG_INTERVAL_S = EnvFloat(60.0)
     SGLANG_TEST_HICACHE_BACKEND_RANDOM_DELAY = EnvFloat(None)
