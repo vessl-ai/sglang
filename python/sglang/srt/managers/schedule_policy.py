@@ -1142,6 +1142,10 @@ class PrefillAdder:
         self.rem_input_tokens = rem_input_tokens - num_mixed_decode_tokens
         self.rem_chunk_tokens = rem_chunk_tokens
         self.chunked_req_limit: Optional[int] = None
+        # The scheduler's chunk alignment, which an S2/S4 cut of the continuing
+        # chunked request keeps (INF-1099); set by the scheduler like
+        # chunked_req_limit. The new-admission cuts get it from add_one_req.
+        self.continuation_align_size: Optional[int] = None
         self.dllm_config = dllm_config
         # Mamba checkpoints only land on page-aligned chunk ends.
         # Exact fill ends a chunk off the page grid; deterministic mode keeps chunk
@@ -1847,12 +1851,19 @@ class PrefillAdder:
         ):
             # S2/S4 (INF-1099): the continuing request's last chunk crosses a
             # position: end this chunk there. It stays the one unfinished
-            # chunked request. Counted once the chunk is added (below).
+            # chunked request. Counted once the chunk is added (below). The
+            # next chunk starts at the cut, so the cut keeps the scheduler's
+            # chunk alignment too (deterministic inference tiles, DSA kpool).
             s2_cut = policy.truncate_extend(
                 req,
                 req.prefix_len,
                 new_len,
-                (self.page_size, self.mamba_chunk_grid, self.kv_shard_granule),
+                (
+                    self.continuation_align_size,
+                    self.page_size,
+                    self.mamba_chunk_grid,
+                    self.kv_shard_granule,
+                ),
                 busy=self.s2_truncated_this_pass,
             )
             if s2_cut is not None:
