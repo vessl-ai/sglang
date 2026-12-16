@@ -31,13 +31,16 @@ through ``/proc/<pid>/fd/<fd>``. The rest of HiCache keeps running per rank:
 
 Per-rank pools (the Mamba/KDA state pool, which is TP-sharded) are untouched.
 
-Sizing. ``--hicache-size`` (GB) is split over a rank's host pools in
-proportion to their device sizes, as without the flag. The share of the shared
-pools (MLA KV and index-K) is then the size of the one buffer the whole server
-holds, not a per-rank copy; the per-rank state pool keeps its share on every
-rank. ``--hicache-ratio`` sizes each pool from its device pool the same way
-(the shared pools once). The default auto-sizing (neither flag given) budgets
-one copy of every pool per rank, so it is refused with the flag.
+Sizing. ``--hicache-size`` (GB) sizes the host pools as without the flag: on
+a hybrid stack it is split over the KV and state pools in proportion to their
+device sizes; on a plain KV stack it sizes the MLA KV pool, and the DSA index-K
+pool is added on top with the same page count. ``--hicache-ratio`` sizes each
+pool from its device pool. With the flag the MLA KV and index-K pools sized
+this way are each held once by the TP group instead of once per rank; the
+per-rank state pool keeps its size on every rank. Each data-parallel replica
+(``--dp-size`` > 1) is its own group with its own buffer. The default
+auto-sizing (neither flag given) budgets one copy of every pool per rank, so it
+is refused with the flag.
 
 The flag is for a prefill (or non-disaggregated) server only: a PD decode
 server is refused, since its retraction backup and host receive paths write
@@ -270,7 +273,8 @@ def validate_shared_host_kv_server_args(
         problems.append(
             "HiCache auto-sizing is on (neither --hicache-ratio nor --hicache-size "
             "is set) and it assumes one host copy per rank; pass --hicache-ratio "
-            "or --hicache-size (with the flag it sizes the one shared buffer)"
+            "or --hicache-size (with the flag the shared pools are held once, "
+            "not per rank)"
         )
     if getattr(cfg, "enable_unified_cache_external_linker", False):
         problems.append("--enable-unified-cache-external-linker is set")
@@ -287,7 +291,7 @@ def validate_shared_host_kv_server_args(
     if cfg.attn_dp_size > 1:
         problems.append(
             f"--attn-dp-size is {cfg.attn_dp_size}; attention DP is not supported "
-            "(one shared buffer per server)"
+            "(each attention-TP group would hold its own buffer)"
         )
     if cfg.hicache_write_policy != "write_through":
         problems.append(
