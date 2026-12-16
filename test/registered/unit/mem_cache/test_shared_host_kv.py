@@ -228,9 +228,10 @@ class _FakeEngine:
         )
 
 
-def _controller(transfers, shared_state):
-    """A HiCacheController with only what start_writing/start_loading read."""
-    cc = object.__new__(HiCacheController)
+def _controller(transfers, shared_state, cls=HiCacheController):
+    """A HiCacheController with only what start_writing/start_loading read.
+    ``transfers`` None keeps the class's own _l2_transfers/_l2_load_transfers."""
+    cc = object.__new__(cls)
     cc.write_queue = []
     cc.load_queue = []
     cc.ack_write_queue = []
@@ -251,8 +252,9 @@ def _controller(transfers, shared_state):
         op.device_indices,
         op.pool_transfers,
     )
-    cc._l2_transfers = lambda h, d, p=None: list(transfers)
-    cc._l2_load_transfers = lambda h, d, p=None: list(transfers)
+    if transfers is not None:
+        cc._l2_transfers = lambda h, d, p=None: list(transfers)
+        cc._l2_load_transfers = lambda h, d, p=None: list(transfers)
     cc._num_tokens_by_pool = lambda op: {}
     cc._transfer_num_bytes = lambda op: 0
     producer = SimpleNamespace(start_event=_FakeEvent(), complete=lambda layer: None)
@@ -672,14 +674,11 @@ def _wiring_cache(cc, group, world):
     return cache
 
 
-def _t_wiring(rank, world, group):
-    """The shared state through the real wiring on every rank:
-    _apply_stack_result attaches it, HiCacheController.write/start_writing
-    submit, the scheduler tick (check_hicache_events) runs the ready-count
-    sync and pops the acks, HiCacheController.load/start_loading load. The
-    copies themselves are fakes (no GPU); the host pools, the memfd buffers
-    and the gloo collectives are real."""
-    from sglang.srt.mem_cache.hybrid_cache import hybrid_pool_assembler as assembler
+def _shared_pool_group(state_pool: bool = False):
+    """Real MLA KV and DSA index-K host pools on the shared allocator (a
+    collective: every rank calls it) in a HostPoolGroup. ``state_pool`` adds a
+    per-rank pool on the default allocator under the Mamba entry name.
+    Returns (kv, index, state pool or None, group)."""
     from sglang.srt.mem_cache.pool_host import HostPoolGroup, PoolEntry
 
     avail = base.HICACHE_HOST_MEMORY_RESERVE_BYTES + 64 * GiB
@@ -692,24 +691,47 @@ def _t_wiring(rank, world, group):
     ):
         kv = _real_mla_pool(allocator_type=shk.SHARED_HOST_KV_ALLOCATOR, tokens=32)
         index = _real_indexer_pool(kv, allocator_type=shk.SHARED_HOST_KV_ALLOCATOR)
+        state = (
+            _real_mla_pool(allocator_type="default", tokens=32) if state_pool else None
+        )
+    entries = [
+        PoolEntry(
+            name="kv",
+            host_pool=kv,
+            device_pool=None,
+            layer_mapper=lambda i: i,
+            is_primary_index_anchor=True,
+        ),
+        PoolEntry(
+            name="indexer",
+            host_pool=index,
+            device_pool=None,
+            layer_mapper=lambda i: i,
+        ),
+    ]
+    if state is not None:
+        entries.append(
+            PoolEntry(
+                name="mamba",
+                host_pool=state,
+                device_pool=None,
+                layer_mapper=lambda i: i,
+            )
+        )
+    return kv, index, state, HostPoolGroup(entries)
+
+
+def _t_wiring(rank, world, group):
+    """The shared state through the real wiring on every rank:
+    _apply_stack_result attaches it, HiCacheController.write/start_writing
+    submit, the scheduler tick (check_hicache_events) runs the ready-count
+    sync and pops the acks, HiCacheController.load/start_loading load. The
+    copies themselves are fakes (no GPU); the host pools, the memfd buffers
+    and the gloo collectives are real."""
+    from sglang.srt.mem_cache.hybrid_cache import hybrid_pool_assembler as assembler
+
+    kv, index, _, pool_group = _shared_pool_group()
     mamba = object()  # the per-rank state pool's place in the transfers
-    pool_group = HostPoolGroup(
-        [
-            PoolEntry(
-                name="kv",
-                host_pool=kv,
-                device_pool=None,
-                layer_mapper=lambda i: i,
-                is_primary_index_anchor=True,
-            ),
-            PoolEntry(
-                name="indexer",
-                host_pool=index,
-                device_pool=None,
-                layer_mapper=lambda i: i,
-            ),
-        ]
-    )
     cc = _controller(_transfers(kv, index, mamba), None)
     cc.mem_pool_host = kv
     cc.mem_pool_device_allocator = SimpleNamespace(
@@ -789,6 +811,50 @@ def _t_wiring(rank, world, group):
         except shk.SharedHostKVError as error:
             trace["violation"] = "raised: " + str(error)[:60]
     return trace
+
+
+def _t_real_transfers(rank, world, group):
+    """The reader's filter on the transfers that the real
+    HybridCacheController._l2_transfers builds from the HostPoolGroup that
+    attach_shared_host_kv reads (_t_wiring replaces _l2_transfers with a fixed
+    list): the readers submit the per-rank pool's transfer only, rank 0 all."""
+    from sglang.srt.mem_cache.hicache_storage import PoolTransfer
+    from sglang.srt.mem_cache.hybrid_cache.hybrid_cache_controller import (
+        HybridCacheController,
+    )
+
+    kv, index, state_pool, pool_group = _shared_pool_group(state_pool=True)
+    cc = _controller(None, None, cls=HybridCacheController)
+    cc.mem_pool_host = pool_group
+    with envs.SGLANG_HICACHE_SHARED_HOST_KV.override(True):
+        shk.attach_shared_host_kv(pool_group, cc)
+    state = shk.shared_host_kv_state(cc)
+    host = torch.arange(2 * PAGE, dtype=torch.int64)
+    pool_transfers = [
+        PoolTransfer(name="indexer", host_indices=host, device_indices=host.clone()),
+        PoolTransfer(
+            name="mamba",
+            host_indices=torch.tensor([1], dtype=torch.int64),
+            device_indices=torch.tensor([3], dtype=torch.int64),
+        ),
+    ]
+    names = {id(kv): "kv", id(index): "indexer", id(state_pool): "state"}
+
+    def label(transfer):
+        pool = transfer.host_pool
+        return names.get(id(pool), f"other {type(pool).__name__}")
+
+    built = [label(t) for t in cc._l2_transfers(host, host.clone(), pool_transfers)]
+    cc.write_queue.append(
+        CacheOperation(host, host.clone(), 7, 0, pool_transfers=pool_transfers)
+    )
+    cc.start_writing()
+    return {
+        "built": built,
+        "submitted": [[label(t) for t in sub] for sub in cc.l2_transfer_engine.d2h],
+        "acks": len(cc.ack_write_queue),
+        "skipped": state.skipped_transfers,
+    }
 
 
 class _GlooRowExchange:
@@ -1092,6 +1158,7 @@ _WORLDS = {
         ("gens_load_before_ack", _t_generations, ("load_before_write_ack", False)),
         ("torn_one_rank_gloo", _t_torn_one_rank, (2, "gloo")),
         ("torn_one_rank_shm", _t_torn_one_rank, (1, "shm")),
+        ("real_transfers", _t_real_transfers, ()),
         ("wiring", _t_wiring, ()),
     ],
     "placement": [
@@ -1624,6 +1691,19 @@ class TestRealWiring(unittest.TestCase):
                     value["violation"].startswith("raised: SHARED-HOST-KV torn read"),
                     value["violation"],
                 )
+
+    def test_reader_filter_holds_on_the_real_transfer_builder(self):
+        values = _assert_all_ok(self, _scenario("real_transfers"))
+        for rank, value in values.items():
+            with self.subTest(rank=rank):
+                self.assertEqual(value["acks"], 1)
+                if rank == 0:
+                    self.assertEqual(value["submitted"], [value["built"]])
+                    self.assertEqual(value["skipped"], 0)
+                else:
+                    self.assertEqual(value["submitted"], [["state"]])
+                    self.assertEqual(value["skipped"], 2)
+                self.assertEqual(value["built"], ["kv", "indexer", "state"])
 
 
 @_LINUX_ONLY
