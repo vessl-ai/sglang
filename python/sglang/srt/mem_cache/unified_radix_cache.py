@@ -2945,7 +2945,8 @@ class UnifiedRadixCache(BasePrefixCache):
 
         With SGLANG_HICACHE_SHARED_HOST_KV it also covers the host KV
         allocator's alloc/free order (``SharedHostKVState.combine_digest``),
-        and the value is a non-negative 62-bit hash of both."""
+        and the value is a non-negative 62-bit hash of both, plus bit 62 when
+        this rank found a torn read (``SharedHostKVState.raise_if_torn``)."""
         digest = self.tree_core.write_back_duplicate_reclaim_digest
         if (
             self.enable_storage
@@ -4319,6 +4320,10 @@ class UnifiedRadixCache(BasePrefixCache):
             if len(values) <= exchange.width:
                 rows = exchange.allgather(values)
                 shared_host_kv = self._shared_host_kv()
+                if shared_host_kv is not None:
+                    shared_host_kv.raise_if_torn(
+                        max((row[-1] << 32) | row[-2] for row in rows)
+                    )
                 if shared_host_kv is not None and not all(
                     row[-2:] == rows[0][-2:] for row in rows
                 ):
@@ -4350,6 +4355,9 @@ class UnifiedRadixCache(BasePrefixCache):
 
         count_values = list(map(int, ready_counts.tolist()))
         shared_host_kv = self._shared_host_kv()
+        if shared_host_kv is not None:
+            # -count_values[-1] is the largest digest of the step.
+            shared_host_kv.raise_if_torn(-count_values[-1])
         if shared_host_kv is not None and not (
             digest == count_values[-2] and digest == -count_values[-1]
         ):

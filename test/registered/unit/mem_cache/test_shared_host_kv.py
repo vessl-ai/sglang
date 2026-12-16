@@ -580,6 +580,26 @@ def _t_digest_sync(rank, world, group, divergent_rank):
     return {"outcomes": outcomes, "checks": state.digest_checks, "b": b.tolist()}
 
 
+def _sync_loads(state, group, world, load_acks):
+    """The real ready-count sync (gloo path) on a stub cache holding
+    ``load_acks`` (finished): a torn read in strict mode raises after it."""
+    done = _FakeEvent()
+    cc = SimpleNamespace(
+        ack_write_queue=[],
+        ack_load_queue=[
+            HiCacheAck(done, done, [i], shared_host=ack.shared_host)
+            for i, ack in enumerate(load_acks)
+        ],
+        shared_host_kv=state,
+    )
+    cache = _radix_stub(cc)
+    cache.attn_tp_group = group.cpu_group
+    cache.tp_group = group.cpu_group
+    cache.tp_world_size = world
+    with mock.patch.object(UnifiedRadixCache, "_shm_count_exchange", return_value=None):
+        cache._sync_hicache_ready_counts()
+
+
 def _t_generations(rank, world, group, scenario, strict):
     """``strict`` None keeps the default that SharedHostKVState.create reads."""
     anchor = _dummy_mla_pool()
@@ -608,7 +628,7 @@ def _t_generations(rank, world, group, scenario, strict):
             state.on_write_submit([], tokens)  # protocol violation
         dist.barrier()
         try:
-            state.on_ready_counts([], 0, [load_ack], 1)
+            _sync_loads(state, group, world, [load_ack])
         except shk.SharedHostKVError:
             return {"torn": state.torn_reads, "raised": True}
     elif scenario == "load_before_write_ack":
@@ -617,7 +637,7 @@ def _t_generations(rank, world, group, scenario, strict):
         dist.barrier()
         load_ack = SimpleNamespace(shared_host=state.on_load_submit(tokens))
         try:
-            state.on_ready_counts([], 0, [load_ack], 1)
+            _sync_loads(state, group, world, [load_ack])
         except shk.SharedHostKVError:
             return {"torn": state.torn_reads, "raised": True}
     return {"torn": state.torn_reads, "raised": False, "gens": state.gens[1:4].tolist()}
@@ -769,6 +789,52 @@ def _t_wiring(rank, world, group):
         except shk.SharedHostKVError as error:
             trace["violation"] = "raised: " + str(error)[:60]
     return trace
+
+
+class _GlooRowExchange:
+    """Stands in for ShmTagExchange across a gloo world: every rank gets every
+    rank's row, in rank order."""
+
+    width = 8
+
+    def allgather(self, values):
+        rows = [None] * dist.get_world_size()
+        dist.all_gather_object(rows, list(values))
+        return rows
+
+
+def _t_torn_one_rank(rank, world, group, torn_rank, path):
+    """Only ``torn_rank`` sees its load's generation words change (its
+    snapshot predates a rewrite that the other ranks' snapshots postdate).
+    Strict mode: every rank leaves the same ready-count sync with the same
+    torn-read error, on the gloo all-reduce and on the shm row exchange."""
+    anchor = _dummy_mla_pool()
+    state = shk.SharedHostKVState.create(
+        anchor_pool=anchor, shared_pools=[anchor], group=group
+    )
+    state.strict = True
+    info = state.on_load_submit(_pages_to_tokens([1, 2]))
+    if rank == torn_rank:
+        info.snapshot = info.snapshot + 2
+    done = _FakeEvent()
+    cc = SimpleNamespace(
+        ack_write_queue=[],
+        ack_load_queue=[HiCacheAck(done, done, [9], shared_host=info)],
+        shared_host_kv=state,
+    )
+    cache = _radix_stub(cc)
+    cache.attn_tp_group = group.cpu_group
+    cache.tp_group = group.cpu_group
+    cache.tp_world_size = world
+    exchange = _GlooRowExchange() if path == "shm" else None
+    with mock.patch.object(
+        UnifiedRadixCache, "_shm_count_exchange", return_value=exchange
+    ):
+        try:
+            cache._sync_hicache_ready_counts()
+        except shk.SharedHostKVError as error:
+            return {"raised": True, "message": str(error), "torn": state.torn_reads}
+    return {"raised": False, "message": "", "torn": state.torn_reads}
 
 
 def _t_placement_disagree(rank, world, group):
@@ -1024,6 +1090,8 @@ _WORLDS = {
         ("gens_overwrite_default", _t_generations, ("overwrite_during_load", None)),
         ("gens_overwrite_lenient", _t_generations, ("overwrite_during_load", False)),
         ("gens_load_before_ack", _t_generations, ("load_before_write_ack", False)),
+        ("torn_one_rank_gloo", _t_torn_one_rank, (2, "gloo")),
+        ("torn_one_rank_shm", _t_torn_one_rank, (1, "shm")),
         ("wiring", _t_wiring, ()),
     ],
     "placement": [
@@ -1455,13 +1523,48 @@ class TestTornReads(unittest.TestCase):
         )
         self.assertTrue(state.strict)
 
-    def test_strict_raises(self):
+    def test_strict_raises_after_the_exchange(self):
         state = _local_state(writer=False, strict=True)
         tokens = _pages_to_tokens([3])
         ack = SimpleNamespace(shared_host=state.on_load_submit(tokens))
         state.gens[3] = 5
-        with self.assertRaises(shk.SharedHostKVError):
-            state.on_ready_counts([], 0, [ack], 1)
+        state.on_ready_counts([], 0, [ack], 1)  # found, not raised yet
+        self.assertEqual(state.torn_reads, 1)
+        digest = state.combine_digest(0)
+        self.assertTrue(digest & shk.TORN_DIGEST_FLAG)
+        self.assertLess(digest, 1 << 63)  # -digest still fits the int64 reduce
+        with self.assertRaisesRegex(
+            shk.SharedHostKVError, r"torn read: 1 of 1 host pages.*stopping every"
+        ):
+            state.raise_if_torn(digest)
+        # A step whose largest digest has no flag raises nothing.
+        clean = _local_state(writer=False, strict=True)
+        clean.raise_if_torn(clean.combine_digest(0))
+        self.assertFalse(clean.combine_digest(0) & shk.TORN_DIGEST_FLAG)
+
+    def test_torn_read_on_one_rank_stops_every_rank_at_the_sync(self):
+        for key, torn_rank in (("torn_one_rank_gloo", 2), ("torn_one_rank_shm", 1)):
+            values = _assert_all_ok(self, _scenario(key))
+            for rank, value in values.items():
+                with self.subTest(path=key, rank=rank):
+                    self.assertTrue(value["raised"], value)
+                    self.assertIn("stopping every TP rank", value["message"])
+                    if rank == torn_rank:
+                        self.assertEqual(value["torn"], 2)
+                        self.assertTrue(
+                            value["message"].startswith(
+                                "SHARED-HOST-KV torn read: 2 of 2 host pages"
+                            ),
+                            value["message"],
+                        )
+                    else:
+                        self.assertEqual(value["torn"], 0)
+                        self.assertTrue(
+                            value["message"].startswith(
+                                "SHARED-HOST-KV torn read on another TP rank"
+                            ),
+                            value["message"],
+                        )
 
     def test_unfinished_acks_are_not_touched(self):
         state = _local_state(writer=True)

@@ -23,9 +23,11 @@ through ``/proc/<pid>/fd/<fd>``. The rest of HiCache keeps running per rank:
   even once its copy has finished (before the ack count leaves the rank); a
   loading rank records the words when it submits a load and compares them when
   its copy has finished (again before its ack count leaves the rank). A changed
-  or odd word is a torn read: it raises ``SharedHostKVError`` and stops the
-  server, like a digest mismatch. ``SGLANG_HICACHE_SHARED_HOST_KV_STRICT=0``
-  only counts it in ``torn_reads`` and logs it.
+  or odd word is a torn read. The rank that finds it sets a flag bit in its
+  digest on the same per-step sync, and after that exchange every rank raises
+  ``SharedHostKVError`` and the server stops, like a digest mismatch.
+  ``SGLANG_HICACHE_SHARED_HOST_KV_STRICT=0`` only counts it in ``torn_reads``
+  and logs it.
 
 Per-rank pools (the Mamba/KDA state pool, which is TP-sharded) are untouched.
 
@@ -106,6 +108,9 @@ _SYS_MBIND = {"x86_64": 237, "aarch64": 235}
 
 _MASK62 = (1 << 62) - 1
 _MASK64 = (1 << 64) - 1
+# Set in this rank's per-step sync digest when it found a torn read in strict
+# mode; the combined digest itself stays below it (``combine_digest``).
+TORN_DIGEST_FLAG = 1 << 62
 
 
 class SharedHostKVError(RuntimeError):
@@ -1076,6 +1081,8 @@ class SharedHostKVState:
         self.skipped_transfers = 0
         self.released_writes = 0
         self.checked_loads = 0
+        # This step's first torn read in strict mode, raised by raise_if_torn.
+        self._torn_message: Optional[str] = None
 
     @classmethod
     def create(
@@ -1203,11 +1210,15 @@ class SharedHostKVState:
             f"generation at submit {info.snapshot[bad][:8].tolist()}, "
             f"now {now[bad][:8].tolist()}"
         )
-        if self.strict:
-            raise SharedHostKVError(
-                message + f"; stopping ({SHARED_HOST_KV_ENV}_STRICT=0 only logs it)"
-            )
-        logger.warning(message)
+        if not self.strict:
+            logger.warning(message)
+            return
+        # Not raised here: the other ranks would wait for this rank in the
+        # step's ready-count exchange, and a rank that read the words after
+        # the rewrite has nothing to detect. combine_digest sends a flag on the
+        # same exchange instead, and every rank raises after it.
+        if self._torn_message is None:
+            self._torn_message = message
 
     # -- per-step hook --------------------------------------------------------
 
@@ -1215,7 +1226,9 @@ class SharedHostKVState:
         self, write_acks: Sequence, n_write: int, load_acks: Sequence, n_load: int
     ) -> None:
         """Run on each rank after it counted its finished acks, before the
-        counts are reduced across ranks: no peer can act on these acks yet."""
+        counts are reduced across ranks: no peer can act on these acks yet.
+        A torn read found here (strict mode) is raised after the exchange, on
+        every rank, by raise_if_torn."""
         if self.is_writer:
             for ack in itertools.islice(write_acks, n_write):
                 info = getattr(ack, "shared_host", None)
@@ -1230,8 +1243,32 @@ class SharedHostKVState:
     # -- digest -------------------------------------------------------------
 
     def combine_digest(self, base: int) -> int:
+        """This rank's per-step sync digest. Bit 62 (``TORN_DIGEST_FLAG``) is
+        set when on_ready_counts found a torn read in strict mode."""
         self.digest_checks += 1
-        return combine_digest(base, self.anchor_pool.alloc_digest)
+        digest = combine_digest(base, self.anchor_pool.alloc_digest)
+        if self._torn_message is not None:
+            digest |= TORN_DIGEST_FLAG
+        return digest
+
+    def raise_if_torn(self, max_digest: int) -> None:
+        """After the ready-count exchange, on every rank: stop when the largest
+        sync digest of the step carries ``TORN_DIGEST_FLAG``, so every rank
+        raises at the same point whichever rank found the torn read."""
+        if not max_digest & TORN_DIGEST_FLAG:
+            return
+        message = self._torn_message
+        self._torn_message = None
+        if message is None:
+            message = (
+                "SHARED-HOST-KV torn read on another TP rank in this step; this "
+                f"rank (group rank {self.group.rank_in_group}) found none, the "
+                "rank that found it names the pages in its error"
+            )
+        raise SharedHostKVError(
+            message
+            + f"; stopping every TP rank ({SHARED_HOST_KV_ENV}_STRICT=0 only logs it)"
+        )
 
     def raise_digest_mismatch(self, detail: str) -> None:
         raise SharedHostKVError(
