@@ -782,7 +782,7 @@ class UnifiedCacheLinkerWrapper:
             return True
         end = self.withhold_state_path_end
         if end and tree_core.collect_path_info([node_id])[0][-1].path_end == end:
-            policy.count("l3_state_skipped")
+            policy.count_l3_skip(tree_core, node_id)
             return True
         return False
 

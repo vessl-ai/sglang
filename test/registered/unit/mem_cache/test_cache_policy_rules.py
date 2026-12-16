@@ -1273,7 +1273,8 @@ class TestBoundaryStates(CustomTestCase):
                     pipeline.flush_pending_writes()
                     self.assertFalse(pipeline.pending_write_queue)
                     self.assertFalse(pipeline.inflight_backup_pools.get(mid))
-                    self.assertEqual(rt.counters["l3_state_skipped"], 2)
+                    # The same node's state: counted once (review r4 F3).
+                    self.assertEqual(rt.counters["l3_state_skipped"], 1)
 
     @staticmethod
     def _snapshot(node_id):
@@ -1362,7 +1363,8 @@ class TestBoundaryStates(CustomTestCase):
                     wrapper.offload_nodes([mid, end])
                 self.assertEqual(sent, [(mid, [PoolName.KV]), (end, [PoolName.KV, PoolName.MAMBA])])
                 self.assertEqual(wrapper.withhold_state_path_end, 0)
-                self.assertEqual(rt.counters["l3_state_skipped"], 2)
+                # mid's state was left out twice, counted once (review r4 F3).
+                self.assertEqual(rt.counters["l3_state_skipped"], 1)
                 # The cache names the end only for a pending extra state.
                 cache.linker = SimpleNamespace(withhold_state_at=lambda e: ("withhold", e))
                 req = SimpleNamespace(policy_picked={12: "h", 20: "c"})
