@@ -95,16 +95,41 @@ class CachePolicyParams:
         return hashlib.sha256(self.canonical_json().encode()).hexdigest()[:16]
 
 
+def _compact_value(text: str):
+    """A ``key:value`` value: int, then float, then bool (true/false), else the
+    string itself."""
+    for cast in (int, float):
+        try:
+            return cast(text)
+        except ValueError:
+            pass
+    if text.lower() in ("true", "false"):
+        return text.lower() == "true"
+    return text
+
+
 def load_cache_policy_params(raw: Optional[str]) -> CachePolicyParams:
     """Parse SGLANG_CACHE_POLICY: empty = defaults, ``@path`` = a JSON file,
-    else inline JSON. Unknown keys are an error."""
+    ``{...}`` = inline JSON, else a compact ``key:value,key:value`` list (the
+    only form a launcher whose env values allow just ``[A-Za-z0-9._,:-]``
+    can pass). Unknown keys are an error."""
     raw = (raw or "").strip()
     if not raw:
         return CachePolicyParams()
     if raw.startswith("@"):
         with open(raw[1:]) as f:
             raw = f.read()
-    data = json.loads(raw)
+    if raw.lstrip().startswith("{"):
+        data = json.loads(raw)
+    else:
+        data = {}
+        for item in raw.split(","):
+            if not item.strip():
+                continue
+            key, sep, value = item.partition(":")
+            if not sep or not key.strip():
+                raise ValueError(f"SGLANG_CACHE_POLICY item {item!r} is not key:value")
+            data[key.strip()] = _compact_value(value.strip())
     if not isinstance(data, dict):
         raise ValueError("SGLANG_CACHE_POLICY must be a JSON object")
     known = {f.name for f in dataclasses.fields(CachePolicyParams)}
@@ -112,6 +137,35 @@ def load_cache_policy_params(raw: Optional[str]) -> CachePolicyParams:
     if unknown:
         raise ValueError(f"unknown SGLANG_CACHE_POLICY keys: {unknown}")
     return CachePolicyParams(**data)
+
+
+def agree_across_ranks(digest_hex: str, cpu_group) -> None:
+    """Abort unless every rank of ``cpu_group`` computed the same decision
+    config digest (design Q7): MIN and MAX of its first 60 bits, all-reduced
+    over the CPU group, must match. A rule that changes cache decisions
+    must decide the same thing on every rank, so its parameters (and every
+    derived input such as resolved token ids) must be identical; a rank that
+    read another file or tokenizer stops the server here instead of
+    diverging silently later."""
+    if cpu_group is None:
+        return
+    import torch
+    import torch.distributed as dist
+
+    if not dist.is_initialized() or dist.get_world_size(group=cpu_group) <= 1:
+        return
+    value = int(digest_hex[:15], 16)
+    lo = torch.tensor([value], dtype=torch.int64)
+    hi = torch.tensor([value], dtype=torch.int64)
+    dist.all_reduce(lo, op=dist.ReduceOp.MIN, group=cpu_group)
+    dist.all_reduce(hi, op=dist.ReduceOp.MAX, group=cpu_group)
+    if int(lo.item()) != value or int(hi.item()) != value:
+        raise RuntimeError(
+            "SGLANG_CACHE_POLICY decision config differs across ranks "
+            f"(this rank {digest_hex[:15]}, min {int(lo.item()):015x}, "
+            f"max {int(hi.item()):015x}); every rank must read the same "
+            "SGLANG_CACHE_POLICY* env, files and tokenizer"
+        )
 
 
 # ---- prompt tail class (stored in the prompt-end node, u8) ----
@@ -216,9 +270,21 @@ class CachePolicyRuntime:
 
     # ---- setup ----
 
-    def attach(self, tree_cache) -> bool:
+    def decision_config(self) -> dict[str, Any]:
+        """Everything a rank-replicated decision depends on besides the tree
+        and the request stream: the parameters and the rule switches."""
+        return {"params": dataclasses.asdict(self.params)}
+
+    def decision_digest(self) -> str:
+        blob = json.dumps(self.decision_config(), sort_keys=True, separators=(",", ":"))
+        return hashlib.sha256(blob.encode()).hexdigest()
+
+    def attach(self, tree_cache, cpu_group=None) -> bool:
         """Turn the statistics on in ``tree_cache``'s tree core. A cache
-        without statistics (another cache type, an old extension) stays off."""
+        without statistics (another cache type, an old extension) stays off.
+        ``cpu_group``: the TP CPU group whose ranks must agree on the decision
+        config (``agree_across_ranks``); None skips the check (one rank,
+        tests)."""
         if not self.stats_on or tree_cache is None:
             return False
         tree_core = getattr(tree_cache, "tree_core", None)
@@ -247,13 +313,17 @@ class CachePolicyRuntime:
             return False
         self.tree_core = tree_core
         self.page_size = max(1, int(getattr(tree_cache, "page_size", 1) or 1))
+        # Before any decision: every rank must hold the same config.
+        agree_across_ranks(self.decision_digest(), cpu_group)
         self.enabled = True
         obs.summary_hooks.append(self.summary_blocks)
         logger.info(
-            "Cache policy statistics on (stage 1, no behaviour change): "
-            "params %s digest %s dryrun=%s export_evictions=%s",
+            "Cache policy statistics on: params %s digest %s decision digest %s "
+            "(agreed across ranks: %s) dryrun=%s export_evictions=%s",
             p.canonical_json(),
             p.digest(),
+            self.decision_digest()[:16],
+            cpu_group is not None,
             self.dryrun_on,
             self.export_evictions,
         )
@@ -425,6 +495,7 @@ class CachePolicyRuntime:
         self.drain_evictions()
         block: dict[str, Any] = {
             "params_digest": p.digest(),
+            "decision_digest": self.decision_digest()[:16],
             "counters": dict(self.counters),
             "us": {k: round(v / 1000.0, 1) for k, v in self.ns.items()},
             "snapshot_us": round(snap_ns / 1000.0, 1),

@@ -725,8 +725,9 @@ class Scheduler(
         self.disable_radix_cache = result.disable_radix_cache
         self.tree_cache = result.tree_cache
         self.mm_prefix_page_size = self._mm_cache_proof_page_size()
-        # INF-1099 stage 1: node reuse statistics; no behaviour change.
-        get_cache_policy().attach(self.tree_cache)
+        # INF-1099: node reuse statistics and the cache-policy rules; the TP
+        # CPU group's ranks must agree on the policy's decision config.
+        get_cache_policy().attach(self.tree_cache, getattr(self, "tp_cpu_group", None))
         if self.enable_hierarchical_cache:
             cache_controller = self.tree_cache.cache_controller
             if cache_controller is not None:
