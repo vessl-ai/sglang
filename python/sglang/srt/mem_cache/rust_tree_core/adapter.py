@@ -1286,6 +1286,15 @@ class RustUnifiedTreeCore(UnifiedTreeCoreInterface):
 
     # ---- Placement-policy statistics (INF-1099 stage 1) ----
 
+    def policy_methods(self) -> frozenset:
+        """The policy methods this adapter defines and the loaded binding
+        has: each forwards to the binding method of the same name, so a
+        module built before a method existed lacks it although the adapter
+        defines it (an overlay whose Python is newer than its .so)."""
+        return frozenset(
+            name for name in super().policy_methods() if hasattr(self._binding, name)
+        )
+
     def set_policy_params(
         self,
         enabled: bool,

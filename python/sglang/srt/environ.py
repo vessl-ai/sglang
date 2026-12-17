@@ -994,6 +994,12 @@ class Envs:
     # fan-out, release stamps), a cache clock stamped once on attention-TP
     # rank 0, and with SGLANG_CACHE_OBS=1 a "nodestats"/"policy" block in the
     # CACHEOBS summary. Changes no cache decision. Off: no field is touched.
+    # Startup (every switch below): every TP and PP rank checks that it holds
+    # the same config. A rank whose tree core lacks a method the requested
+    # rules (S1, any S2 kind, S4) call while serving
+    # (cache_policy.CORE_METHODS_*) stops every rank with the same error. A stats-only run on a tree core without the
+    # statistics stays off, and so does a cache without a tree core (PD
+    # decode's default chunk cache).
     SGLANG_CACHE_POLICY_STATS = EnvBool(False)
     # Policy parameters: inline JSON or "@/path.json" (cache_policy.py,
     # CachePolicyParams); empty keeps the defaults.
@@ -1006,17 +1012,16 @@ class Envs:
     # nothing else is left) and back up each pinned GPU-only state to DRAM.
     # Thresholds in SGLANG_CACHE_POLICY (x_s, y_on/y_off, f_on/f_off,
     # state_pin_slots, pin_period_s). Turns the statistics on. Needs a tree
-    # core that takes the rules; with one that cannot, the server stops at
-    # startup. Off: unchanged.
+    # core with the rules, or the server stops at startup. Off: unchanged.
     SGLANG_CACHE_POLICY_STATE_PIN = EnvBool(False)
     # Stage 2, S2: boundary states, a comma list of kinds (w23 names):
     # c = cut a final extend at its branch point, so its state and the prompt
     # end are both published and the whole prompt is inserted; m = a state at
     # the newest message's start; h = a state at the end of the system part
     # (shared harness), both found by role tokens; p = keep S2/S4 states out
-    # of the per-path state cap (like S1, needs a tree core that takes the
-    # rules, or the server stops at startup). Empty: off, unchanged. Turns
-    # the stats on.
+    # of the per-path state cap. Every kind needs a tree core with the rules,
+    # or the server stops at startup. Empty: off, unchanged. Turns the stats
+    # on.
     SGLANG_CACHE_POLICY_BOUNDARY_STATES = EnvStr("")
     # S2/S4: a position inside a request's final extend may cut the extend
     # there (one more scheduling round for that request; at most one cut per
@@ -1029,7 +1034,8 @@ class Envs:
     SGLANG_CACHE_POLICY_ROLE_TOKENS = EnvStr("")
     # Stage 2, S4: a state at every multiple of s4_interval tokens (default
     # 32768) a prefill crosses, within s4_states_per_s (SGLANG_CACHE_POLICY).
-    # Turns the stats on. Off: unchanged.
+    # Turns the stats on. Needs a tree core with the rules, or the server
+    # stops at startup. Off: unchanged.
     SGLANG_CACHE_POLICY_MID_STATES = EnvBool(False)
     # Also write the extra states (S2 m and h, S4) to L3. Off (default): they
     # stay in GPU/DRAM and their nodes' L3 files carry KV only (HiCache in
