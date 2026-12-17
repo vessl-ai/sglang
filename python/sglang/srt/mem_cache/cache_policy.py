@@ -99,6 +99,24 @@ class CachePolicyParams:
     s4_burst: float = 16.0
 
     def __post_init__(self):
+        # Types first: a float such as 32768.0 in an integer field would pass
+        # the range checks below and fail at the first request instead, and
+        # bool is an int subclass (true would read as 1). A bad value raises
+        # here, while the runtime reads its config, so every rank reports it
+        # at the startup check (`get_cache_policy`, STARTUP_CONFIG).
+        for field in dataclasses.fields(self):
+            value = getattr(self, field.name)
+            if field.type in (int, "int"):
+                ok, want = type(value) is int, "an integer"
+            elif field.type in (float, "float"):
+                ok, want = type(value) in (int, float), "a number"
+            else:
+                continue
+            if not ok:
+                raise ValueError(
+                    f"{field.name} must be {want}, got {type(value).__name__} "
+                    f"{value!r}"
+                )
         if not self.half_life_s > 0:
             raise ValueError("half_life_s must be positive")
         if not 0.0 <= self.gap_alpha <= 1.0:
@@ -112,7 +130,7 @@ class CachePolicyParams:
             "kv_pin_tokens_host",
             "s2_min_fanout",
         ):
-            if int(getattr(self, name)) < 0:
+            if getattr(self, name) < 0:
                 raise ValueError(f"{name} must be >= 0")
         if self.f_on > 0xFFFF or self.s2_min_fanout > 0xFFFF:
             raise ValueError("f_on and s2_min_fanout must fit in 16 bits")
