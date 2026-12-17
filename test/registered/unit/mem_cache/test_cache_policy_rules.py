@@ -2,9 +2,12 @@
 rules that change cache decisions.
 
 - 2-0b: the decision config is identical on every TP and PP rank or the
-  server stops; a rank that cannot read its config, or whose tree core lacks
-  a method a requested rule calls (one check up front), stops every rank
-  with the same error; the compact parameter form.
+  server stops; a rank that cannot read its config, whose tree core lacks
+  a method a requested rule calls (one check up front), or that lacks an
+  input a requested S2/S4 kind needs (role tokens, Mamba state) stops every
+  rank with the same error; the compact parameter form; parameters of the
+  wrong type or not finite are config errors, and an int in a float field
+  digests as the float.
 - S2 (kinds c, m, h) and S4: positions from role tokens and the interval;
   a non-final checkpoint at a position is published (and leases its slot)
   while the final insert still publishes the prompt end; the adder cuts a
@@ -41,6 +44,7 @@ from array import array
 from collections import deque
 from datetime import timedelta
 from types import MethodType, SimpleNamespace
+from typing import Optional
 from unittest.mock import MagicMock, patch
 
 import torch
@@ -488,6 +492,53 @@ def _startup_worker(rank, rendezvous, arg_by_rank, out):
         torch.distributed.destroy_process_group()
 
 
+def _write_model_dir(path, tokenizer):
+    """A model directory at ``path`` whose tokenizer.json adds the tokens of
+    ``tokenizer`` ({content: id}), holds ``tokenizer`` as raw text (str), or
+    is missing (None)."""
+    os.makedirs(path)
+    if tokenizer is None:
+        return
+    with open(os.path.join(path, "tokenizer.json"), "w") as f:
+        if isinstance(tokenizer, str):
+            f.write(tokenizer)
+        else:
+            added = [{"id": i, "content": c} for c, i in tokenizer.items()]
+            json.dump({"added_tokens": added}, f)
+
+
+def _served_model(path):
+    """Make ``path`` the served model for the tokenizer.json lookup."""
+    return patch(
+        "sglang.srt.runtime_context.get_server_args",
+        return_value=SimpleNamespace(tokenizer_path=None, model_path=path),
+    )
+
+
+def _role_token_worker(rank, rendezvous, tokenizer_by_rank, out):
+    """`attach` with boundary kinds m and h and no
+    SGLANG_CACHE_POLICY_ROLE_TOKENS, on a rank whose model directory has the
+    tokenizer.json of ``tokenizer_by_rank[rank]`` (`_write_model_dir`)."""
+    torch.distributed.init_process_group(
+        "gloo",
+        init_method=f"file://{rendezvous}",
+        rank=rank,
+        world_size=2,
+        timeout=timedelta(seconds=60),
+    )
+    try:
+        model = os.path.join(os.path.dirname(rendezvous), f"model-{rank}")
+        _write_model_dir(model, tokenizer_by_rank[rank])
+        with _served_model(model):
+            rt = reset_cache_policy_for_test(True, boundary_kinds=frozenset("mh"))
+            tree_cache = _fake_tree_cache(_fake_core(POLICY_METHODS))
+            out.put((rank, _outcome(
+                lambda: rt.attach(tree_cache, torch.distributed.group.WORLD)
+            )))
+    finally:
+        torch.distributed.destroy_process_group()
+
+
 def _grid_worker(rank, rendezvous, raw_by_rank, out):
     """A TP 2 x PP 2 server: ranks {0, 1} and {2, 3} are the TP groups of
     stages 0 and 1, {0, 2} and {1, 3} the PP groups. `attach` gets the two
@@ -605,6 +656,67 @@ class TestParamsAgreement(CustomTestCase):
                 load_cache_policy_params(raw)
         p = load_cache_policy_params('{"s4_interval": 16384, "y_on": 3, "x_s": 1.5}')
         self.assertEqual((p.s4_interval, p.y_on, p.x_s), (16384, 3, 1.5))
+
+    def test_a_float_that_is_not_finite_is_a_config_error(self):
+        """Review r7 F2: both config forms accept NaN and inf, and NaN passed
+        the S4 range check (s4_burst:nan stopped S4 for good,
+        s4_states_per_s:nan lifted its budget; pin_cost_bonus:inf broke the
+        pinned states' order). No float field gives them a meaning, so every
+        float field must be finite; a large finite value is accepted."""
+        floats = [
+            f.name
+            for f in dataclasses.fields(CachePolicyParams)
+            if f.type in (float, "float")
+        ]
+        self.assertIn("s4_burst", floats)
+        for name in floats:
+            for raw in (
+                f"{name}:nan",
+                f"{name}:inf",
+                f"{name}:-inf",
+                f'{{"{name}": NaN}}',
+                f'{{"{name}": Infinity}}',
+                f'{{"{name}": 1e400}}',
+                f'{{"{name}": 1{"0" * 400}}}',
+            ):
+                with self.subTest(raw=raw[:40]), self.assertRaisesRegex(
+                    ValueError, rf"^{name} must be finite, got "
+                ):
+                    load_cache_policy_params(raw)
+        p = load_cache_policy_params("x_s:1e18,s4_burst:1e18,s4_states_per_s:1e18")
+        self.assertEqual((p.x_s, p.s4_burst, p.s4_states_per_s), (1e18, 1e18, 1e18))
+
+    def test_an_int_in_a_float_field_digests_as_the_float(self):
+        """Review r7 F3: x_s:900 parsed as int 900 and {"x_s": 900.0} as
+        900.0; the digests differed, so two ranks with equivalent configs
+        stopped with "decision config differs". A float field now stores a
+        float. A field of a type __post_init__ does not check is refused."""
+        as_int = load_cache_policy_params("x_s:900,y_on:4,s4_burst:16")
+        as_float = load_cache_policy_params('{"x_s": 900.0, "y_on": 4.0, "s4_burst": 16.0}')
+        self.assertEqual(as_int.canonical_json(), as_float.canonical_json())
+        self.assertEqual(as_int.digest(), CachePolicyParams().digest())
+        for f in dataclasses.fields(CachePolicyParams):
+            if f.type in (float, "float"):
+                self.assertIs(type(getattr(as_int, f.name)), float, f.name)
+        self.assertEqual(
+            reset_cache_policy_for_test(True, raw_params="x_s:900").decision_digest(),
+            reset_cache_policy_for_test(True, raw_params='{"x_s": 900.0}').decision_digest(),
+        )
+        self.assertEqual(
+            _run_two_ranks(["x_s:900", '{"x_s": 900.0}']), {0: "ok", 1: "ok"}
+        )
+        for annotation in (bool, str, Optional[int]):
+            with self.subTest(annotation=annotation):
+                extended = dataclasses.make_dataclass(
+                    "Extended",
+                    [("extra", annotation, dataclasses.field(default=None))],
+                    bases=(CachePolicyParams,),
+                    frozen=True,
+                )
+                with self.assertRaisesRegex(
+                    TypeError, r"CachePolicyParams\.extra: add a type check"
+                ):
+                    extended()
 
     def test_digest_covers_the_params(self):
         a = reset_cache_policy_for_test(True, raw_params="y_on:3").decision_digest()
@@ -762,6 +874,109 @@ class TestParamsAgreement(CustomTestCase):
             rt.attach(_fake_tree_cache(core))
         self.assertIn("lacks methods the requested", str(ctx.exception))
 
+    def test_a_requested_kind_without_its_input_is_a_config_error(self):
+        """Review r7 F1, one process: a requested S2/S4 kind on a tree
+        without Mamba state, and kinds m and h whose role tokens do not
+        resolve, stop at startup with the cause in this rank's error instead
+        of turning off with a warning. The tokenizer read error (missing or
+        unparsable file) reaches the error; the observer's own lookup stays
+        best effort."""
+        self.addCleanup(reset_cache_policy_for_test, False)
+        no_mamba = SimpleNamespace(
+            tree_core=_fake_core(POLICY_METHODS), page_size=PAGE, components={}
+        )
+        rule_sets = {
+            "c": {"boundary_kinds": frozenset("c")},
+            "m": {"boundary_kinds": frozenset("m")},
+            "h": {"boundary_kinds": frozenset("h")},
+            "S4": {"mid_states": True},
+        }
+        for name, rules in rule_sets.items():
+            with self.subTest(rules=name):
+                rt = reset_cache_policy_for_test(True, role_tokens=ROLES, **rules)
+                with self.assertRaises(RuntimeError) as ctx:
+                    rt.attach(no_mamba)
+                msg = str(ctx.exception)
+                self.assertIn("could not read its SGLANG_CACHE_POLICY", msg)
+                self.assertIn("This rank: SGLANG_CACHE_POLICY_BOUNDARY_STATES", msg)
+                self.assertIn("SimpleNamespace holds no Mamba state", msg)
+                self.assertFalse(rt.enabled)
+        # Kind p alone adds no state, so it needs no Mamba state.
+        rt = reset_cache_policy_for_test(True, boundary_kinds=frozenset("p"))
+        self.assertTrue(rt.attach(no_mamba))
+
+        glm = {"<|user|>": USER, "<|observation|>": OBS}
+        with tempfile.TemporaryDirectory() as tmp:
+
+            def attach_mh(tokenizer, kinds="mh", **rules):
+                model = os.path.join(tmp, f"model-{len(os.listdir(tmp))}")
+                _write_model_dir(model, tokenizer)
+                with _served_model(model):
+                    rt = reset_cache_policy_for_test(
+                        True, boundary_kinds=frozenset(kinds), **rules
+                    )
+                    tree_cache = _fake_tree_cache(_fake_core(POLICY_METHODS))
+                    try:
+                        return rt, model, rt.attach(tree_cache), None
+                    except RuntimeError as e:
+                        return rt, model, False, e
+
+            for tokenizer, cause in (
+                (None, "FileNotFoundError"),
+                ("{", "JSONDecodeError"),
+                ({"<|assistant|>": ASSIST}, None),
+            ):
+                with self.subTest(tokenizer=tokenizer):
+                    rt, model, on, err = attach_mh(tokenizer)
+                    self.assertFalse(on)
+                    self.assertFalse(rt.enabled)
+                    msg = str(err)
+                    self.assertTrue(msg.startswith("Cache policy startup failed on a rank"), msg)
+                    self.assertIn("could not read its SGLANG_CACHE_POLICY", msg)
+                    self.assertIn("This rank: boundary kinds m and h need role tokens", msg)
+                    self.assertIn("set SGLANG_CACHE_POLICY_ROLE_TOKENS", msg)
+                    if cause is None:
+                        self.assertIn("tokenizer.json has no <|user|> token", msg)
+                    else:
+                        tokenizer_json = os.path.join(model, "tokenizer.json")
+                        self.assertIn(f"cannot read {tokenizer_json}: {cause}", msg)
+                        # The read error is chained to the startup error.
+                        self.assertEqual(
+                            type(err.__cause__.__cause__).__name__, cause
+                        )
+            # Resolved from tokenizer.json, given in the env, or not needed.
+            rt, _, on, err = attach_mh(glm)
+            self.assertEqual((on, err, rt.role_tokens), (True, None, ROLES))
+            rt, _, on, err = attach_mh(None, role_tokens=(7,))
+            self.assertEqual((on, err, rt.role_tokens), (True, None, (7,)))
+            rt, _, on, err = attach_mh(None, kinds="c", mid_states=True)
+            self.assertEqual((on, err), (True, None))
+            # The observer's lookup still turns a missing file into {}.
+            model = os.path.join(tmp, "observer")
+            _write_model_dir(model, None)
+            with _served_model(model):
+                self.assertEqual(reset_cache_observer_for_test(True).special_ids(), {})
+            reset_cache_observer_for_test(False)
+
+    def test_a_requested_kind_without_its_input_stops_every_rank(self):
+        """Review r7 F1, two ranks: a rank whose tokenizer.json is missing
+        stopped with "decision config differs" (its m and h were dropped and
+        its own read error swallowed), and when it was missing on every rank
+        the server served with m and h off. Now both cases stop every rank
+        with the config failure, the failed rank with its own cause."""
+        glm = {"<|user|>": USER, "<|observation|>": OBS}
+        self.assertEqual(
+            _run_two_ranks([glm, None], _role_token_worker),
+            {0: ("fail", "config", False), 1: ("fail", "config", True)},
+        )
+        self.assertEqual(
+            _run_two_ranks([None, None], _role_token_worker),
+            {0: ("fail", "config", True), 1: ("fail", "config", True)},
+        )
+        self.assertEqual(
+            _run_two_ranks([glm, glm], _role_token_worker), {0: "on", 1: "on"}
+        )
+
     def test_each_tree_core_reports_its_policy_methods(self):
         """The cores' own report the check reads: the Python core and the
         Rust module built from this head have every method; the Rust adapter
@@ -823,6 +1038,13 @@ class TestParamsAgreement(CustomTestCase):
             _run_two_ranks([(bad, False), (bad, False)], _startup_worker),
             {0: ("fail", "config", True), 1: ("fail", "config", True)},
         )
+        # Review r7 F2: so is NaN in a float field (before the fix every
+        # rank started, and the S4 budget limited nothing).
+        nan = {**good, "SGLANG_CACHE_POLICY": "s4_states_per_s:nan"}
+        self.assertEqual(
+            _run_two_ranks([(nan, False), (nan, False)], _startup_worker),
+            {0: ("fail", "config", True), 1: ("fail", "config", True)},
+        )
 
     def test_a_config_that_cannot_be_read_is_held_until_attach(self):
         """Review r5 F3, one process: `get_cache_policy` does not raise for a
@@ -837,6 +1059,7 @@ class TestParamsAgreement(CustomTestCase):
             {"SGLANG_CACHE_POLICY_BOUNDARY_STATES": "x"},
             {"SGLANG_CACHE_POLICY_MID_STATES": "1", "SGLANG_CACHE_POLICY": "s4_interval:32768.0"},
             {"SGLANG_CACHE_POLICY_STATS": "1", "SGLANG_CACHE_POLICY": "s4_interval:true"},
+            {"SGLANG_CACHE_POLICY_MID_STATES": "1", "SGLANG_CACHE_POLICY": "s4_burst:nan"},
         )
         for env in cases:
             with self.subTest(env=env), patch.dict(os.environ, {}):
