@@ -4,10 +4,14 @@ rules that change cache decisions.
 - 2-0b: the decision config is identical on every TP and PP rank or the
   server stops; a rank that cannot read its config, whose tree core lacks
   a method a requested rule calls (one check up front), or that lacks an
-  input a requested S2/S4 kind needs (role tokens, Mamba state) stops every
-  rank with the same error; the compact parameter form; parameters of the
-  wrong type or not finite are config errors, and an int in a float field
-  digests as the float.
+  input a requested rule needs (role tokens, Mamba state) stops every rank
+  with the same error; so does a requested rule that cannot act on the
+  server (no tree core, a disabled radix cache, S2/S4 without chunked
+  prefill, S1 with the session radix cache), except on a PD decode server,
+  which turns such rules off with one warning; the compact parameter form;
+  parameters of the wrong type, not finite, or (pin_cost_bonus) beyond the
+  cost precision are config errors, and an int in a float field digests as
+  the float.
 - S2 (kinds c, m, h) and S4: positions from role tokens and the interval;
   a non-final checkpoint at a position is published (and leases its slot)
   while the final insert still publishes the prompt end; the adder cuts a
@@ -492,6 +496,51 @@ def _startup_worker(rank, rendezvous, arg_by_rank, out):
         torch.distributed.destroy_process_group()
 
 
+def _cache_of(kind, applied=None):
+    """A fake cache for the startup checks of review r8: "tree" (a tree core
+    with every method and a Mamba component, `_fake_tree_cache`), "none" (no
+    tree core), "disabled" (a disabled radix cache, as PD decode's default),
+    "no_mamba" (no Mamba component) or "session" (the session radix cache)."""
+    if kind == "none":
+        return SimpleNamespace(page_size=PAGE)
+    cache = _fake_tree_cache(_fake_core(POLICY_METHODS, applied))
+    if kind == "disabled":
+        cache.disable = True
+    elif kind == "no_mamba":
+        cache.components = {}
+    elif kind == "session":
+        cache.enable_session_radix_cache = True
+    else:
+        assert kind == "tree", kind
+    return cache
+
+
+def _cannot_act_worker(rank, rendezvous, arg_by_rank, out):
+    """`attach` with the switches ``rules`` on a rank whose cache is
+    `_cache_of(kind)`, with the attach keyword arguments ``kw`` (the role and
+    chunked prefill, as the scheduler passes them): (outcome, the rules
+    handed to the core, the rule switches left on)."""
+    torch.distributed.init_process_group(
+        "gloo",
+        init_method=f"file://{rendezvous}",
+        rank=rank,
+        world_size=2,
+        timeout=timedelta(seconds=60),
+    )
+    try:
+        rules, kind, kw = arg_by_rank[rank]
+        applied = []
+        rt = reset_cache_policy_for_test(True, role_tokens=ROLES, **rules)
+        tree_cache = _cache_of(kind, applied)
+        outcome = _outcome(
+            lambda: rt.attach(tree_cache, torch.distributed.group.WORLD, **kw)
+        )
+        left = (rt.state_pin, "".join(sorted(rt.boundary_kinds)), rt.mid_states)
+        out.put((rank, (outcome, applied, left)))
+    finally:
+        torch.distributed.destroy_process_group()
+
+
 def _write_model_dir(path, tokenizer):
     """A model directory at ``path`` whose tokenizer.json adds the tokens of
     ``tokenizer`` ({content: id}), holds ``tokenizer`` as raw text (str), or
@@ -686,6 +735,45 @@ class TestParamsAgreement(CustomTestCase):
         p = load_cache_policy_params("x_s:1e18,s4_burst:1e18,s4_states_per_s:1e18")
         self.assertEqual((p.x_s, p.s4_burst, p.s4_states_per_s), (1e18, 1e18, 1e18))
 
+    def test_pin_cost_bonus_stays_within_the_cost_precision(self):
+        """Review r8 F4: pin_cost_bonus is added to state_cost priorities
+        (seconds of prefill), so its float step is the resolution left to
+        the pinned states' own order. The docstring suggested 1e18 (a 128 s
+        step). It must now be below 2**40, where the step is 2**-13 s; the
+        default 1e12 is below the bound."""
+        import math
+
+        self.assertEqual(cache_policy_module.PIN_COST_BONUS_LIMIT, 2.0**40)
+        below = math.nextafter(2.0**40, 0.0)
+        self.assertEqual(math.ulp(below), 2.0**-13)
+        self.assertEqual(math.ulp(2.0**40), 2.0**-12)
+        self.assertLess(CachePolicyParams().pin_cost_bonus, 2.0**40)
+        for raw in ("pin_cost_bonus:1e12", f'{{"pin_cost_bonus": {below!r}}}', "pin_cost_bonus:0"):
+            with self.subTest(raw=raw):
+                load_cache_policy_params(raw)
+        for raw in (
+            "pin_cost_bonus:1099511627776",
+            "pin_cost_bonus:1.1e12",
+            "pin_cost_bonus:1e18",
+            '{"pin_cost_bonus": 1e300}',
+        ):
+            with self.subTest(raw=raw), self.assertRaisesRegex(
+                ValueError, r"^pin_cost_bonus must be < 2\*\*40 "
+            ):
+                load_cache_policy_params(raw)
+        self.assertNotIn("1e18", CachePolicyParams.__doc__.split("Not ``pin_cost_bonus``")[1])
+        # Through the startup check, as every config error.
+        saved = cache_policy_module._RUNTIME
+        self.addCleanup(setattr, cache_policy_module, "_RUNTIME", saved)
+        with patch.dict(os.environ, {}):
+            _policy_env({"SGLANG_CACHE_POLICY_STATE_PIN": "1", "SGLANG_CACHE_POLICY": "pin_cost_bonus:1e18"})
+            cache_policy_module._RUNTIME = None
+            rt = get_cache_policy()
+            self.assertEqual(
+                _outcome(lambda: rt.attach(_fake_tree_cache(_fake_core(POLICY_METHODS)))),
+                ("fail", "config", True),
+            )
+
     def test_an_int_in_a_float_field_digests_as_the_float(self):
         """Review r7 F3: x_s:900 parsed as int 900 and {"x_s": 900.0} as
         900.0; the digests differed, so two ranks with equivalent configs
@@ -820,8 +908,8 @@ class TestParamsAgreement(CustomTestCase):
         """Review r5 F1/F2: one up-front check of the tree-core methods each
         requested switch calls while serving. On one rank (no check across
         ranks) a missing method raises at once; a stats-only run on a core
-        without the statistics stays off, and a cache without a tree core
-        (PD decode's chunk cache) stays off whatever is asked."""
+        without the statistics stays off, and so does a PD decode server's
+        cache without a tree core whatever is asked."""
         self.addCleanup(reset_cache_policy_for_test, False)
         rule_sets = {
             "S1": {"state_pin": True},
@@ -852,8 +940,11 @@ class TestParamsAgreement(CustomTestCase):
                     rt.attach(_fake_tree_cache(_fake_core(())))
                 rt = reset_cache_policy_for_test(True, role_tokens=ROLES, **rules)
                 self.assertTrue(rt.attach(_fake_tree_cache(_fake_core(POLICY_METHODS))))
+                # Review r8 F2: a cache without a tree core stops a requested
+                # rule (test_a_rule_that_cannot_act_stops_at_startup); only a
+                # PD decode server turns it off.
                 rt = reset_cache_policy_for_test(True, role_tokens=ROLES, **rules)
-                self.assertFalse(rt.attach(SimpleNamespace(page_size=PAGE)))
+                self.assertFalse(rt.attach(SimpleNamespace(page_size=PAGE), pd_decode=True))
         # Stats only: a stage-1 module is enough; one without the statistics
         # (or with the dry run asked for and missing) stays off.
         rt = reset_cache_policy_for_test(True)
@@ -975,6 +1066,214 @@ class TestParamsAgreement(CustomTestCase):
         )
         self.assertEqual(
             _run_two_ranks([glm, glm], _role_token_worker), {0: "on", 1: "on"}
+        )
+
+    def test_a_rule_that_cannot_act_stops_at_startup(self):
+        """Review r8 F2, one process: a requested rule on a cache without a
+        tree core, on a disabled radix cache (`_checkpoint_into_tree` and
+        insert return at once, so S2/S4 cut extends and publish nothing and
+        S1 pins nothing), and S1 on a tree without Mamba state (as S2/S4
+        since r7) stopped nothing: the first two warned or said nothing and
+        ran with the rules inert, the last recomputed an empty pin set every
+        period. Each is now a config failure with the cause in this rank's
+        error; a stats-only run is unchanged."""
+        self.addCleanup(reset_cache_policy_for_test, False)
+        rule_sets = {
+            "S1": {"state_pin": True},
+            "c": {"boundary_kinds": frozenset("c")},
+            "m": {"boundary_kinds": frozenset("m")},
+            "h": {"boundary_kinds": frozenset("h")},
+            "p": {"boundary_kinds": frozenset("p")},
+            "S4": {"mid_states": True},
+            "all": {"state_pin": True, "boundary_kinds": frozenset("cmhp"), "mid_states": True},
+        }
+        causes = {
+            "none": "SimpleNamespace keeps no tree core, which every rule acts on",
+            "disabled": "the radix cache is disabled (--disable-radix-cache",
+        }
+        for name, rules in rule_sets.items():
+            for kind, cause in causes.items():
+                with self.subTest(rules=name, cache=kind):
+                    rt = reset_cache_policy_for_test(True, role_tokens=ROLES, **rules)
+                    outcome = _outcome(lambda: rt.attach(_cache_of(kind)))
+                    self.assertEqual(outcome, ("fail", "config", True))
+                    with self.assertRaises(RuntimeError) as ctx:
+                        rt = reset_cache_policy_for_test(True, role_tokens=ROLES, **rules)
+                        rt.attach(_cache_of(kind))
+                    msg = str(ctx.exception)
+                    self.assertIn(f"This rank: {rt.requested_rules()} requested, but {cause}", msg)
+                    self.assertFalse(rt.enabled)
+        # Stats only: off without a tree core, on over a disabled tree, as before.
+        rt = reset_cache_policy_for_test(True)
+        self.assertFalse(rt.attach(_cache_of("none")))
+        rt = reset_cache_policy_for_test(True)
+        self.assertTrue(rt.attach(_cache_of("disabled")))
+        # S1 needs a Mamba state, alone or with other rules.
+        for rules in ({"state_pin": True}, {"state_pin": True, "boundary_kinds": frozenset("p")}):
+            with self.subTest(rules=rules):
+                rt = reset_cache_policy_for_test(True, **rules)
+                with self.assertRaises(RuntimeError) as ctx:
+                    rt.attach(_cache_of("no_mamba"))
+                msg = str(ctx.exception)
+                self.assertIn("could not read its SGLANG_CACHE_POLICY", msg)
+                self.assertIn(
+                    "This rank: SGLANG_CACHE_POLICY_STATE_PIN (S1) pins Mamba "
+                    "states, but SimpleNamespace holds no Mamba state",
+                    msg,
+                )
+                self.assertFalse(rt.enabled)
+        # On the real caches of both cores: a tree with Mamba state starts
+        # S1; the same tree disabled stops it.
+        for backend in BACKENDS:
+            with self.subTest(backend=backend):
+                cache, _, _ = _build(backend, hicache=False)
+                rt = reset_cache_policy_for_test(True, state_pin=True)
+                self.assertTrue(rt.attach(cache))
+                cache, _, _ = _build(backend, hicache=False)
+                cache.disable = True
+                rt = reset_cache_policy_for_test(True, state_pin=True)
+                self.assertEqual(_outcome(lambda: rt.attach(cache)), ("fail", "config", True))
+
+    def test_s2_s4_without_chunked_prefill_stop_a_server_that_extends(self):
+        """Review r8 F1: with chunked prefill off every extend is final, so
+        S2/S4 never cut and never track a position inside the prompt; they
+        ran inert for the life of the server with one warning at the first
+        admission. The scheduler now attaches the policy after chunked
+        prefill is set up, and a server that extends (normal or PD prefill)
+        stops at startup. S1 and kind p alone need no chunked prefill."""
+        self.addCleanup(reset_cache_policy_for_test, False)
+        for name, rules in {
+            "c": {"boundary_kinds": frozenset("c")},
+            "m": {"boundary_kinds": frozenset("m")},
+            "h": {"boundary_kinds": frozenset("h")},
+            "S4": {"mid_states": True},
+            "S1+m+p": {"state_pin": True, "boundary_kinds": frozenset("mp")},
+            "no cut": {"boundary_kinds": frozenset("m"), "boundary_truncate": False},
+        }.items():
+            with self.subTest(rules=name):
+                rt = reset_cache_policy_for_test(True, role_tokens=ROLES, **rules)
+                with self.assertRaises(RuntimeError) as ctx:
+                    rt.attach(_cache_of("tree"), chunked_prefill=False)
+                msg = str(ctx.exception)
+                self.assertIn("could not read its SGLANG_CACHE_POLICY", msg)
+                self.assertIn("requested, but chunked prefill is off", msg)
+                self.assertNotIn("STATE_PIN", msg.split("This rank: ")[1])
+                self.assertFalse(rt.enabled)
+                rt = reset_cache_policy_for_test(True, role_tokens=ROLES, **rules)
+                self.assertTrue(rt.attach(_cache_of("tree"), chunked_prefill=True))
+        for rules in ({"state_pin": True}, {"boundary_kinds": frozenset("p")}):
+            with self.subTest(rules=rules):
+                rt = reset_cache_policy_for_test(True, **rules)
+                self.assertTrue(rt.attach(_cache_of("tree"), chunked_prefill=False))
+        # Every rank stops (two ranks, both without chunked prefill), and a
+        # rank that has it while the other does not stops too.
+        s4 = {"mid_states": True}
+        off = (s4, "tree", {"chunked_prefill": False})
+        on = (s4, "tree", {"chunked_prefill": True})
+        res = _run_two_ranks([off, off], _cannot_act_worker)
+        self.assertEqual([res[r][0] for r in (0, 1)], [("fail", "config", True)] * 2)
+        res = _run_two_ranks([on, off], _cannot_act_worker)
+        self.assertEqual(
+            [res[r][0] for r in (0, 1)],
+            [("fail", "config", False), ("fail", "config", True)],
+        )
+
+    def test_a_pd_decode_server_turns_off_rules_it_never_runs(self):
+        """Review r8 F1/F2: a PD decode server never runs the rules' code (no
+        prefill adder, no extend; its default cache is a disabled radix
+        cache). Where a normal or PD prefill server stops, it turns the rules
+        off with one warning that names them and the reason: every rule on a
+        cache without a tree core (off) or a disabled tree (statistics
+        stay on), and only S2/S4 without chunked prefill. The rest of the
+        checks apply to it as to any server."""
+        self.addCleanup(reset_cache_policy_for_test, False)
+        everything = {"state_pin": True, "boundary_kinds": frozenset("cmhp"), "mid_states": True}
+        logger_name = cache_policy_module.logger.name
+        for kind, chunked, on, left, reason in (
+            ("none", True, False, (False, "", False), "keeps no tree core"),
+            ("disabled", True, True, (False, "", False), "the radix cache is disabled"),
+            ("disabled", False, True, (False, "", False), "the radix cache is disabled"),
+            ("tree", False, True, (True, "", False), "chunked prefill is off"),
+        ):
+            with self.subTest(cache=kind, chunked=chunked):
+                applied = []
+                rt = reset_cache_policy_for_test(True, role_tokens=ROLES, **everything)
+                with self.assertLogs(logger_name, level="WARNING") as logs:
+                    got = rt.attach(_cache_of(kind, applied), pd_decode=True, chunked_prefill=chunked)
+                self.assertEqual(got, on)
+                self.assertEqual(rt.enabled, on)
+                self.assertEqual(
+                    (rt.state_pin, "".join(sorted(rt.boundary_kinds)), rt.mid_states), left
+                )
+                self.assertFalse(rt.boundary_states or rt.boundary_truncate)
+                off_lines = [line for line in logs.output if "off on this PD decode server" in line]
+                self.assertEqual(len(off_lines), 1, logs.output)
+                self.assertIn(reason, off_lines[0])
+                self.assertIn("SGLANG_CACHE_POLICY_BOUNDARY_STATES=c,h,m,p", off_lines[0])
+                self.assertIn("SGLANG_CACHE_POLICY_MID_STATES (S4)", off_lines[0])
+                self.assertEqual(
+                    "SGLANG_CACHE_POLICY_STATE_PIN (S1)" in off_lines[0], not left[0]
+                )
+                # S1 is handed to the core only where it stays on.
+                self.assertEqual(applied, [(True, False)] if left[0] else [])
+        # A decode server with a working tree and chunked prefill keeps its
+        # rules, and the other checks still stop it (S1 without Mamba state).
+        rt = reset_cache_policy_for_test(True, role_tokens=ROLES, **everything)
+        self.assertTrue(rt.attach(_cache_of("tree"), pd_decode=True))
+        self.assertEqual((rt.state_pin, rt.mid_states, rt.boundary_kinds), (True, True, frozenset("cmhp")))
+        rt = reset_cache_policy_for_test(True, state_pin=True)
+        self.assertEqual(
+            _outcome(lambda: rt.attach(_cache_of("no_mamba"), pd_decode=True)),
+            ("fail", "config", True),
+        )
+        # Two decode ranks over the default disabled cache: both on, rules off.
+        arg = (everything, "disabled", {"pd_decode": True})
+        res = _run_two_ranks([arg, arg], _cannot_act_worker)
+        self.assertEqual(res, {r: ("on", [], (False, "", False)) for r in (0, 1)})
+
+    def test_s1_with_the_session_radix_cache_stops_at_startup(self):
+        """Review r8 F3: the session radix cache runs on the Python tree core
+        only (the Rust core refuses session references and the registry
+        falls back), and there both Mamba walks (device pass 1 and pass 2,
+        host walk) take the base path when session references are on: a
+        pinned state was evicted like any other while the pins, their DRAM
+        backups and their counters went on. S1 with the session radix cache
+        is now a config failure on every role; S2/S4 and the statistics are
+        unchanged."""
+        self.addCleanup(reset_cache_policy_for_test, False)
+        for kw in ({}, {"pd_decode": True}):
+            with self.subTest(**kw):
+                rt = reset_cache_policy_for_test(True, state_pin=True)
+                with self.assertRaises(RuntimeError) as ctx:
+                    rt.attach(_cache_of("session"), **kw)
+                msg = str(ctx.exception)
+                self.assertIn("could not read its SGLANG_CACHE_POLICY", msg)
+                self.assertIn(
+                    "This rank: SGLANG_CACHE_POLICY_STATE_PIN (S1) is not "
+                    "supported with --enable-session-radix-cache",
+                    msg,
+                )
+                self.assertFalse(rt.enabled)
+        rt = reset_cache_policy_for_test(True, role_tokens=ROLES, boundary_kinds=frozenset("cmhp"), mid_states=True)
+        self.assertTrue(rt.attach(_cache_of("session")))
+        rt = reset_cache_policy_for_test(True)
+        self.assertTrue(rt.attach(_cache_of("session")))
+        # The flag as the Python tree core holds it (UnifiedRadixCache and
+        # UnifiedTreeCore both carry it).
+        cache, _, _ = _build("python", hicache=False)
+        self.assertIs(cache.enable_session_radix_cache, False)
+        self.assertIs(cache.tree_core.enable_session_radix_cache, False)
+        cache.tree_core.enable_session_radix_cache = True
+        rt = reset_cache_policy_for_test(True, state_pin=True)
+        self.assertEqual(_outcome(lambda: rt.attach(cache)), ("fail", "config", True))
+        # The Rust core cannot be built with session references at all.
+        from sglang.srt.mem_cache.unified_cache.tree_core_registry import (
+            _rust_fallback_reason,
+        )
+
+        self.assertEqual(
+            _rust_fallback_reason(SimpleNamespace(enable_session_radix_cache=True)),
+            "session-aware caching requires the Python TreeCore",
         )
 
     def test_each_tree_core_reports_its_policy_methods(self):
@@ -1104,10 +1403,18 @@ class TestParamsAgreement(CustomTestCase):
                     self.assertEqual(
                         Scheduler.cache_policy_agreement_groups(sched), expected
                     )
+        # Review r8 F1: attached once chunked prefill is set up, with the
+        # server's role and whether chunked prefill is on.
         self.assertRegex(
             inspect.getsource(Scheduler.__init__),
-            r"get_cache_policy\(\)\.attach\(\s*self\.tree_cache,\s*"
-            r"self\.cache_policy_agreement_groups\(\)\s*\)",
+            r"self\.init_chunked_prefill\(\)\n(\s*#[^\n]*\n)*"
+            r"\s*get_cache_policy\(\)\.attach\(\s*self\.tree_cache,\s*"
+            r"self\.cache_policy_agreement_groups\(\),\s*"
+            r'pd_decode=get_disagg\(\)\.disaggregation_mode == "decode",\s*'
+            r"chunked_prefill=self\.chunked_prefill_size is not None,\s*\)",
+        )
+        self.assertEqual(
+            inspect.getsource(Scheduler.__init__).count("get_cache_policy().attach("), 1
         )
 
 
