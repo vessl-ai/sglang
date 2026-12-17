@@ -111,7 +111,7 @@ from sglang.test.kits.unified_radix_cache import fixtures
 from sglang.test.kits.unified_radix_cache.config import CacheConfig
 from sglang.test.test_utils import CustomTestCase
 
-register_cpu_ci(est_time=90, suite="base-a-test-cpu")
+register_cpu_ci(est_time=150, suite="base-a-test-cpu")
 
 MAMBA = ComponentType.MAMBA
 FULL = ComponentType.FULL
@@ -620,28 +620,129 @@ def _grid_worker(rank, rendezvous, raw_by_rank, out):
         torch.distributed.destroy_process_group()
 
 
-def _run_two_ranks(arg_by_rank, worker=_agree_worker):
-    """One process per entry of ``arg_by_rank`` (two for most workers)."""
-    ctx = mp.get_context("spawn")
-    out = ctx.Queue()
-    with tempfile.TemporaryDirectory() as tmp:
-        procs = [
-            ctx.Process(
-                target=worker,
-                args=(rank, os.path.join(tmp, "rdv"), arg_by_rank, out),
-            )
-            for rank in range(len(arg_by_rank))
-        ]
-        for p in procs:
-            p.start()
+class _CaseOut:
+    """The ``out`` queue a worker writes ``(rank, result)`` to, tagged with
+    its case so that a late result of an earlier case is never read as one
+    of this case."""
+
+    def __init__(self, queue, case):
+        self.queue = queue
+        self.case = case
+
+    def put(self, item):
+        rank, result = item
+        self.queue.put(("result", self.case, rank, result))
+
+
+def _rank_server(rank, inbox, out):
+    """One long-lived rank process (`_RankPool`): runs each case it is sent
+    from the state of a freshly spawned process (the env it started with, no
+    policy runtime, no cache clock switch, no observer), then reports it
+    done. A worker that raises ends the process, as its own process ended
+    before the pool; the pool then starts afresh."""
+    from sglang.srt.mem_cache import cache_observer as cache_observer_module
+
+    start_env = dict(os.environ)
+    while True:
+        job = inbox.get()
+        if job is None:
+            return
+        case, worker, rendezvous, arg_by_rank = job
+        os.environ.clear()
+        os.environ.update(start_env)
+        cache_policy_module._RUNTIME = None
+        cache_policy_module._STAMP_ON = None
+        cache_observer_module._OBSERVER = None
         try:
-            # A rank blocked in the collective never reports: the get times out.
-            results = dict(out.get(timeout=120) for _ in procs)
-        finally:
-            for p in procs:
-                p.join(timeout=60)
-                if p.is_alive():
-                    p.terminate()
+            worker(rank, rendezvous, arg_by_rank, _CaseOut(out, case))
+        except BaseException as e:
+            out.put(("result", case, rank, f"worker raised {e!r}"))
+            out.put(("done", case, rank, False))
+            raise
+        out.put(("done", case, rank, True))
+
+
+class _RankPool:
+    """The rank processes of the multi-rank cases, spawned once per test
+    file and reused by every case (`_run_two_ranks`): spawning two fresh
+    processes per case, each importing torch and sglang, made the file run
+    for minutes. Each case still runs every rank in its own process, with
+    its own gloo group (a new rendezvous file per case); ``procs[:n]`` serve
+    an n-rank case. The first case spawns `_POOL_RANKS` processes at once
+    (they start in parallel), so the four-rank cases add no second start."""
+
+    def __init__(self):
+        self.ctx = mp.get_context("spawn")
+        self.out = self.ctx.Queue()
+        self.procs = []
+        self.inboxes = []
+        self.cases = 0
+
+    def grow(self, n):
+        while len(self.procs) < n:
+            inbox = self.ctx.Queue()
+            proc = self.ctx.Process(
+                target=_rank_server,
+                args=(len(self.procs), inbox, self.out),
+                daemon=True,
+            )
+            proc.start()
+            self.procs.append(proc)
+            self.inboxes.append(inbox)
+
+    def close(self):
+        for inbox, proc in zip(self.inboxes, self.procs):
+            if proc.is_alive():
+                inbox.put(None)
+        for proc in self.procs:
+            proc.join(timeout=10)
+            if proc.is_alive():
+                proc.terminate()
+                proc.join(timeout=10)
+
+
+_POOL: Optional[_RankPool] = None
+_POOL_RANKS = 4  # the most ranks a case here uses (`_grid_worker`)
+
+
+def tearDownModule():
+    global _POOL
+    if _POOL is not None:
+        _POOL.close()
+        _POOL = None
+
+
+def _run_two_ranks(arg_by_rank, worker=_agree_worker):
+    """Run ``worker`` on one process per entry of ``arg_by_rank`` (two for
+    most workers; `_RankPool`) and return ``{rank: result}``. A rank blocked
+    in a collective never reports: the get times out, and the pool is
+    started afresh for the next case."""
+    global _POOL
+    if _POOL is None:
+        _POOL = _RankPool()
+    pool = _POOL
+    n = len(arg_by_rank)
+    pool.grow(max(n, _POOL_RANKS))
+    pool.cases += 1
+    case = pool.cases
+    results, done = {}, {}
+    with tempfile.TemporaryDirectory() as tmp:
+        for inbox in pool.inboxes[:n]:
+            inbox.put((case, worker, os.path.join(tmp, "rdv"), arg_by_rank))
+        try:
+            while len(results) < n or len(done) < n:
+                what, got_case, rank, value = pool.out.get(timeout=120)
+                if got_case != case:
+                    continue
+                if what == "result":
+                    results.setdefault(rank, value)
+                else:
+                    done[rank] = value
+        except BaseException:
+            tearDownModule()
+            raise
+    if not all(done.values()):
+        tearDownModule()
     return results
 
 
