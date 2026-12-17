@@ -278,7 +278,8 @@ _STARTUP_REASONS = {
         "lacks an input a requested rule needs (the role tokens of "
         "boundary kinds m and h, a Mamba state in the tree for S1, S2 and "
         "S4), or runs a cache or server option on which a requested rule "
-        "cannot act (no tree core, --disable-radix-cache); every rank "
+        "cannot act (no tree core, --disable-radix-cache, S2/S4 without "
+        "chunked prefill); every rank "
         "must read the same, readable config, and a requested rule must be "
         "able to act"
     ),
@@ -741,8 +742,9 @@ class CachePolicyRuntime:
         """Whether the adder may cut an extend: the rule is on and chunked
         prefill is on (``rem_chunk_tokens`` is None without it, and a cut
         request is a chunked request whose next chunk the budget sizes from
-        ``rem_chunk_tokens``). Without chunked prefill no extend is cut, so
-        S2/S4 publish nothing; warned once."""
+        ``rem_chunk_tokens``). S2/S4 without chunked prefill stop a server
+        that extends at startup (`_prepare`), so this is a backstop: warned
+        once, and no extend is cut."""
         if not self.s2_truncate_on:
             return False
         if rem_chunk_tokens is None:
@@ -792,6 +794,7 @@ class CachePolicyRuntime:
         cpu_groups=None,
         *,
         pd_decode: bool = False,
+        chunked_prefill: bool = True,
     ) -> bool:
         """Turn the statistics and the requested rules on in ``tree_cache``'s
         tree core. ``cpu_groups``: the CPU group, or the groups, whose ranks
@@ -799,8 +802,10 @@ class CachePolicyRuntime:
         scheduler passes its TP and PP groups); None skips the check (one
         rank, tests). ``pd_decode``: this is a PD decode server, which never
         runs the rules' code and turns off requested rules that cannot act on
-        it instead of stopping (`_prepare`); the default is a normal server
-        (tests).
+        it instead of stopping (`_prepare`). ``chunked_prefill``: whether
+        chunked prefill is on (S2/S4 need it). The scheduler passes both once
+        they are set up; the defaults are a normal server with chunked
+        prefill (tests).
 
         Every rank takes part in the check, also one where the policy stays
         off (it offers `off_digest`: ``OFF_DIGEST`` unless a switch of
@@ -819,7 +824,7 @@ class CachePolicyRuntime:
         on = False
         if self.startup_failure is None:
             try:
-                on = self._prepare(tree_cache, pd_decode)
+                on = self._prepare(tree_cache, pd_decode, chunked_prefill)
             except _StartupFailed as e:
                 self.startup_failure = e.failure
             except Exception as e:
@@ -864,11 +869,11 @@ class CachePolicyRuntime:
         )
         return True
 
-    def requested_rules(self) -> str:
+    def requested_rules(self, s2_s4_only: bool = False) -> str:
         """The requested rule switches as an operator sets them, for a log
-        line or an error."""
+        line or an error; only the S2/S4 ones with ``s2_s4_only``."""
         names = []
-        if self.state_pin:
+        if self.state_pin and not s2_s4_only:
             names.append("SGLANG_CACHE_POLICY_STATE_PIN (S1)")
         if self.boundary_kinds:
             names.append(
@@ -879,17 +884,19 @@ class CachePolicyRuntime:
             names.append("SGLANG_CACHE_POLICY_MID_STATES (S4)")
         return ", ".join(names)
 
-    def _rules_off_on_decode(self, reason: str) -> None:
-        """A PD decode server turns off requested rules it never runs, with
-        one warning naming them and the reason; every other role stops at
-        startup instead (`_prepare`). Every decode rank has the same role and
-        cache, so every rank turns off the same rules."""
+    def _rules_off_on_decode(self, reason: str, s2_s4_only: bool = False) -> None:
+        """A PD decode server turns off requested rules it never runs (all of
+        them, or with ``s2_s4_only`` the S2/S4 switches), with one warning
+        naming them and the reason; every other role stops at startup
+        instead (`_prepare`). Every decode rank has the same role and cache,
+        so every rank turns off the same rules."""
         logger.warning(
             "Cache policy: %s off on this PD decode server: %s",
-            self.requested_rules(),
+            self.requested_rules(s2_s4_only),
             reason,
         )
-        self.state_pin = False
+        if not s2_s4_only:
+            self.state_pin = False
         self.boundary_kinds = frozenset()
         self.mid_states = False
         self.boundary_states = False
@@ -908,7 +915,7 @@ class CachePolicyRuntime:
             )
         self._rules_off_on_decode(reason)
 
-    def _prepare(self, tree_cache, pd_decode: bool) -> bool:
+    def _prepare(self, tree_cache, pd_decode: bool, chunked_prefill: bool) -> bool:
         """The rank-local part of `attach`: whether the policy can be on here,
         with the tree core's statistics and rules on and the S2/S4 inputs
         resolved.
@@ -917,8 +924,9 @@ class CachePolicyRuntime:
         rule the operator asked for either works or stops every rank at
         startup (`_StartupFailed`, STARTUP_CONFIG; every input here is
         rank-identical): a cache without a tree core, a disabled radix cache
-        (nothing is inserted), and below, S1 or S2/S4 on a tree without
-        Mamba state. The one exception is a PD decode server
+        (nothing is inserted), S2/S4 without chunked prefill (nothing is
+        cut), and below, S1 or S2/S4 on a tree without Mamba state. The one
+        exception is a PD decode server
         (``pd_decode``), which never runs the code the rules need (no prefill
         adder, no extend; its default cache is a disabled radix cache): it
         turns those rules off with one warning (`_rules_off_on_decode`).
@@ -955,6 +963,25 @@ class CachePolicyRuntime:
                 "pins nothing and S2/S4 publish nothing",
                 "enable the radix cache or unset them",
                 pd_decode,
+            )
+        if self.boundary_states and not chunked_prefill:
+            if not pd_decode:
+                raise _StartupFailed(
+                    StartupFailure(
+                        STARTUP_CONFIG,
+                        f"{self.requested_rules(s2_s4_only=True)} requested, but "
+                        "chunked prefill is off (--chunked-prefill-size <= 0, or "
+                        "turned off for this model): S2/S4 publish a state inside "
+                        "the prompt only at a cut or at the end of a non-final "
+                        "chunk, and without chunked prefill every extend is "
+                        "final, so they would publish nothing; turn chunked "
+                        "prefill on or unset them",
+                    )
+                )
+            self._rules_off_on_decode(
+                "chunked prefill is off, and a PD decode server runs no extend "
+                "for S2/S4 to cut",
+                s2_s4_only=True,
             )
         observe, rules = self.required_core_methods()
         missing = sorted((observe | rules) - tree_core_policy_methods(tree_core))
