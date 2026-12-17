@@ -61,10 +61,14 @@ class CachePolicyParams:
     dry-run thresholds; later stages add their rules here, all off by
     default.
 
-    Every float field must be finite (`__post_init__`): no field gives NaN
-    or inf a meaning, and inf breaks the arithmetic the rules do
-    (``inf - inf`` and ``0 * inf`` are NaN). Where a limit should not bind,
-    give a large finite value such as ``1e18``."""
+    Every field is an ``int`` or a ``float``; `__post_init__` checks each
+    and raises ``TypeError`` for a field of another type, so a new field
+    cannot skip the checks. A float field takes an int or a float and
+    stores it as a float, so ``900`` and ``900.0`` give the same digest.
+    Every float field must be finite: no field gives NaN or inf a meaning,
+    and inf breaks the arithmetic the rules do (``inf - inf`` and
+    ``0 * inf`` are NaN). Where a limit should not bind, give a large
+    finite value such as ``1e18``."""
 
     # Decayed admission count half-life (s) and gap EWMA weight.
     half_life_s: float = 600.0
@@ -118,7 +122,11 @@ class CachePolicyParams:
             elif field.type in (float, "float"):
                 ok, want = type(value) in (int, float), "a number"
             else:
-                continue
+                # A field of another type would skip every check here.
+                raise TypeError(
+                    f"CachePolicyParams.{field.name}: add a type check for "
+                    f"{field.type!r} to __post_init__"
+                )
             if not ok:
                 raise ValueError(
                     f"{field.name} must be {want}, got {type(value).__name__} "
@@ -131,6 +139,10 @@ class CachePolicyParams:
                     as_float = math.inf
                 if not math.isfinite(as_float):
                     raise ValueError(f"{field.name} must be finite, got {value!r}")
+                # One spelling per value, so 900 and 900.0 give the same
+                # digest (`canonical_json`, `decision_config`). The dataclass
+                # is frozen.
+                object.__setattr__(self, field.name, as_float)
         if not self.half_life_s > 0:
             raise ValueError("half_life_s must be positive")
         if not 0.0 <= self.gap_alpha <= 1.0:
