@@ -12,6 +12,7 @@ import triton
 import triton.language as tl
 
 from sglang.kernels.arch import current_arch
+from sglang.kernels.ops.quantization.fp8_e4m3_sw import SW_FP8, e4m3fn_to_f32
 
 # e8m0 has no zero: the exponent byte 0 encodes 2**-127.
 _E8M0_ZERO = 2.0**-127
@@ -45,6 +46,14 @@ def _dequant_rows(
         bits = tl.where(m >= 2, (m + 252) << 22, m * (252 << 22))
         # Set the sign bit: before Triton 3.8, -x is 0 - x, which turns -0 into +0.
         vals = (bits | ((nib & 0x8) << 28)).to(tl.float32, bitcast=True)
+    elif SW_FP8:
+        vals = e4m3fn_to_f32(
+            tl.load(
+                w_base.to(tl.pointer_type(tl.uint8)) + row * DIM + offs,
+                mask=mask,
+                other=0,
+            )
+        )
     else:
         vals = tl.load(
             w_base.to(tl.pointer_type(tl.float8e4nv)) + row * DIM + offs,

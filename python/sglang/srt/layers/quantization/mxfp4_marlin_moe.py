@@ -7,6 +7,7 @@ import torch
 from torch.nn import Module
 
 from sglang.srt.environ import envs
+from sglang.srt.layers.attention.dsv4.sm80_compat import is_sm80_dsv4
 from sglang.srt.layers.moe.moe_runner.marlin import MarlinMoeQuantInfo
 from sglang.srt.layers.moe.utils import MoeRunnerBackend, get_moe_runner_backend
 from sglang.srt.layers.utils.common import set_weight_attrs
@@ -177,8 +178,8 @@ class Mxfp4MarlinMoEMethod:
         if get_moe_runner_backend().is_lora_marlin():
             if not (platform.is_sm90 or platform.is_sm100 or platform.is_sm120):
                 raise RuntimeError("MXFP4 Marlin requires SM90, SM100 or SM120.")
-        elif not platform.is_sm90 and not platform.is_sm120:
-            raise RuntimeError("MXFP4 Marlin requires SM90 or SM120.")
+        elif not (platform.is_sm90 or platform.is_sm120 or is_sm80_dsv4()):
+            raise RuntimeError("MXFP4 Marlin requires SM80, SM90 or SM120.")
 
         if not check_moe_marlin_supports_layer(
             layer,
