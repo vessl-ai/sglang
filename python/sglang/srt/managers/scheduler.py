@@ -4360,9 +4360,13 @@ class Scheduler(
         and the PP group. Together they connect every rank of this server's
         TP x PP world, every rank that makes cache decisions: attention-DP and
         attention-CP ranks are inside the TP group, and DP replicas without
-        DP attention are separate worlds that decide independently. These are
-        the groups `init_rank_consensus_checker` checks too, and every rank of
-        them runs this startup. None (no check) for an elastic-EP recover
+        DP attention are separate worlds that decide independently. Every
+        rank of these groups runs this startup. They are wider on purpose
+        than the groups of `init_rank_consensus_checker` (attention CP and
+        attention TP, plus PP): those stay inside one attention-DP group,
+        while the TP group also spans the attention-DP ranks, which must agree
+        on the config too. Do not narrow these to match that checker. None
+        (no check) for an elastic-EP recover
         joiner: it rejoins TP and PP groups whose other ranks are already
         serving and take part in no startup collective, so a collective here
         would block or pair with theirs. A scale joiner's TP and PP groups
