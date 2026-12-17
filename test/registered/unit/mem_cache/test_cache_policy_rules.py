@@ -582,6 +582,30 @@ class TestParamsAgreement(CustomTestCase):
             load_cache_policy_params("nope:1")
         self.assertEqual(load_cache_policy_params(" "), CachePolicyParams())
 
+    def test_a_value_of_the_wrong_type_is_a_config_error(self):
+        """Review r6 nit 3: an integer field takes only an int (not a float
+        such as 32768.0, which passed the range check and raised at the first
+        request, and not a bool, which read as 1); a float field takes an int
+        or a float, not a bool or a string."""
+        for raw in (
+            "s4_interval:32768.0",
+            "s4_interval:3.2768e4",
+            '{"s4_interval": 32768.0}',
+            "s4_interval:true",
+            '{"f_on": 2.5}',
+            "state_pin_slots:2.5",
+            '{"evicted_cap": "64"}',
+            "y_on:true",
+            '{"y_on": "4"}',
+            '{"half_life_s": null}',
+        ):
+            with self.subTest(raw=raw), self.assertRaisesRegex(
+                ValueError, r"must be (an integer|a number), got "
+            ):
+                load_cache_policy_params(raw)
+        p = load_cache_policy_params('{"s4_interval": 16384, "y_on": 3, "x_s": 1.5}')
+        self.assertEqual((p.s4_interval, p.y_on, p.x_s), (16384, 3, 1.5))
+
     def test_digest_covers_the_params(self):
         a = reset_cache_policy_for_test(True, raw_params="y_on:3").decision_digest()
         b = reset_cache_policy_for_test(True, raw_params="y_on:3").decision_digest()
@@ -791,6 +815,14 @@ class TestParamsAgreement(CustomTestCase):
             _run_two_ranks([(good, False), (good, False)], _startup_worker),
             {0: "on", 1: "on"},
         )
+        # Review r6 nit 3: a float in an integer field is a config error that
+        # every rank reports at startup (before the fix every rank started
+        # and raised TypeError at the first admission).
+        bad = {**good, "SGLANG_CACHE_POLICY": "s4_interval:32768.0"}
+        self.assertEqual(
+            _run_two_ranks([(bad, False), (bad, False)], _startup_worker),
+            {0: ("fail", "config", True), 1: ("fail", "config", True)},
+        )
 
     def test_a_config_that_cannot_be_read_is_held_until_attach(self):
         """Review r5 F3, one process: `get_cache_policy` does not raise for a
@@ -803,6 +835,8 @@ class TestParamsAgreement(CustomTestCase):
             {"SGLANG_CACHE_POLICY_STATS": "1", "SGLANG_CACHE_POLICY": "nope:1"},
             {"SGLANG_CACHE_POLICY_STATE_PIN": "maybe"},
             {"SGLANG_CACHE_POLICY_BOUNDARY_STATES": "x"},
+            {"SGLANG_CACHE_POLICY_MID_STATES": "1", "SGLANG_CACHE_POLICY": "s4_interval:32768.0"},
+            {"SGLANG_CACHE_POLICY_STATS": "1", "SGLANG_CACHE_POLICY": "s4_interval:true"},
         )
         for env in cases:
             with self.subTest(env=env), patch.dict(os.environ, {}):
@@ -1329,9 +1363,9 @@ class TestBoundaryPositions(CustomTestCase):
         rt.on_no_slot(third, 32)
         self.assertEqual(rt._s4_tokens, 1.0)
         self.assertNotIn(32, third.policy_picked)
-        # The slot is asked for again (as mamba.py does: is_boundary, then
-        # on_no_slot): picked and spent again, refunded again. Asked without
-        # a pick, nothing is refunded.
+        # The slot is asked for again (as mamba.py does: `_defers_checkpoint`
+        # asks is_boundary, the no-slot exit calls on_no_slot): picked and
+        # spent again, refunded again. Without a pick, nothing is refunded.
         self.assertTrue(rt.is_boundary(third, 32))
         self.assertEqual(rt._s4_tokens, 0.0)
         rt.on_no_slot(third, 32)
@@ -1411,6 +1445,72 @@ class TestBoundaryPositions(CustomTestCase):
                 self.assertEqual(rt._s4_tokens, 1.0)
                 self.assertNotIn(32, req.policy_picked)
                 self.assertEqual(rt.counters["s2_skipped_no_slot"], 1)
+
+    def test_a_no_slot_exit_refunds_only_a_picked_position(self):
+        """Review r6 nit 2: at checkpoint level 3, on a sliding-window tree
+        or at the branching point, `_defers_checkpoint` publishes the
+        checkpoint without asking `is_boundary`. When its position is a
+        static S4 position that no rule picked and no slot is free, the
+        no-slot exit picks nothing, spends nothing and counts nothing (before
+        the fix it picked, spent and refunded the state and counted
+        `s2_skipped_no_slot`). A position a cut picked is still refunded."""
+        from sglang.srt.mem_cache.unified_cache.components.mamba import (
+            MambaComponent,
+        )
+
+        rt = self._rt("", mid_states=True, raw_params=json.dumps({"s4_interval": 32, "s4_burst": 1}))
+        rt.clock = 10.0
+        cases = (
+            # (case, checkpoint level, sliding window, branching seqlen, cut)
+            ("level_3", 3, False, None, False),
+            ("sliding_window", 2, True, None, False),
+            ("branching_point", 2, False, 32, False),
+            ("level_3_cut", 3, False, None, True),
+        )
+        for name, level, swa, branching, cut in cases:
+            with self.subTest(case=name):
+                rt._s4_clock = None
+                self.assertTrue(rt._s4_budget_left())  # a full bucket (1 state)
+                rt.counters.clear()
+                picks = []
+                pick = rt._pick
+                comp = SimpleNamespace(
+                    cache=SimpleNamespace(
+                        enable_mamba_extra_buffer=False, is_swa_enabled=swa
+                    ),
+                    checkpoints_level=level,
+                    quantizes_checkpoints=False,
+                    _mamba_host_only_checkpoint=lambda: False,
+                    _try_alloc_mamba_slot=lambda req: None,
+                    _checkpoint_found_no_slot=MambaComponent._checkpoint_found_no_slot,
+                )
+                comp._defers_checkpoint = MethodType(
+                    MambaComponent._defers_checkpoint, comp
+                )
+                req = SimpleNamespace(
+                    rid=name,
+                    policy_bounds=((32, "s"),),
+                    mamba_branching_seqlen=branching,
+                    origin_input_ids=list(range(64)),
+                    kv=SimpleNamespace(
+                        mamba_last_track_seqlen=32,
+                        mamba_pool_idx=torch.tensor([-1]),
+                    ),
+                )
+                if cut:
+                    rt.commit_cut(req, S2Cut(32, 32, "s"))
+                    self.assertEqual(rt._s4_tokens, 0.0)
+                with patch.object(
+                    rt, "_pick", side_effect=lambda *a: (picks.append(a), pick(*a))
+                ):
+                    cache_len = MambaComponent.prepare_for_caching_req(
+                        comp, req, SimpleNamespace(), 32, is_finished=False
+                    )
+                self.assertEqual(cache_len, 0)
+                self.assertEqual(picks, [])
+                self.assertEqual(rt._s4_tokens, 1.0)
+                self.assertFalse(getattr(req, "policy_picked", None))
+                self.assertEqual(rt.counters["s2_skipped_no_slot"], int(cut))
 
 
 class TestPublishedPositions(CustomTestCase):
