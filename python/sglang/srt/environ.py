@@ -999,12 +999,13 @@ class Envs:
     # or whose tree core lacks a method the requested rules (S1, any S2 kind,
     # S4) call while serving (cache_policy.CORE_METHODS_*), stops every rank
     # with the same error. So does a requested rule that cannot act on the
-    # server: a cache without a tree core, --disable-radix-cache, S1 or S2/S4
-    # on a tree without Mamba state. A PD decode server, which never runs the
-    # rules, turns them off with one warning instead when its cache has no
-    # tree core or is disabled (its default). A stats-only run on a cache
-    # without a tree core, or on a tree core without the statistics, stays
-    # off.
+    # server: a cache without a tree core, --disable-radix-cache, S2/S4
+    # without chunked prefill, S1 or S2/S4 on a tree without Mamba state. A
+    # PD decode server, which never runs the rules, turns them off with one
+    # warning instead when its cache has no tree core or is disabled (its
+    # default), or when S2/S4 meet no chunked prefill. A stats-only run on a
+    # cache without a tree core, or on a tree core without the statistics,
+    # stays off.
     SGLANG_CACHE_POLICY_STATS = EnvBool(False)
     # Policy parameters: inline JSON or "@/path.json" (cache_policy.py,
     # CachePolicyParams); empty keeps the defaults.
@@ -1032,9 +1033,9 @@ class Envs:
     SGLANG_CACHE_POLICY_BOUNDARY_STATES = EnvStr("")
     # S2/S4: a position inside a request's final extend may cut the extend
     # there (one more scheduling round for that request; at most one cut per
-    # pass and never beside another chunked request; needs chunked prefill,
-    # without which nothing is cut). 0: positions are taken only where an
-    # extend already crosses them.
+    # pass and never beside another chunked request). Kinds c, m, h and S4
+    # need chunked prefill whatever this is, or the server stops at startup.
+    # 0: positions are taken only where an extend already crosses them.
     SGLANG_CACHE_POLICY_BOUNDARY_TRUNCATE = EnvBool(True)
     # S2 role tokens: comma-separated ids, the user role token first; empty =
     # the GLM <|user|>,<|observation|> ids from the model's tokenizer.json
