@@ -29,7 +29,10 @@ through ``/proc/<pid>/fd/<fd>``. The rest of HiCache keeps running per rank:
   ``SGLANG_HICACHE_SHARED_HOST_KV_STRICT=0`` only counts it in ``torn_reads``
   and logs it.
 
-Per-rank pools (the Mamba/KDA state pool, which is TP-sharded) are untouched.
+Per-rank pools are untouched, and every rank still copies them: the Mamba/KDA
+state pool (TP-sharded) and the KV pool of a draft model that does not pack
+into the target's (a DRAFT sidecar, which rides the KV slots on a per-rank
+allocator).
 
 Sizing. ``--hicache-size`` (GB) sizes the host pools as without the flag: on
 a hybrid stack it is split over the KV and state pools in proportion to their
@@ -54,14 +57,16 @@ on the NUMA node of the task that first touches it, unless an mbind policy is
 set. Without a shared buffer every rank first-touches its own pool on its GPU's
 node (sglang binds each scheduler's CPUs to that node with numactl). ``ranks``
 (the default) keeps that balance: TP rank 0 only creates and sizes the memfd,
-then every rank write-faults its own 2 MiB chunks (chunk i belongs to group
-rank i % world) from its scheduler thread, a barrier follows, and only then
-does each rank map the whole buffer. ``owner`` has TP rank 0 fault the whole
-buffer (every page on rank 0's node). ``interleave`` mbinds the buffer over the
-NUMA nodes of the group's CPU bindings, which needs CAP_SYS_NICE; the group
-falls back to ``ranks``, with a warning, when the bindings cover at most one
-node, the CPU architecture has no known mbind syscall number (only x86_64 and
-aarch64 have one), or the kernel refuses the call.
+and every rank maps the whole buffer but write-faults only its own 2 MiB
+chunks (chunk i belongs to group rank i % world) from its scheduler thread. A
+barrier follows, and only then does each rank populate the rest of its
+mapping, which fills its page tables for the pages the other ranks placed.
+``owner`` has TP rank 0 fault the whole buffer (every page on rank 0's node).
+``interleave`` mbinds the buffer over the NUMA nodes of the group's CPU
+bindings, which needs CAP_SYS_NICE; the group falls back to ``ranks``, with a
+warning, when the bindings cover at most one node, the CPU architecture has no
+known mbind syscall number (only x86_64 and aarch64 have one), or the kernel
+refuses the call.
 
 Only the ``file`` storage backend (or none) is allowed with the flag: the
 proof that late L3 reads cannot land in a reused shared page covers its
@@ -70,7 +75,6 @@ synchronous read path only.
 
 from __future__ import annotations
 
-import copy
 import ctypes
 import ctypes.util
 import errno
@@ -1170,8 +1174,9 @@ class SharedHostKVState:
         """Filter one write submission; returns (transfers to run, ack info).
 
         The writer runs every transfer and marks the anchor pages odd. Every
-        other rank drops the shared pools' transfers and keeps the rest (the
-        per-rank state pool); its ack is still queued by the caller.
+        other rank drops the shared pools' transfers (KV, DSA index-K) and
+        keeps the per-rank pools' (the state pool, and a DRAFT sidecar that
+        rides the KV slots); its ack is still queued by the caller.
         """
         self.write_submits += 1
         if self.is_writer:
@@ -1185,29 +1190,16 @@ class SharedHostKVState:
         self.skipped_transfers += len(transfers) - len(kept)
         return kept, None
 
-    def reader_write_op(self, op: Any, host_pool_group: Any) -> Any:
-        """The part of a write ``op`` that a reader rank copies, for the token
-        and byte counts of its ack: ``on_write_submit`` drops the shared pools'
-        transfers, so the reader counts the per-rank pools' transfers only.
-
-        The anchor (KV) pool is always shared (``attach_shared_host_kv``
-        refuses a stack whose anchor is not), and so is every sidecar that
-        rides its slots (the DSA index-K follows its root's allocator, and the
-        QSA index-key pool is refused), so leaving out the anchor's slots
-        leaves out nothing a reader copies.
-        """
-        entry_map = getattr(host_pool_group, "entry_map", {})
-        # A shallow copy, not a new CacheOperation: the constructor would take
-        # an id (and with it the default priority) from the shared counter.
-        part = copy.copy(op)
-        part.host_indices = op.host_indices[:0]
-        part.device_indices = op.device_indices[:0]
-        part.pool_transfers = [
-            t
-            for t in op.pool_transfers or []
-            if id(entry_map[t.name].host_pool) not in self._shared_pool_ids
-        ] or None
-        return part
+    @property
+    def shared_pool_ids(self) -> frozenset[int]:
+        """The ``id`` of every shared host pool: the pools a reader leaves out
+        of its write ack's token and byte counts, since only rank 0 copies
+        them. A per-rank pool stays in the counts, because the reader copies
+        it too (``on_write_submit`` keeps its transfer): the state pool, and a
+        DRAFT sidecar that rides the anchor's (KV) slots on a per-rank
+        allocator. The slots such a sidecar rides are still counted for it,
+        even though the anchor's own bytes are left out."""
+        return self._shared_pool_ids
 
     def _release(self, info: _SharedAckInfo) -> None:
         current = self.gens[info.pages]

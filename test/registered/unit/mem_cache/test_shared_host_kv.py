@@ -242,8 +242,6 @@ def _controller(transfers, shared_state, cls=HiCacheController):
     cc.transfer_layer_id_max = 2
     cc.l2_transfer_engine = _FakeEngine()
     cc.shared_host_kv = shared_state
-    # A reader's write ack reads it (reader_write_op); no side pools here.
-    cc.mem_pool_host = None
     cc._move_write_operation = lambda op: (
         op.host_indices,
         op.device_indices,
@@ -257,8 +255,8 @@ def _controller(transfers, shared_state, cls=HiCacheController):
     if transfers is not None:
         cc._l2_transfers = lambda h, d, p=None: list(transfers)
         cc._l2_load_transfers = lambda h, d, p=None: list(transfers)
-    cc._num_tokens_by_pool = lambda op: {}
-    cc._transfer_num_bytes = lambda op: 0
+    cc._num_tokens_by_pool = lambda op, skipped_pool_ids=frozenset(): {}
+    cc._transfer_num_bytes = lambda op, skipped_pool_ids=frozenset(): 0
     producer = SimpleNamespace(start_event=_FakeEvent(), complete=lambda layer: None)
     cc.layer_done_counter = SimpleNamespace(
         update_producer=lambda: 0, events=[producer]
@@ -689,11 +687,13 @@ def _wiring_cache(cc, group, world):
     return cache
 
 
-def _shared_pool_group(state_pool: bool = False):
+def _shared_pool_group(state_pool: bool = False, draft_pool: bool = False):
     """Real MLA KV and DSA index-K host pools on the shared allocator (a
     collective: every rank calls it) in a HostPoolGroup. ``state_pool`` adds a
-    per-rank pool on the default allocator under the Mamba entry name.
-    Returns (kv, index, state pool or None, group)."""
+    per-rank pool on the default allocator under the Mamba entry name, and
+    ``draft_pool`` one under the DRAFT entry name (one layer, so its token
+    size differs from the state pool's). Returns (kv, index, state pool or
+    None, group); the draft pool is the group's "draft" entry."""
     from sglang.srt.mem_cache.pool_host import HostPoolGroup, PoolEntry
 
     avail = base.HICACHE_HOST_MEMORY_RESERVE_BYTES + 64 * GiB
@@ -708,6 +708,11 @@ def _shared_pool_group(state_pool: bool = False):
         index = _real_indexer_pool(kv, allocator_type=shk.SHARED_HOST_KV_ALLOCATOR)
         state = (
             _real_mla_pool(allocator_type="default", tokens=32) if state_pool else None
+        )
+        draft = (
+            _real_mla_pool(allocator_type="default", tokens=32, layers=1)
+            if draft_pool
+            else None
         )
     entries = [
         PoolEntry(
@@ -729,6 +734,15 @@ def _shared_pool_group(state_pool: bool = False):
             PoolEntry(
                 name="mamba",
                 host_pool=state,
+                device_pool=None,
+                layer_mapper=lambda i: i,
+            )
+        )
+    if draft is not None:
+        entries.append(
+            PoolEntry(
+                name="draft",
+                host_pool=draft,
                 device_pool=None,
                 layer_mapper=lambda i: i,
             )
@@ -835,13 +849,19 @@ def _t_real_transfers(rank, world, group):
     list): the readers submit the per-rank pool's transfer only, rank 0 all.
     The write ack's token and byte counts come from the real
     HybridCacheController methods, next to a flag-off controller's for the
-    same op."""
+    same op. A second op adds a DRAFT sidecar (a draft model that does not
+    pack into the target's KV) that rides the KV slots on a per-rank pool,
+    next to an index-K sidecar on the shared pool, as the real stack builds
+    them: the readers copy and count the DRAFT sidecar."""
     from sglang.srt.mem_cache.hicache_storage import PoolTransfer
     from sglang.srt.mem_cache.hybrid_cache.hybrid_cache_controller import (
         HybridCacheController,
     )
 
-    kv, index, state_pool, pool_group = _shared_pool_group(state_pool=True)
+    kv, index, state_pool, pool_group = _shared_pool_group(
+        state_pool=True, draft_pool=True
+    )
+    draft = pool_group.entry_map["draft"].host_pool
 
     def controller():
         cc = _controller(None, None, cls=HybridCacheController)
@@ -870,7 +890,34 @@ def _t_real_transfers(rank, world, group):
         ]
         return CacheOperation(host, host.clone(), 7, 0, pool_transfers=pool_transfers)
 
-    names = {id(kv): "kv", id(index): "indexer", id(state_pool): "state"}
+    def draft_op():
+        pool_transfers = [
+            PoolTransfer(
+                name="indexer",
+                host_indices=host,
+                device_indices=host.clone(),
+                indices_from_pool="kv",
+            ),
+            PoolTransfer(
+                name="mamba",
+                host_indices=torch.tensor([1], dtype=torch.int64),
+                device_indices=torch.tensor([3], dtype=torch.int64),
+            ),
+            PoolTransfer(
+                name="draft",
+                host_indices=host,
+                device_indices=host.clone(),
+                indices_from_pool="kv",
+            ),
+        ]
+        return CacheOperation(host, host.clone(), 8, 0, pool_transfers=pool_transfers)
+
+    names = {
+        id(kv): "kv",
+        id(index): "indexer",
+        id(state_pool): "state",
+        id(draft): "draft",
+    }
 
     def label(transfer):
         pool = transfer.host_pool
@@ -889,7 +936,7 @@ def _t_real_transfers(rank, world, group):
     flag_off = controller()
     flag_off.write_queue.append(write_op())
     flag_off.start_writing()
-    return {
+    out = {
         "built": built,
         "submitted": [[label(t) for t in sub] for sub in cc.l2_transfer_engine.d2h],
         "acks": len(cc.ack_write_queue),
@@ -903,8 +950,27 @@ def _t_real_transfers(rank, world, group):
             "kv": kv.size_per_token,
             "indexer": index.size_per_token,
             "state": state_pool.size_per_token,
+            "draft": draft.size_per_token,
         },
     }
+
+    op = draft_op()
+    out["draft_built"] = [
+        label(t)
+        for t in cc._l2_transfers(op.host_indices, op.device_indices, op.pool_transfers)
+    ]
+    cc.write_queue.append(op)
+    cc.start_writing()
+    flag_off = controller()
+    flag_off.write_queue.append(draft_op())
+    flag_off.start_writing()
+    out["draft_submitted"] = [label(t) for t in cc.l2_transfer_engine.d2h[1]]
+    out["draft_counts"] = counts(cc.ack_write_queue[1])
+    out["draft_flag_off_submitted"] = [
+        [label(t) for t in sub] for sub in flag_off.l2_transfer_engine.d2h
+    ]
+    out["draft_flag_off_counts"] = counts(flag_off.ack_write_queue[0])
+    return out
 
 
 class _GlooRowExchange:
@@ -1508,18 +1574,20 @@ class TestSingleWriter(unittest.TestCase):
         rank copied. A reader copies none of it, while the writer and a
         flag-off controller copy all of it."""
         host = _pages_to_tokens([2, 5])
+        # The base controller's host pool is the (shared) KV pool itself.
+        kv = SimpleNamespace(size_per_token=10)
 
         def counts(state):
-            cc = _controller(_transfers(self.kv, self.index, self.mamba), state)
+            cc = _controller(_transfers(kv, self.index, self.mamba), state)
             # The class's own count methods, not _controller's stand-ins.
             del cc._num_tokens_by_pool, cc._transfer_num_bytes
-            cc.mem_pool_host = SimpleNamespace(size_per_token=10)
+            cc.mem_pool_host = kv
             cc.write_queue.append(CacheOperation(host, host.clone(), 7, 0))
             cc.start_writing()
             ack = cc.ack_write_queue[0]
             return ack.num_bytes, ack.num_tokens_by_pool, ack.num_tokens
 
-        shared = [self.kv, self.index]
+        shared = [kv, self.index]
         full = (2 * PAGE * 10, {"kv": 2 * PAGE}, 2 * PAGE)
         self.assertEqual(counts(None), full)
         self.assertEqual(counts(_local_state(writer=True, shared_pools=shared)), full)
@@ -1801,6 +1869,45 @@ class TestRealWiring(unittest.TestCase):
                     self.assertEqual(
                         value["counts"],
                         (size["state"], {"kv": 0, "mamba": 1}, 2 * PAGE),
+                    )
+
+    def test_reader_copies_and_counts_a_draft_sidecar(self):
+        """Review R11-1: a DRAFT sidecar rides the KV slots on a per-rank
+        pool. A reader still submits its transfer, and its write ack counts
+        the DRAFT bytes over those slots (with the state transfer), while it
+        leaves out the KV and the index-K sidecar that rank 0 copies. Rank 0
+        submits and counts what a flag-off controller does for the same op.
+        Sidecars stay out of the per-pool token counts on every rank."""
+        values = _assert_all_ok(self, _scenario("real_transfers"))
+        for rank, value in values.items():
+            with self.subTest(rank=rank):
+                size = value["size_per_token"]
+                self.assertNotEqual(size["draft"], size["state"])
+                self.assertEqual(
+                    value["draft_built"], ["kv", "indexer", "state", "draft"]
+                )
+                full = (
+                    2 * PAGE * (size["kv"] + size["indexer"] + size["draft"])
+                    + size["state"],
+                    {"kv": 2 * PAGE, "mamba": 1},
+                    2 * PAGE,
+                )
+                self.assertEqual(value["draft_flag_off_counts"], full)
+                self.assertEqual(
+                    value["draft_flag_off_submitted"], [value["draft_built"]]
+                )
+                if rank == 0:
+                    self.assertEqual(value["draft_submitted"], value["draft_built"])
+                    self.assertEqual(value["draft_counts"], full)
+                else:
+                    self.assertEqual(value["draft_submitted"], ["state", "draft"])
+                    self.assertEqual(
+                        value["draft_counts"],
+                        (
+                            2 * PAGE * size["draft"] + size["state"],
+                            {"kv": 0, "mamba": 1},
+                            2 * PAGE,
+                        ),
                     )
 
 

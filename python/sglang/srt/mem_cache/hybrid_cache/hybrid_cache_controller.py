@@ -1163,23 +1163,43 @@ class HybridCacheController(BaseHiCacheController):
                 )
         return transfers
 
-    def _num_tokens_by_pool(self, op: CacheOperation) -> dict[str, int]:
+    def _num_tokens_by_pool(
+        self, op: CacheOperation, skipped_pool_ids: frozenset[int] = frozenset()
+    ) -> dict[str, int]:
         """Per-pool token counts for a merged transfer op (anchor + extra
         pools), shared by D->H write and H->D load acks; sidecar transfers
-        reusing another pool's indices are excluded."""
-        counts = {str(self.mem_pool_host.anchor_entry.name): len(op.device_indices)}
+        reusing another pool's indices are excluded. A host pool whose ``id``
+        is in ``skipped_pool_ids`` counts 0 if it is the anchor and is left
+        out otherwise."""
+        anchor = self.mem_pool_host.anchor_entry
+        counts = {
+            str(anchor.name): (
+                0
+                if id(anchor.host_pool) in skipped_pool_ids
+                else len(op.device_indices)
+            )
+        }
         for transfer in op.pool_transfers or []:
             if transfer.indices_from_pool is not None or transfer.host_indices is None:
                 continue
+            if skipped_pool_ids:
+                entry = self.mem_pool_host.entry_map.get(transfer.name)
+                if entry is not None and id(entry.host_pool) in skipped_pool_ids:
+                    continue
             name = str(transfer.name)
             counts[name] = counts.get(name, 0) + len(transfer.host_indices)
         return counts
 
-    def _transfer_num_bytes(self, op: CacheOperation) -> int:
+    def _transfer_num_bytes(
+        self, op: CacheOperation, skipped_pool_ids: frozenset[int] = frozenset()
+    ) -> int:
         """Total bytes moved by a merged transfer op across all pools.
 
         Sidecar transfers riding another pool's indices are included here but
-        excluded from the per-pool token counts.
+        excluded from the per-pool token counts. The host pools whose ``id``
+        is in ``skipped_pool_ids`` are left out (a shared host KV reader's
+        shared pools); a sidecar riding a left-out pool's slots still counts
+        them, since its own pool is copied.
         """
         anchor = self.mem_pool_host.anchor_entry
 
@@ -1197,7 +1217,11 @@ class HybridCacheController(BaseHiCacheController):
             if self.is_kv_sharded
             else len(op.device_indices)
         )
-        num_bytes = kv_tokens * anchor.host_pool.size_per_token
+        num_bytes = (
+            0
+            if id(anchor.host_pool) in skipped_pool_ids
+            else kv_tokens * anchor.host_pool.size_per_token
+        )
         # Slot counts of the pools sidecars can ride on.
         source_len = {self.mem_pool_host.anchor_entry.name: kv_tokens}
         for t in op.pool_transfers or []:
@@ -1207,7 +1231,7 @@ class HybridCacheController(BaseHiCacheController):
                 )
         for t in op.pool_transfers or []:
             entry = self.mem_pool_host.entry_map.get(t.name)
-            if entry is None:
+            if entry is None or id(entry.host_pool) in skipped_pool_ids:
                 continue
             if t.indices_from_pool is not None:
                 num_slots = source_len.get(t.indices_from_pool, 0)
