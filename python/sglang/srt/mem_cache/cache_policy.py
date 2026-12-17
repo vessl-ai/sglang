@@ -306,7 +306,8 @@ _STARTUP_REASONS = {
         "lacks an input a requested rule needs (the role tokens of "
         "boundary kinds m and h, a Mamba state in the tree for S1, S2 and "
         "S4), requests a rule that cannot act with the other switches "
-        "(boundary kind p without m, h or S4), or runs a cache or server "
+        "(boundary kind p without m, h or S4; kind c with "
+        "SGLANG_CACHE_POLICY_BOUNDARY_TRUNCATE=0), or runs a cache or server "
         "option on which a requested rule cannot act (no tree core, "
         "--disable-radix-cache, S2/S4 without chunked prefill, S1 with "
         "--enable-session-radix-cache); every rank "
@@ -964,7 +965,9 @@ class CachePolicyRuntime:
         the server (`_StartupFailed`, STARTUP_CONFIG) on every role but PD
         decode, which turned them off before: kind p only keeps the extra
         states of m, h and S4 out of the per-path cap (c states are not
-        marked), so p without one of them exempts nothing."""
+        marked), so p without one of them exempts nothing; kind c publishes
+        its state only by cutting the final extend (`truncate_extend`), so c
+        with SGLANG_CACHE_POLICY_BOUNDARY_TRUNCATE=0 publishes nothing."""
         kinds = self.boundary_kinds
         if "p" in kinds and not (kinds & {"m", "h"} or self.mid_states):
             raise _StartupFailed(
@@ -975,6 +978,17 @@ class CachePolicyRuntime:
                     "SGLANG_CACHE_POLICY_MID_STATES (S4) out of the per-path "
                     "state cap, and none of them is requested, so p exempts "
                     "nothing; request one of them or drop p",
+                )
+            )
+        # With c requested, boundary_truncate is the switch as set.
+        if "c" in kinds and not self.boundary_truncate:
+            raise _StartupFailed(
+                StartupFailure(
+                    STARTUP_CONFIG,
+                    f"{self.requested_rules()} requested, but kind c publishes "
+                    "its state only by cutting the final extend at its branch "
+                    "point, and SGLANG_CACHE_POLICY_BOUNDARY_TRUNCATE=0 forbids "
+                    "the cut, so c publishes nothing; set it to 1 or drop c",
                 )
             )
 
@@ -989,7 +1003,7 @@ class CachePolicyRuntime:
         requested rules can act on this server at all. A rule the operator
         asked for either works or stops every rank at startup
         (`_StartupFailed`, STARTUP_CONFIG; every input here is
-        rank-identical): kind p without m, h or S4
+        rank-identical): kind p without m, h or S4 and kind c without the cut
         (`_check_kind_combinations`), a cache without a tree core, a disabled
         radix cache (nothing is inserted), S2/S4 without chunked prefill
         (nothing is cut), and below, S1 with the session radix cache and S1

@@ -1053,7 +1053,8 @@ class Envs:
     # or whose tree core lacks a method the requested rules (S1, any S2 kind,
     # S4) call while serving (cache_policy.CORE_METHODS_*), stops every rank
     # with the same error. So does a requested rule that cannot act: kind p
-    # without m, h or S4, a cache without a tree core, --disable-radix-cache, S2/S4 without
+    # without m, h or S4, kind c with SGLANG_CACHE_POLICY_BOUNDARY_TRUNCATE=0,
+    # a cache without a tree core, --disable-radix-cache, S2/S4 without
     # chunked prefill, S1 with --enable-session-radix-cache, S1 or S2/S4 on a
     # tree without Mamba state. A PD decode server, which never runs the rules
     # (no prefill adder, no extend), always turns every requested rule off
@@ -1084,14 +1085,16 @@ class Envs:
     # of m, h and S4 out of the per-path state cap (c states are not exempt),
     # so p needs m, h or SGLANG_CACHE_POLICY_MID_STATES with it. Every kind
     # needs a tree core with the rules, kinds c, m and h a tree with Mamba
-    # state, and m and h role tokens (below), or the server stops at startup.
-    # Empty: off, unchanged. Turns the stats on.
+    # state, m and h role tokens (below), and c the cut
+    # (SGLANG_CACHE_POLICY_BOUNDARY_TRUNCATE=1), or the server stops at
+    # startup. Empty: off, unchanged. Turns the stats on.
     SGLANG_CACHE_POLICY_BOUNDARY_STATES = EnvStr("")
     # S2/S4: a position inside a request's final extend may cut the extend
     # there (one more scheduling round for that request; at most one cut per
     # pass and never beside another chunked request). Kinds c, m, h and S4
     # need chunked prefill whatever this is, or the server stops at startup.
-    # 0: positions are taken only where an extend already crosses them.
+    # 0: positions are taken only where an extend already crosses them; kind
+    # c, which publishes only by the cut, then stops the server at startup.
     SGLANG_CACHE_POLICY_BOUNDARY_TRUNCATE = EnvBool(True)
     # S2 role tokens: comma-separated ids, the user role token first; empty =
     # the GLM <|user|>,<|observation|> ids from the model's tokenizer.json
