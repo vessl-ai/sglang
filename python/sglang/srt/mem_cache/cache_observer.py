@@ -77,6 +77,29 @@ _ROLE_TOKENS = ("<|system|>", "<|user|>", "<|assistant|>", "<|observation|>")
 _TOOL_CALL_TOKENS = ("<tool_call>",)
 
 
+def read_special_ids() -> dict[str, int]:
+    """The role and tool-call token ids in the served model's tokenizer.json
+    (``--tokenizer-path``, else ``--model-path``). Raises when the file cannot
+    be read; `CacheObserver.special_ids` is the observer's best-effort form,
+    and the cache policy calls this one, since a rule it needs must not turn
+    off quietly (`cache_policy.glm_role_tokens`)."""
+    from sglang.srt.runtime_context import get_server_args
+
+    args = get_server_args()
+    path = os.path.join(args.tokenizer_path or args.model_path, "tokenizer.json")
+    try:
+        with open(path) as f:
+            added = json.load(f).get("added_tokens", [])
+        wanted = set(_ROLE_TOKENS) | set(_TOOL_CALL_TOKENS)
+        return {
+            tok["content"]: int(tok["id"])
+            for tok in added
+            if tok.get("content") in wanted
+        }
+    except Exception as e:
+        raise RuntimeError(f"cannot read {path}: {type(e).__name__}: {e}") from e
+
+
 def _never_raises(fn):
     """Observation must never fail a cache path: log the first error, count
     the rest, and carry on."""
@@ -183,16 +206,7 @@ class CacheObserver:
             return self._special
         ids: dict[str, int] = {}
         try:
-            from sglang.srt.runtime_context import get_server_args
-
-            args = get_server_args()
-            path = args.tokenizer_path or args.model_path
-            with open(os.path.join(path, "tokenizer.json")) as f:
-                added = json.load(f).get("added_tokens", [])
-            wanted = set(_ROLE_TOKENS) | set(_TOOL_CALL_TOKENS)
-            for tok in added:
-                if tok.get("content") in wanted:
-                    ids[tok["content"]] = int(tok["id"])
+            ids = read_special_ids()
         except Exception as e:  # observation only: never fail the engine
             logger.info("CACHEOBS special tokens unavailable: %s", e)
         self._special = ids

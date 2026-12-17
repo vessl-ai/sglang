@@ -248,7 +248,9 @@ STARTUP_SETUP = 3
 _STARTUP_REASONS = {
     STARTUP_CONFIG: (
         "a rank could not read its SGLANG_CACHE_POLICY* config (a switch "
-        "value, the SGLANG_CACHE_POLICY parameters or the file it names); "
+        "value, the SGLANG_CACHE_POLICY parameters or the file it names) or "
+        "lacks an input a requested rule needs (the role tokens of "
+        "boundary kinds m and h, a Mamba state in the tree for S2/S4); "
         "every rank must read the same, readable config"
     ),
     STARTUP_TREE_CORE: (
@@ -532,10 +534,12 @@ def parse_role_tokens(raw: Optional[str]) -> Optional[tuple[int, ...]]:
 
 def glm_role_tokens() -> tuple[int, ...]:
     """The GLM chat template's ``<|user|>`` and ``<|observation|>`` ids from the
-    model's tokenizer.json (the observer's lookup); () when unavailable."""
-    from sglang.srt.mem_cache.cache_observer import get_cache_observer
+    model's tokenizer.json; () when it has no ``<|user|>``. Raises when the
+    file cannot be read (`read_special_ids`), so the caller reports the cause
+    instead of an empty set (the observer's own lookup swallows it)."""
+    from sglang.srt.mem_cache.cache_observer import read_special_ids
 
-    sp = get_cache_observer().special_ids()
+    sp = read_special_ids()
     if "<|user|>" not in sp:
         return ()
     return tuple(sp[t] for t in ("<|user|>", "<|observation|>") if t in sp)
@@ -756,7 +760,8 @@ class CachePolicyRuntime:
         off (it offers `off_digest`: ``OFF_DIGEST`` unless a switch of
         `env_decision_switches` is set) and one that failed before it (a
         config it could not read, `get_cache_policy`; a tree core without a
-        method the requested rules call, `_prepare`; any error while
+        method the requested rules call, `_prepare`; a missing input of a
+        requested S2/S4 kind, `_setup_boundaries`; any error while
         preparing): such a rank offers its `StartupFailure` instead of a
         digest, and after the check every rank raises the same
         `startup_error`. So no rank waits in the collective for a rank that
@@ -862,7 +867,6 @@ class CachePolicyRuntime:
         self.page_size = max(1, int(getattr(tree_cache, "page_size", 1) or 1))
         if self.boundary_states:
             self._setup_boundaries(tree_cache)
-        # After _setup_boundaries, which can drop the `p` kind.
         self._apply_rules(tree_core)
         return True
 
@@ -1011,26 +1015,51 @@ class CachePolicyRuntime:
     def _setup_boundaries(self, tree_cache) -> None:
         """S2/S4 inputs: the role tokens (h, m), the cache's checkpoint grid (a
         position must land where the tree can name a state) and the state
-        chunk (where a kernel snapshot exists)."""
+        chunk (where a kernel snapshot exists). A requested kind whose input
+        is missing (a tree without Mamba state; m or h without role tokens)
+        stops the server (`_StartupFailed`, STARTUP_CONFIG) instead of
+        turning off, with the cause in this rank's error."""
         from sglang.srt.mem_cache.unified_cache.component_type import ComponentType
 
         components = getattr(tree_cache, "components", None) or {}
         mamba = components.get(ComponentType.MAMBA)
         if mamba is None:
-            logger.warning("A boundary or mid-state rule is on but the tree has no Mamba state; off")
-            self.boundary_kinds = frozenset()
-            self.mid_states = self.boundary_states = self.boundary_truncate = False
-            return
+            raise _StartupFailed(
+                StartupFailure(
+                    STARTUP_CONFIG,
+                    "SGLANG_CACHE_POLICY_BOUNDARY_STATES (kinds c, m, h) and "
+                    "SGLANG_CACHE_POLICY_MID_STATES add Mamba states, but "
+                    f"{type(tree_cache).__name__} holds no Mamba state; unset "
+                    "them for this model",
+                )
+            )
         self.s2_grid = int(mamba.mamba_checkpoint_grid)
         self.s2_chunk = int(mamba.mamba_cache_chunk_size)
-        if self.boundary_kinds & {"m", "h"}:
-            if self.role_tokens is None:
+        if self.boundary_kinds & {"m", "h"} and self.role_tokens is None:
+            hint = (
+                "; set SGLANG_CACHE_POLICY_ROLE_TOKENS to the user role token "
+                "id, then the other message-start token ids"
+            )
+            try:
                 self.role_tokens = glm_role_tokens()
+            except Exception as e:
+                raise _StartupFailed(
+                    StartupFailure(
+                        STARTUP_CONFIG,
+                        "boundary kinds m and h need role tokens and "
+                        f"SGLANG_CACHE_POLICY_ROLE_TOKENS is unset: {e}{hint}",
+                        e,
+                    )
+                ) from e
             if not self.role_tokens:
-                logger.warning("Boundary kinds m/h need role tokens; none resolved; m and h off")
-                self.boundary_kinds = self.boundary_kinds - {"m", "h"}
-                self.boundary_states = bool(self.boundary_kinds & {"c"}) or self.mid_states
-                self.boundary_truncate = self.boundary_truncate and self.boundary_states
+                raise _StartupFailed(
+                    StartupFailure(
+                        STARTUP_CONFIG,
+                        "boundary kinds m and h need role tokens and "
+                        "SGLANG_CACHE_POLICY_ROLE_TOKENS is unset: the "
+                        "tokenizer.json has no <|user|> token" + hint,
+                    )
+                )
 
     # ---- S2/S4: boundary and mid states (every rank, same order) ----
 
