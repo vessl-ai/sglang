@@ -726,8 +726,13 @@ class Scheduler(
         self.tree_cache = result.tree_cache
         self.mm_prefix_page_size = self._mm_cache_proof_page_size()
         # INF-1099: node reuse statistics and the cache-policy rules; every
-        # TP and PP rank must agree on the policy's decision config.
-        get_cache_policy().attach(self.tree_cache, self.cache_policy_agreement_groups())
+        # TP and PP rank must agree on the policy's decision config. A PD
+        # decode server turns off rules it never runs instead of stopping.
+        get_cache_policy().attach(
+            self.tree_cache,
+            self.cache_policy_agreement_groups(),
+            pd_decode=get_disagg().disaggregation_mode == "decode",
+        )
         if self.enable_hierarchical_cache:
             cache_controller = self.tree_cache.cache_controller
             if cache_controller is not None:

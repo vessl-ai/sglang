@@ -274,10 +274,13 @@ STARTUP_SETUP = 3
 _STARTUP_REASONS = {
     STARTUP_CONFIG: (
         "a rank could not read its SGLANG_CACHE_POLICY* config (a switch "
-        "value, the SGLANG_CACHE_POLICY parameters or the file it names) or "
+        "value, the SGLANG_CACHE_POLICY parameters or the file it names), "
         "lacks an input a requested rule needs (the role tokens of "
-        "boundary kinds m and h, a Mamba state in the tree for S2/S4); "
-        "every rank must read the same, readable config"
+        "boundary kinds m and h, a Mamba state in the tree for S1, S2 and "
+        "S4), or runs a cache or server option on which a requested rule "
+        "cannot act (no tree core, --disable-radix-cache); every rank "
+        "must read the same, readable config, and a requested rule must be "
+        "able to act"
     ),
     STARTUP_TREE_CORE: (
         "a rank's tree core lacks methods the requested cache-policy rules "
@@ -445,6 +448,14 @@ def _setup_call(fn, *args):
         return fn(*args)
     except (AttributeError, NotImplementedError) as e:
         raise _StartupFailed(StartupFailure.of(STARTUP_TREE_CORE, e)) from e
+
+
+def _mamba_component(tree_cache):
+    """The tree's Mamba component, or None for a tree without Mamba state."""
+    from sglang.srt.mem_cache.unified_cache.component_type import ComponentType
+
+    components = getattr(tree_cache, "components", None) or {}
+    return components.get(ComponentType.MAMBA)
 
 
 def tree_core_policy_methods(tree_core) -> frozenset:
@@ -775,32 +786,40 @@ class CachePolicyRuntime:
             rules.update(CORE_METHODS_BOUNDARY)
         return frozenset(observe), frozenset(rules)
 
-    def attach(self, tree_cache, cpu_groups=None) -> bool:
+    def attach(
+        self,
+        tree_cache,
+        cpu_groups=None,
+        *,
+        pd_decode: bool = False,
+    ) -> bool:
         """Turn the statistics and the requested rules on in ``tree_cache``'s
         tree core. ``cpu_groups``: the CPU group, or the groups, whose ranks
         must agree on the decision config (``agree_across_ranks``; the
         scheduler passes its TP and PP groups); None skips the check (one
-        rank, tests).
+        rank, tests). ``pd_decode``: this is a PD decode server, which never
+        runs the rules' code and turns off requested rules that cannot act on
+        it instead of stopping (`_prepare`); the default is a normal server
+        (tests).
 
         Every rank takes part in the check, also one where the policy stays
         off (it offers `off_digest`: ``OFF_DIGEST`` unless a switch of
         `env_decision_switches` is set) and one that failed before it (a
-        config it could not read, `get_cache_policy`; a tree core without a
-        method the requested rules call, `_prepare`; a missing input of a
-        requested S2/S4 kind, `_setup_boundaries`; any error while
-        preparing): such a rank offers its `StartupFailure` instead of a
-        digest, and after the check every rank raises the same
+        config it could not read, `get_cache_policy`; a requested rule that
+        cannot act on this server or lacks an input, `_prepare`; a tree core
+        without a method the requested rules call, `_prepare`; any error
+        while preparing): such a rank offers its `StartupFailure` instead of
+        a digest, and after the check every rank raises the same
         `startup_error`. So no rank waits in the collective for a rank that
-        raised, no rank runs with rules it was asked for turned off, and
-        ranks that disagree on the config or on whether the policy is on
-        stop the server instead of diverging later. A cache without a tree
-        core (another cache type, such as PD decode's default chunk cache)
-        stays off, and so does a stats-only run on a tree core without the
-        statistics."""
+        raised, no rank runs with rules it was asked for turned off (except a
+        PD decode server, as above, with a warning), and ranks that disagree
+        on the config or on whether the policy is on stop the server instead
+        of diverging later. A stats-only run on a cache without a tree core,
+        or on a tree core without the statistics, stays off."""
         on = False
         if self.startup_failure is None:
             try:
-                on = self._prepare(tree_cache)
+                on = self._prepare(tree_cache, pd_decode)
             except _StartupFailed as e:
                 self.startup_failure = e.failure
             except Exception as e:
@@ -845,24 +864,98 @@ class CachePolicyRuntime:
         )
         return True
 
-    def _prepare(self, tree_cache) -> bool:
+    def requested_rules(self) -> str:
+        """The requested rule switches as an operator sets them, for a log
+        line or an error."""
+        names = []
+        if self.state_pin:
+            names.append("SGLANG_CACHE_POLICY_STATE_PIN (S1)")
+        if self.boundary_kinds:
+            names.append(
+                "SGLANG_CACHE_POLICY_BOUNDARY_STATES="
+                + ",".join(sorted(self.boundary_kinds))
+            )
+        if self.mid_states:
+            names.append("SGLANG_CACHE_POLICY_MID_STATES (S4)")
+        return ", ".join(names)
+
+    def _rules_off_on_decode(self, reason: str) -> None:
+        """A PD decode server turns off requested rules it never runs, with
+        one warning naming them and the reason; every other role stops at
+        startup instead (`_prepare`). Every decode rank has the same role and
+        cache, so every rank turns off the same rules."""
+        logger.warning(
+            "Cache policy: %s off on this PD decode server: %s",
+            self.requested_rules(),
+            reason,
+        )
+        self.state_pin = False
+        self.boundary_kinds = frozenset()
+        self.mid_states = False
+        self.boundary_states = False
+        self.boundary_truncate = False
+
+    def _rules_cannot_act(self, reason: str, fix: str, pd_decode: bool) -> None:
+        """Every requested rule can never act on this server (``reason``): a
+        STARTUP_CONFIG failure, or off with a warning on a PD decode
+        server."""
+        if not pd_decode:
+            raise _StartupFailed(
+                StartupFailure(
+                    STARTUP_CONFIG,
+                    f"{self.requested_rules()} requested, but {reason}; {fix}",
+                )
+            )
+        self._rules_off_on_decode(reason)
+
+    def _prepare(self, tree_cache, pd_decode: bool) -> bool:
         """The rank-local part of `attach`: whether the policy can be on here,
         with the tree core's statistics and rules on and the S2/S4 inputs
-        resolved. First the capability check: every tree-core method the
-        requested switches call while serving (`required_core_methods`) must
-        be there, before any is called. A missing one stops the server when a
-        rule is asked for (`_StartupFailed`), and leaves a stats-only run off.
-        Raises instead of returning False for anything that must stop the
-        server; `attach` keeps it for the check."""
-        if not self.stats_on or tree_cache is None:
+        resolved.
+
+        First whether the requested rules can act on this server at all. A
+        rule the operator asked for either works or stops every rank at
+        startup (`_StartupFailed`, STARTUP_CONFIG; every input here is
+        rank-identical): a cache without a tree core, a disabled radix cache
+        (nothing is inserted), and below, S1 or S2/S4 on a tree without
+        Mamba state. The one exception is a PD decode server
+        (``pd_decode``), which never runs the code the rules need (no prefill
+        adder, no extend; its default cache is a disabled radix cache): it
+        turns those rules off with one warning (`_rules_off_on_decode`).
+
+        Then the capability check: every tree-core method the switches still
+        on call while serving (`required_core_methods`) must be there, before
+        any is called. A missing one stops the server when a rule is asked
+        for, and leaves a stats-only run off. Raises instead of returning
+        False for anything that must stop the server; `attach` keeps it for
+        the check."""
+        if not self.stats_on:
             return False
-        tree_core = getattr(tree_cache, "tree_core", None)
+        tree_core = (
+            getattr(tree_cache, "tree_core", None) if tree_cache is not None else None
+        )
+        name = type(tree_cache).__name__
         if tree_core is None:
-            logger.warning(
-                "Cache policy switches are set but %s keeps no tree core; off",
-                type(tree_cache).__name__,
-            )
+            if self.rules_requested:
+                self._rules_cannot_act(
+                    f"{name} keeps no tree core, which every rule acts on",
+                    "use the unified radix cache or unset them",
+                    pd_decode,
+                )
+            else:
+                logger.warning(
+                    "SGLANG_CACHE_POLICY_STATS=1 but %s keeps no tree core; off",
+                    name,
+                )
             return False
+        if self.rules_requested and getattr(tree_cache, "disable", False) is True:
+            self._rules_cannot_act(
+                f"the radix cache is disabled (--disable-radix-cache, or turned "
+                f"off for this model or role), so {name} inserts no node: S1 "
+                "pins nothing and S2/S4 publish nothing",
+                "enable the radix cache or unset them",
+                pd_decode,
+            )
         observe, rules = self.required_core_methods()
         missing = sorted((observe | rules) - tree_core_policy_methods(tree_core))
         if missing:
@@ -891,10 +984,26 @@ class CachePolicyRuntime:
         )
         self.tree_core = tree_core
         self.page_size = max(1, int(getattr(tree_cache, "page_size", 1) or 1))
+        if self.state_pin:
+            self._check_state_pin_inputs(tree_cache)
         if self.boundary_states:
             self._setup_boundaries(tree_cache)
         self._apply_rules(tree_core)
         return True
+
+    def _check_state_pin_inputs(self, tree_cache) -> None:
+        """S1 inputs: a tree with Mamba state (S1 pins Mamba states, as
+        S2/S4 add them), or the server stops (`_StartupFailed`,
+        STARTUP_CONFIG)."""
+        name = type(tree_cache).__name__
+        if _mamba_component(tree_cache) is None:
+            raise _StartupFailed(
+                StartupFailure(
+                    STARTUP_CONFIG,
+                    "SGLANG_CACHE_POLICY_STATE_PIN (S1) pins Mamba states, but "
+                    f"{name} holds no Mamba state; unset it for this model",
+                )
+            )
 
     def _apply_rules(self, tree_core) -> None:
         """Hand S1 and the `p` kind to the tree core (``set_policy_rules``)
@@ -1045,10 +1154,7 @@ class CachePolicyRuntime:
         is missing (a tree without Mamba state; m or h without role tokens)
         stops the server (`_StartupFailed`, STARTUP_CONFIG) instead of
         turning off, with the cause in this rank's error."""
-        from sglang.srt.mem_cache.unified_cache.component_type import ComponentType
-
-        components = getattr(tree_cache, "components", None) or {}
-        mamba = components.get(ComponentType.MAMBA)
+        mamba = _mamba_component(tree_cache)
         if mamba is None:
             raise _StartupFailed(
                 StartupFailure(
