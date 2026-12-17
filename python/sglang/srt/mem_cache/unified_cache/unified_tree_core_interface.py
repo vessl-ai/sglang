@@ -195,6 +195,26 @@ def uses_joint_lru(
     )
 
 
+# The placement-policy methods of `UnifiedTreeCoreInterface` (INF-1099), in
+# the order they are declared there. `UnifiedTreeCoreInterface.policy_methods`
+# reports which of them a core implements.
+POLICY_METHODS = (
+    "set_policy_params",
+    "set_policy_clock",
+    "record_policy_admission",
+    "record_policy_release",
+    "policy_stats_of",
+    "policy_stats_snapshot",
+    "take_policy_evicted_stats",
+    "policy_dryrun",
+    "set_policy_rules",
+    "policy_recompute_state_pins",
+    "policy_rule_counters",
+    "policy_pin_flags",
+    "policy_mark_boundary",
+)
+
+
 class UnifiedTreeCoreInterface(ABC):
     """Methods the Controller invokes on the Tree Core. The Controller treats the
     Tree Core as opaque behind this surface, which grows as tree operations
@@ -902,8 +922,21 @@ class UnifiedTreeCoreInterface(ABC):
 
     # ==== Placement-policy statistics (INF-1099 stage 1) ====
     # Not abstract: a tree core without them simply has no statistics, and the
-    # scheduler-side runtime (mem_cache/cache_policy.py) stays off. None of
-    # them changes a cache decision.
+    # scheduler-side runtime (mem_cache/cache_policy.py) stays off, or stops
+    # the server when a rule that needs them is asked for. The statistics
+    # change no cache decision; the stage-2 rules below do.
+
+    def policy_methods(self) -> frozenset:
+        """The names of `POLICY_METHODS` this core implements: those its
+        class overrides (the stubs here raise NotImplementedError). The
+        cache-policy runtime checks them at startup, before it calls any
+        (`CachePolicyRuntime._prepare`)."""
+        cls = type(self)
+        return frozenset(
+            name
+            for name in POLICY_METHODS
+            if getattr(cls, name, None) is not getattr(UnifiedTreeCoreInterface, name)
+        )
 
     def set_policy_params(
         self,
