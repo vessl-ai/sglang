@@ -70,6 +70,7 @@ synchronous read path only.
 
 from __future__ import annotations
 
+import copy
 import ctypes
 import ctypes.util
 import errno
@@ -1183,6 +1184,30 @@ class SharedHostKVState:
         kept = [t for t in transfers if id(t.host_pool) not in self._shared_pool_ids]
         self.skipped_transfers += len(transfers) - len(kept)
         return kept, None
+
+    def reader_write_op(self, op: Any, host_pool_group: Any) -> Any:
+        """The part of a write ``op`` that a reader rank copies, for the token
+        and byte counts of its ack: ``on_write_submit`` drops the shared pools'
+        transfers, so the reader counts the per-rank pools' transfers only.
+
+        The anchor (KV) pool is always shared (``attach_shared_host_kv``
+        refuses a stack whose anchor is not), and so is every sidecar that
+        rides its slots (the DSA index-K follows its root's allocator, and the
+        QSA index-key pool is refused), so leaving out the anchor's slots
+        leaves out nothing a reader copies.
+        """
+        entry_map = getattr(host_pool_group, "entry_map", {})
+        # A shallow copy, not a new CacheOperation: the constructor would take
+        # an id (and with it the default priority) from the shared counter.
+        part = copy.copy(op)
+        part.host_indices = op.host_indices[:0]
+        part.device_indices = op.device_indices[:0]
+        part.pool_transfers = [
+            t
+            for t in op.pool_transfers or []
+            if id(entry_map[t.name].host_pool) not in self._shared_pool_ids
+        ] or None
+        return part
 
     def _release(self, info: _SharedAckInfo) -> None:
         current = self.gens[info.pages]

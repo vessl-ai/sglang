@@ -1142,6 +1142,7 @@ class HiCacheController:
 
         transfers = self._l2_transfers(host_indices, device_indices, pool_transfers)
         shared_host = None
+        counted_op = op
         shared_host_kv = shared_host_kv_state(self)
         if shared_host_kv is not None:
             # Only TP rank 0 copies into the shared host buffer; the others keep
@@ -1149,6 +1150,9 @@ class HiCacheController:
             transfers, shared_host = shared_host_kv.on_write_submit(
                 transfers, op.host_indices
             )
+            if not shared_host_kv.is_writer:
+                # The ack's token and byte counts cover what this rank copied.
+                counted_op = shared_host_kv.reader_write_op(op, self.mem_pool_host)
         try:
             completion = self.l2_transfer_engine.submit_device_to_host(transfers)
         except BaseException:
@@ -1169,8 +1173,8 @@ class HiCacheController:
                 node_ids=op.node_ids,
                 num_tokens=len(op.device_indices),
                 timing_enabled=completion.timing_enabled,
-                num_tokens_by_pool=self._num_tokens_by_pool(op),
-                num_bytes=self._transfer_num_bytes(op),
+                num_tokens_by_pool=self._num_tokens_by_pool(counted_op),
+                num_bytes=self._transfer_num_bytes(counted_op),
                 shared_host=shared_host,
             )
         )

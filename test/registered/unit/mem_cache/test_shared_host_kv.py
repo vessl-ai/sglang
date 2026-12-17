@@ -242,6 +242,8 @@ def _controller(transfers, shared_state, cls=HiCacheController):
     cc.transfer_layer_id_max = 2
     cc.l2_transfer_engine = _FakeEngine()
     cc.shared_host_kv = shared_state
+    # A reader's write ack reads it (reader_write_op); no side pools here.
+    cc.mem_pool_host = None
     cc._move_write_operation = lambda op: (
         op.host_indices,
         op.device_indices,
@@ -830,43 +832,78 @@ def _t_real_transfers(rank, world, group):
     """The reader's filter on the transfers that the real
     HybridCacheController._l2_transfers builds from the HostPoolGroup that
     attach_shared_host_kv reads (_t_wiring replaces _l2_transfers with a fixed
-    list): the readers submit the per-rank pool's transfer only, rank 0 all."""
+    list): the readers submit the per-rank pool's transfer only, rank 0 all.
+    The write ack's token and byte counts come from the real
+    HybridCacheController methods, next to a flag-off controller's for the
+    same op."""
     from sglang.srt.mem_cache.hicache_storage import PoolTransfer
     from sglang.srt.mem_cache.hybrid_cache.hybrid_cache_controller import (
         HybridCacheController,
     )
 
     kv, index, state_pool, pool_group = _shared_pool_group(state_pool=True)
-    cc = _controller(None, None, cls=HybridCacheController)
-    cc.mem_pool_host = pool_group
+
+    def controller():
+        cc = _controller(None, None, cls=HybridCacheController)
+        cc.mem_pool_host = pool_group
+        cc.is_kv_sharded = False
+        # The class's own count methods, not _controller's stand-ins.
+        del cc._num_tokens_by_pool, cc._transfer_num_bytes
+        return cc
+
+    cc = controller()
     with envs.SGLANG_HICACHE_SHARED_HOST_KV.override(True):
         shk.attach_shared_host_kv(pool_group, cc)
     state = shk.shared_host_kv_state(cc)
     host = torch.arange(2 * PAGE, dtype=torch.int64)
-    pool_transfers = [
-        PoolTransfer(name="indexer", host_indices=host, device_indices=host.clone()),
-        PoolTransfer(
-            name="mamba",
-            host_indices=torch.tensor([1], dtype=torch.int64),
-            device_indices=torch.tensor([3], dtype=torch.int64),
-        ),
-    ]
+
+    def write_op():
+        pool_transfers = [
+            PoolTransfer(
+                name="indexer", host_indices=host, device_indices=host.clone()
+            ),
+            PoolTransfer(
+                name="mamba",
+                host_indices=torch.tensor([1], dtype=torch.int64),
+                device_indices=torch.tensor([3], dtype=torch.int64),
+            ),
+        ]
+        return CacheOperation(host, host.clone(), 7, 0, pool_transfers=pool_transfers)
+
     names = {id(kv): "kv", id(index): "indexer", id(state_pool): "state"}
 
     def label(transfer):
         pool = transfer.host_pool
         return names.get(id(pool), f"other {type(pool).__name__}")
 
-    built = [label(t) for t in cc._l2_transfers(host, host.clone(), pool_transfers)]
-    cc.write_queue.append(
-        CacheOperation(host, host.clone(), 7, 0, pool_transfers=pool_transfers)
-    )
+    def counts(ack):
+        return ack.num_bytes, dict(ack.num_tokens_by_pool), ack.num_tokens
+
+    op = write_op()
+    built = [
+        label(t)
+        for t in cc._l2_transfers(op.host_indices, op.device_indices, op.pool_transfers)
+    ]
+    cc.write_queue.append(op)
     cc.start_writing()
+    flag_off = controller()
+    flag_off.write_queue.append(write_op())
+    flag_off.start_writing()
     return {
         "built": built,
         "submitted": [[label(t) for t in sub] for sub in cc.l2_transfer_engine.d2h],
         "acks": len(cc.ack_write_queue),
         "skipped": state.skipped_transfers,
+        "counts": counts(cc.ack_write_queue[0]),
+        "flag_off_counts": counts(flag_off.ack_write_queue[0]),
+        "flag_off_submitted": [
+            [label(t) for t in sub] for sub in flag_off.l2_transfer_engine.d2h
+        ],
+        "size_per_token": {
+            "kv": kv.size_per_token,
+            "indexer": index.size_per_token,
+            "state": state_pool.size_per_token,
+        },
     }
 
 
@@ -1466,6 +1503,31 @@ class TestSingleWriter(unittest.TestCase):
             writer.ack_write_queue[0].node_ids, reader.ack_write_queue[0].node_ids
         )
 
+    def test_base_controller_ack_counts_what_the_rank_copied(self):
+        """Review R10-1: the base controller's write ack counts the KV this
+        rank copied. A reader copies none of it, while the writer and a
+        flag-off controller copy all of it."""
+        host = _pages_to_tokens([2, 5])
+
+        def counts(state):
+            cc = _controller(_transfers(self.kv, self.index, self.mamba), state)
+            # The class's own count methods, not _controller's stand-ins.
+            del cc._num_tokens_by_pool, cc._transfer_num_bytes
+            cc.mem_pool_host = SimpleNamespace(size_per_token=10)
+            cc.write_queue.append(CacheOperation(host, host.clone(), 7, 0))
+            cc.start_writing()
+            ack = cc.ack_write_queue[0]
+            return ack.num_bytes, ack.num_tokens_by_pool, ack.num_tokens
+
+        shared = [self.kv, self.index]
+        full = (2 * PAGE * 10, {"kv": 2 * PAGE}, 2 * PAGE)
+        self.assertEqual(counts(None), full)
+        self.assertEqual(counts(_local_state(writer=True, shared_pools=shared)), full)
+        self.assertEqual(
+            counts(_local_state(writer=False, shared_pools=shared)),
+            (0, {"kv": 0}, 2 * PAGE),
+        )
+
     def test_flag_off_controller_submits_everything(self):
         cc = _controller(_transfers(self.kv, self.index, self.mamba), None)
         host = _pages_to_tokens([1])
@@ -1717,6 +1779,29 @@ class TestRealWiring(unittest.TestCase):
                     self.assertEqual(value["submitted"], [["state"]])
                     self.assertEqual(value["skipped"], 2)
                 self.assertEqual(value["built"], ["kv", "indexer", "state"])
+
+    def test_write_ack_counts_what_each_rank_copied(self):
+        """Review R10-1: a reader's write ack counts only the per-rank state
+        transfer it submitted, not the KV and index-K rank 0 copied for it.
+        Rank 0's counts are those of a flag-off controller for the same op."""
+        values = _assert_all_ok(self, _scenario("real_transfers"))
+        for rank, value in values.items():
+            with self.subTest(rank=rank):
+                size = value["size_per_token"]
+                full = (
+                    2 * PAGE * (size["kv"] + size["indexer"]) + size["state"],
+                    {"kv": 2 * PAGE, "indexer": 2 * PAGE, "mamba": 1},
+                    2 * PAGE,
+                )
+                self.assertEqual(value["flag_off_counts"], full)
+                self.assertEqual(value["flag_off_submitted"], [value["built"]])
+                if rank == 0:
+                    self.assertEqual(value["counts"], full)
+                else:
+                    self.assertEqual(
+                        value["counts"],
+                        (size["state"], {"kv": 0, "mamba": 1}, 2 * PAGE),
+                    )
 
 
 @_LINUX_ONLY
