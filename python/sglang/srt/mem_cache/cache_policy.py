@@ -55,6 +55,23 @@ from sglang.srt.utils.rank_consensus_checker import rank_consensus
 logger = logging.getLogger(__name__)
 
 
+# The upper bound (exclusive) of `CachePolicyParams.pin_cost_bonus`. Under
+# --radix-eviction-policy state_cost a state's priority is its stamp plus its
+# restore cost, in seconds of prefill (`StateCostStrategy.restore_cost`; the
+# default fit costs d = 1.862e-5 s per token). S1 adds the bonus to a pinned
+# state's priority, so pinned states keep their own order only to the float
+# step (ulp) of bonus + priority; the same step bounds how far the eviction
+# watermark (`current - bonus`) can drift after a forced pinned eviction.
+# Below 2**40 (about 1.1e12) that step is at most 2**-13 s (about 122 us: the
+# prefill of under 7 tokens at the default fit, about a tenth of the restore
+# cost of one 64-token Mamba state chunk, the finest checkpoint spacing). Each
+# doubling of the bonus doubles the step: at 1e18 it is 128 s, and pinned
+# priorities collapse into 128 s buckets. The default 1e12 is below the bound
+# and still far above every unpinned priority (the watermark rises by at most
+# one restore cost per eviction).
+PIN_COST_BONUS_LIMIT = 2.0**40
+
+
 @dataclasses.dataclass(frozen=True)
 class CachePolicyParams:
     """Policy constants. Stage 1 reads the statistics constants and the
@@ -67,8 +84,10 @@ class CachePolicyParams:
     stores it as a float, so ``900`` and ``900.0`` give the same digest.
     Every float field must be finite: no field gives NaN or inf a meaning,
     and inf breaks the arithmetic the rules do (``inf - inf`` and
-    ``0 * inf`` are NaN). Where a limit should not bind, give a large
-    finite value such as ``1e18``."""
+    ``0 * inf`` are NaN). Where a limit should not bind (``x_s``, ``y_on``,
+    ``half_life_s``, ``s4_states_per_s``, ``s4_burst``), give a large finite
+    value such as ``1e18``. Not ``pin_cost_bonus``: it is added to cost
+    priorities and has an upper bound (`PIN_COST_BONUS_LIMIT`)."""
 
     # Decayed admission count half-life (s) and gap EWMA weight.
     half_life_s: float = 600.0
@@ -92,8 +111,9 @@ class CachePolicyParams:
     # a pinned state stays pinned while its decayed count >= y_off or its
     # distinct continuations >= f_off; the pin set is recomputed every
     # pin_period_s of cache clock; under --radix-eviction-policy state_cost a
-    # pinned state's priority rises by pin_cost_bonus. Defaults and their
-    # evidence: w24 REPORT.md section 3.
+    # pinned state's priority rises by pin_cost_bonus (0 <= it <
+    # PIN_COST_BONUS_LIMIT). Defaults and their evidence: w24 REPORT.md
+    # section 3.
     x_s: float = 900.0
     y_off: float = 2.0
     f_off: int = 2
@@ -166,6 +186,14 @@ class CachePolicyParams:
             raise ValueError("need 1 <= f_off <= f_on")
         if not (self.x_s >= 0 and self.pin_period_s >= 0 and self.pin_cost_bonus >= 0):
             raise ValueError("x_s, pin_period_s and pin_cost_bonus must be >= 0")
+        if not self.pin_cost_bonus < PIN_COST_BONUS_LIMIT:
+            raise ValueError(
+                f"pin_cost_bonus must be < 2**40 ({PIN_COST_BONUS_LIMIT:.6g}), "
+                f"got {self.pin_cost_bonus!r}: it is added to state_cost "
+                "priorities (seconds of prefill), and from 2**40 up its float "
+                "step is 2**-12 s or more, so pinned states lose their own "
+                "cost order"
+            )
         if self.s4_interval <= 0 or self.s4_states_per_s < 0 or self.s4_burst < 1:
             raise ValueError("need s4_interval > 0, s4_states_per_s >= 0, s4_burst >= 1")
 
