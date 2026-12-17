@@ -34,16 +34,17 @@ state pool (TP-sharded) and the KV pool of a draft model that does not pack
 into the target's (a DRAFT sidecar, which rides the KV slots on a per-rank
 allocator).
 
-Sizing. ``--hicache-size`` (GB) sizes the host pools as without the flag: on
-a hybrid stack it is split over the KV and state pools in proportion to their
-device sizes; on a plain KV stack it sizes the MLA KV pool, and the DSA index-K
-pool is added on top with the same page count. ``--hicache-ratio`` sizes each
-pool from its device pool. With the flag the MLA KV and index-K pools sized
-this way are each held once by the TP group instead of once per rank; the
-per-rank state pool keeps its size on every rank. Each data-parallel replica
-(``--dp-size`` > 1) is its own group with its own buffer. The default
-auto-sizing (neither flag given) budgets one copy of every pool per rank, so it
-is refused with the flag.
+Sizing. ``--hicache-size`` (GB) sizes the host pools as without the flag: on a
+plain KV stack it sizes the MLA KV pool; on a hybrid stack it is split over
+the KV and state pools only, in proportion to their device sizes. On both
+stacks the DSA index-K pool is added outside ``--hicache-size``, with the KV
+pool's page count, so the host pools together exceed ``--hicache-size`` by the
+index-K pool. ``--hicache-ratio`` sizes each pool from its device pool. With
+the flag the MLA KV and index-K pools sized this way are each held once by the
+TP group instead of once per rank; the per-rank state pool keeps its size on
+every rank. Each data-parallel replica (``--dp-size`` > 1) is its own group
+with its own buffer. The default auto-sizing (neither flag given) budgets one
+copy of every pool per rank, so it is refused with the flag.
 
 The flag is for a prefill (or non-disaggregated) server only: a PD decode
 server is refused, since its retraction backup and host receive paths write

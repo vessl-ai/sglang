@@ -215,6 +215,9 @@ class HiCacheAck(NamedTuple):
     num_tokens_by_pool: Optional[dict[str, int]] = None
     # Total bytes moved by the op across all pools, including draft piggyback
     # and sidecar transfers that the per-pool token counts exclude.
+    # With SGLANG_HICACHE_SHARED_HOST_KV, a reader rank's write ack counts only
+    # what that rank copied: this and num_tokens_by_pool leave out the shared
+    # KV and index-K pools, which TP rank 0 copies.
     num_bytes: int = 0
     # SGLANG_HICACHE_SHARED_HOST_KV bookkeeping for this op's shared host
     # pages (pool_host/shared_host_kv.py); None when the flag is off.
