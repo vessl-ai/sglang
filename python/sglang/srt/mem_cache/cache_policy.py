@@ -279,7 +279,7 @@ _STARTUP_REASONS = {
         "boundary kinds m and h, a Mamba state in the tree for S1, S2 and "
         "S4), or runs a cache or server option on which a requested rule "
         "cannot act (no tree core, --disable-radix-cache, S2/S4 without "
-        "chunked prefill); every rank "
+        "chunked prefill, S1 with --enable-session-radix-cache); every rank "
         "must read the same, readable config, and a requested rule must be "
         "able to act"
     ),
@@ -925,8 +925,8 @@ class CachePolicyRuntime:
         startup (`_StartupFailed`, STARTUP_CONFIG; every input here is
         rank-identical): a cache without a tree core, a disabled radix cache
         (nothing is inserted), S2/S4 without chunked prefill (nothing is
-        cut), and below, S1 or S2/S4 on a tree without Mamba state. The one
-        exception is a PD decode server
+        cut), and below, S1 with the session radix cache and S1 or S2/S4 on a
+        tree without Mamba state. The one exception is a PD decode server
         (``pd_decode``), which never runs the code the rules need (no prefill
         adder, no extend; its default cache is a disabled radix cache): it
         turns those rules off with one warning (`_rules_off_on_decode`).
@@ -1012,16 +1012,19 @@ class CachePolicyRuntime:
         self.tree_core = tree_core
         self.page_size = max(1, int(getattr(tree_cache, "page_size", 1) or 1))
         if self.state_pin:
-            self._check_state_pin_inputs(tree_cache)
+            self._check_state_pin_inputs(tree_cache, tree_core)
         if self.boundary_states:
             self._setup_boundaries(tree_cache)
         self._apply_rules(tree_core)
         return True
 
-    def _check_state_pin_inputs(self, tree_cache) -> None:
+    def _check_state_pin_inputs(self, tree_cache, tree_core) -> None:
         """S1 inputs: a tree with Mamba state (S1 pins Mamba states, as
-        S2/S4 add them), or the server stops (`_StartupFailed`,
-        STARTUP_CONFIG)."""
+        S2/S4 add them) and no session radix cache. With session references
+        (Python tree core only; the Rust core refuses them) the device and
+        host Mamba walks take the base path and evict pinned states like any
+        other, so S1 would run without protecting a pin. Either stops the
+        server (`_StartupFailed`, STARTUP_CONFIG)."""
         name = type(tree_cache).__name__
         if _mamba_component(tree_cache) is None:
             raise _StartupFailed(
@@ -1029,6 +1032,19 @@ class CachePolicyRuntime:
                     STARTUP_CONFIG,
                     "SGLANG_CACHE_POLICY_STATE_PIN (S1) pins Mamba states, but "
                     f"{name} holds no Mamba state; unset it for this model",
+                )
+            )
+        if (
+            getattr(tree_cache, "enable_session_radix_cache", False) is True
+            or getattr(tree_core, "enable_session_radix_cache", False) is True
+        ):
+            raise _StartupFailed(
+                StartupFailure(
+                    STARTUP_CONFIG,
+                    "SGLANG_CACHE_POLICY_STATE_PIN (S1) is not supported with "
+                    "--enable-session-radix-cache: the Mamba eviction walks of "
+                    "the session radix cache do not skip pinned states; drop "
+                    "one of them",
                 )
             )
 

@@ -1054,12 +1054,12 @@ class Envs:
     # S4) call while serving (cache_policy.CORE_METHODS_*), stops every rank
     # with the same error. So does a requested rule that cannot act on the
     # server: a cache without a tree core, --disable-radix-cache, S2/S4
-    # without chunked prefill, S1 or S2/S4 on a tree without Mamba state. A
-    # PD decode server, which never runs the rules, turns them off with one
-    # warning instead when its cache has no tree core or is disabled (its
-    # default), or when S2/S4 meet no chunked prefill. A stats-only run on a
-    # cache without a tree core, or on a tree core without the statistics,
-    # stays off.
+    # without chunked prefill, S1 with --enable-session-radix-cache, S1 or
+    # S2/S4 on a tree without Mamba state. A PD decode server, which never
+    # runs the rules, turns them off with one warning instead when its cache
+    # has no tree core or is disabled (its default), or when S2/S4 meet no
+    # chunked prefill. A stats-only run on a cache without a tree core, or on
+    # a tree core without the statistics, stays off.
     SGLANG_CACHE_POLICY_STATS = EnvBool(False)
     # Policy parameters: inline JSON or "@/path.json" (cache_policy.py,
     # CachePolicyParams); empty keeps the defaults.
@@ -1072,8 +1072,9 @@ class Envs:
     # nothing else is left) and back up each pinned GPU-only state to DRAM.
     # Thresholds in SGLANG_CACHE_POLICY (x_s, y_on/y_off, f_on/f_off,
     # state_pin_slots, pin_period_s). Turns the statistics on. Needs a tree
-    # core with the rules and a tree with Mamba state, or the server stops
-    # at startup. Off: unchanged.
+    # core with the rules, a tree with Mamba state and no
+    # --enable-session-radix-cache, or the server stops at startup. Off:
+    # unchanged.
     SGLANG_CACHE_POLICY_STATE_PIN = EnvBool(False)
     # Stage 2, S2: boundary states, a comma list of kinds (w23 names):
     # c = cut a final extend at its branch point, so its state and the prompt
