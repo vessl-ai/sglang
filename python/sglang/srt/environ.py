@@ -1049,9 +1049,10 @@ class Envs:
     # rank 0, and with SGLANG_CACHE_OBS=1 a "nodestats"/"policy" block in the
     # CACHEOBS summary. Changes no cache decision. Off: no field is touched.
     # Startup (every switch below): every TP and PP rank checks that it holds
-    # the same config. A rank whose tree core lacks a method the requested
-    # rules (S1, any S2 kind, S4) call while serving
-    # (cache_policy.CORE_METHODS_*) stops every rank with the same error. A stats-only run on a tree core without the
+    # the same config. A rank that cannot read its SGLANG_CACHE_POLICY* config,
+    # or whose tree core lacks a method the requested rules (S1, any S2 kind,
+    # S4) call while serving (cache_policy.CORE_METHODS_*), stops every rank
+    # with the same error. A stats-only run on a tree core without the
     # statistics stays off, and so does a cache without a tree core (PD
     # decode's default chunk cache).
     SGLANG_CACHE_POLICY_STATS = EnvBool(False)

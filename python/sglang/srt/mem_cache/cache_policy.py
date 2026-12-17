@@ -224,9 +224,15 @@ def off_digest() -> str:
 # files, env and TreeCore module), so a rank that fails offers its code to the
 # agreement check instead of raising before it (`agree_across_ranks`), and
 # every rank raises the same error after the check.
+STARTUP_CONFIG = 1
 STARTUP_TREE_CORE = 2
 STARTUP_SETUP = 3
 _STARTUP_REASONS = {
+    STARTUP_CONFIG: (
+        "a rank could not read its SGLANG_CACHE_POLICY* config (a switch "
+        "value, the SGLANG_CACHE_POLICY parameters or the file it names); "
+        "every rank must read the same, readable config"
+    ),
     STARTUP_TREE_CORE: (
         "a rank's tree core lacks methods the requested cache-policy rules "
         "call; load the TreeCore module that matches the Python overlay on "
@@ -731,8 +737,9 @@ class CachePolicyRuntime:
         Every rank takes part in the check, also one where the policy stays
         off (it offers `off_digest`: ``OFF_DIGEST`` unless a switch of
         `env_decision_switches` is set) and one that failed before it (a
-        tree core without a method the requested rules call, `_prepare`; any
-        error while preparing): such a rank offers its `StartupFailure` instead of a
+        config it could not read, `get_cache_policy`; a tree core without a
+        method the requested rules call, `_prepare`; any error while
+        preparing): such a rank offers its `StartupFailure` instead of a
         digest, and after the check every rank raises the same
         `startup_error`. So no rank waits in the collective for a rank that
         raised, no rank runs with rules it was asked for turned off, and
@@ -742,15 +749,20 @@ class CachePolicyRuntime:
         stays off, and so does a stats-only run on a tree core without the
         statistics."""
         on = False
-        try:
-            on = self._prepare(tree_cache)
-        except _StartupFailed as e:
-            self.startup_failure = e.failure
-        except Exception as e:
-            self.startup_failure = StartupFailure.of(STARTUP_SETUP, e)
+        if self.startup_failure is None:
+            try:
+                on = self._prepare(tree_cache)
+            except _StartupFailed as e:
+                self.startup_failure = e.failure
+            except Exception as e:
+                self.startup_failure = StartupFailure.of(STARTUP_SETUP, e)
         digest = OFF_DIGEST
         if self.startup_failure is None:
-            digest = self.decision_digest() if on else off_digest()
+            try:
+                digest = self.decision_digest() if on else off_digest()
+            except Exception as e:
+                # The switches outside the policy are env values too.
+                self.startup_failure = StartupFailure.of(STARTUP_CONFIG, e)
         failure = self.startup_failure
         if failure is not None:
             logger.error(
@@ -1467,22 +1479,38 @@ _RUNTIME: Optional[CachePolicyRuntime] = None
 
 
 def get_cache_policy() -> CachePolicyRuntime:
+    """The process's runtime, built from the env on first use. A config that
+    cannot be read (a bad switch value, SGLANG_CACHE_POLICY with unknown keys,
+    a missing or unparsable ``@file``) does not raise here: the runtime stays
+    off and holds the failure, which `CachePolicyRuntime.attach` reports on
+    every rank after the agreement check. Raising here, before the check,
+    would stop this rank alone and leave the others waiting in it."""
     global _RUNTIME
     if _RUNTIME is None:
-        _RUNTIME = CachePolicyRuntime(
-            bool(envs.SGLANG_CACHE_POLICY_STATS.get()),
-            bool(envs.SGLANG_CACHE_POLICY_DRYRUN.get()),
-            envs.SGLANG_CACHE_POLICY.get(),
-            state_pin=bool(envs.SGLANG_CACHE_POLICY_STATE_PIN.get()),
-            boundary_kinds=parse_boundary_kinds(
-                envs.SGLANG_CACHE_POLICY_BOUNDARY_STATES.get()
-            ),
-            boundary_truncate=bool(envs.SGLANG_CACHE_POLICY_BOUNDARY_TRUNCATE.get()),
-            role_tokens=parse_role_tokens(envs.SGLANG_CACHE_POLICY_ROLE_TOKENS.get()),
-            mid_states=bool(envs.SGLANG_CACHE_POLICY_MID_STATES.get()),
-            extra_states_l3=bool(envs.SGLANG_CACHE_POLICY_EXTRA_STATES_L3.get()),
-        )
+        try:
+            _RUNTIME = _runtime_from_env()
+        except Exception as e:
+            runtime = CachePolicyRuntime(False, False, None)
+            runtime.startup_failure = StartupFailure.of(STARTUP_CONFIG, e)
+            logger.error("Cannot read the cache policy config: %s", e)
+            _RUNTIME = runtime
     return _RUNTIME
+
+
+def _runtime_from_env() -> CachePolicyRuntime:
+    return CachePolicyRuntime(
+        bool(envs.SGLANG_CACHE_POLICY_STATS.get()),
+        bool(envs.SGLANG_CACHE_POLICY_DRYRUN.get()),
+        envs.SGLANG_CACHE_POLICY.get(),
+        state_pin=bool(envs.SGLANG_CACHE_POLICY_STATE_PIN.get()),
+        boundary_kinds=parse_boundary_kinds(
+            envs.SGLANG_CACHE_POLICY_BOUNDARY_STATES.get()
+        ),
+        boundary_truncate=bool(envs.SGLANG_CACHE_POLICY_BOUNDARY_TRUNCATE.get()),
+        role_tokens=parse_role_tokens(envs.SGLANG_CACHE_POLICY_ROLE_TOKENS.get()),
+        mid_states=bool(envs.SGLANG_CACHE_POLICY_MID_STATES.get()),
+        extra_states_l3=bool(envs.SGLANG_CACHE_POLICY_EXTRA_STATES_L3.get()),
+    )
 
 
 def reset_cache_policy_for_test(
