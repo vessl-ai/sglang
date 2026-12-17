@@ -836,7 +836,8 @@ class CachePolicyRuntime:
         scheduler passes its TP and PP groups); None skips the check (one
         rank, tests). ``pd_decode``: this is a PD decode server, which never
         runs the rules' code and turns every requested rule off instead of
-        stopping (`_rules_off_on_decode`). ``chunked_prefill``: whether
+        stopping (`_rules_off_on_decode`), unless the switches contradict
+        each other (`_check_kind_combinations`). ``chunked_prefill``: whether
         chunked prefill is on (S2/S4 need it). The scheduler passes both once
         they are set up; the defaults are a normal server with chunked
         prefill (tests).
@@ -927,8 +928,10 @@ class CachePolicyRuntime:
         and the reason, and the statistics the rules turned on with them; the
         statistics stay on only when SGLANG_CACHE_POLICY_STATS asked for
         them. Every other role stops at startup where a rule cannot act
-        (`_prepare`). Every decode rank has the same role and the same env, so
-        every rank turns off the same."""
+        (`_prepare`). A config that contradicts itself whatever the role
+        (`_check_kind_combinations`) stops decode too, before this. Every
+        decode rank has the same role and the same env, so every rank turns
+        off the same."""
         global _STAMP_ON
         stats = self.stats_requested
         logger.warning(
@@ -962,12 +965,15 @@ class CachePolicyRuntime:
 
     def _check_kind_combinations(self) -> None:
         """Boundary kinds that cannot act with the rest of the switches stop
-        the server (`_StartupFailed`, STARTUP_CONFIG) on every role but PD
-        decode, which turned them off before: kind p only keeps the extra
-        states of m, h and S4 out of the per-path cap (c states are not
-        marked), so p without one of them exempts nothing; kind c publishes
-        its state only by cutting the final extend (`truncate_extend`), so c
-        with SGLANG_CACHE_POLICY_BOUNDARY_TRUNCATE=0 publishes nothing."""
+        the server (`_StartupFailed`, STARTUP_CONFIG) on every role, PD
+        decode included: the contradiction is in the env alone, so the same
+        env gets the same verdict on every server it is given to. Kind p only
+        keeps the extra states of m, h and S4 out of the per-path cap (c
+        states are not marked), so p without one of them exempts nothing;
+        kind c publishes its state only by cutting the final extend
+        (`truncate_extend`), so c with SGLANG_CACHE_POLICY_BOUNDARY_TRUNCATE=0
+        publishes nothing. Runs before the decode downgrade, while every
+        switch is still as set."""
         kinds = self.boundary_kinds
         if "p" in kinds and not (kinds & {"m", "h"} or self.mid_states):
             raise _StartupFailed(
@@ -997,17 +1003,18 @@ class CachePolicyRuntime:
         with the tree core's statistics and rules on and the S2/S4 inputs
         resolved.
 
-        First a PD decode server (``pd_decode``), which never runs the code
-        the rules need: it turns every requested rule off with one warning
+        First the switches that contradict each other whatever the server:
+        kind p without m, h or S4 and kind c without the cut stop every rank
+        at startup on every role (`_check_kind_combinations`). Then a PD
+        decode server (``pd_decode``), which never runs the code the rules
+        need: it turns every requested rule off with one warning
         (`_rules_off_on_decode`), the only downgrade. Then whether the
-        requested rules can act on this server at all. A rule the operator
-        asked for either works or stops every rank at startup
-        (`_StartupFailed`, STARTUP_CONFIG; every input here is
-        rank-identical): kind p without m, h or S4 and kind c without the cut
-        (`_check_kind_combinations`), a cache without a tree core, a disabled
-        radix cache (nothing is inserted), S2/S4 without chunked prefill
-        (nothing is cut), and below, S1 with the session radix cache and S1
-        or S2/S4 on a tree without Mamba state.
+        requested rules can act on this server. A rule the operator asked for
+        either works or stops every rank at startup (`_StartupFailed`,
+        STARTUP_CONFIG; every input here is rank-identical): a cache without a
+        tree core, a disabled radix cache (nothing is inserted), S2/S4 without
+        chunked prefill (nothing is cut), and below, S1 with the session radix
+        cache and S1 or S2/S4 on a tree without Mamba state.
 
         Then the capability check: every tree-core method the switches still
         on call while serving (`required_core_methods`) must be there, before
@@ -1017,12 +1024,12 @@ class CachePolicyRuntime:
         the check."""
         if not self.stats_on:
             return False
+        if self.rules_requested:
+            self._check_kind_combinations()
         if pd_decode and self.rules_requested:
             self._rules_off_on_decode()
             if not self.stats_on:
                 return False
-        if self.rules_requested:
-            self._check_kind_combinations()
         tree_core = (
             getattr(tree_cache, "tree_core", None) if tree_cache is not None else None
         )

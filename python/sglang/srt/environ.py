@@ -1053,12 +1053,13 @@ class Envs:
     # or whose tree core lacks a method the requested rules (S1, any S2 kind,
     # S4) call while serving (cache_policy.CORE_METHODS_*), stops every rank
     # with the same error. So does a requested rule that cannot act: kind p
-    # without m, h or S4, kind c with SGLANG_CACHE_POLICY_BOUNDARY_TRUNCATE=0,
-    # a cache without a tree core, --disable-radix-cache, S2/S4 without
-    # chunked prefill, S1 with --enable-session-radix-cache, S1 or S2/S4 on a
-    # tree without Mamba state. A PD decode server, which never runs the rules
-    # (no prefill adder, no extend), always turns every requested rule off
-    # with one warning instead, and the statistics with them unless
+    # without m, h or S4, kind c with SGLANG_CACHE_POLICY_BOUNDARY_TRUNCATE=0
+    # (these two on every server, PD decode included), a cache without a tree
+    # core, --disable-radix-cache, S2/S4 without chunked prefill, S1 with
+    # --enable-session-radix-cache, S1 or S2/S4 on a tree without Mamba state.
+    # A PD decode server, which never runs the rules (no prefill adder, no
+    # extend), skips the other checks: it turns every requested rule off with
+    # one warning, and the statistics with them unless
     # SGLANG_CACHE_POLICY_STATS=1. A stats-only run on a cache without a tree
     # core, or on a tree core without the statistics, stays off.
     SGLANG_CACHE_POLICY_STATS = EnvBool(False)

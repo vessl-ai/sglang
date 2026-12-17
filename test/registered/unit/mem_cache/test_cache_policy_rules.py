@@ -8,10 +8,11 @@ rules that change cache decisions.
   with the same error; so does a requested rule that cannot act on the
   server (no tree core, a disabled radix cache, S2/S4 without chunked
   prefill, S1 with the session radix cache), except on a PD decode server,
-  which turns such rules off with one warning; the compact parameter form;
-  parameters of the wrong type, not finite, or (pin_cost_bonus) beyond the
-  cost precision are config errors, and an int in a float field digests as
-  the float.
+  which turns such rules off with one warning; kind p without m, h or S4 and
+  kind c without the cut stop every role, PD decode included; the compact
+  parameter form; parameters of the wrong type, not finite, or
+  (pin_cost_bonus) beyond the cost precision are config errors, and an int
+  in a float field digests as the float.
 - S2 (kinds c, m, h) and S4: positions from role tokens and the interval;
   a non-final checkpoint at a position is published (and leases its slot)
   while the final insert still publishes the prompt end; the adder cuts a
@@ -1193,9 +1194,10 @@ class TestParamsAgreement(CustomTestCase):
         p alone or with only c exempted nothing, and the startup checks
         treated it unevenly (it stopped on a disabled tree, started on a
         tree without Mamba state or without chunked prefill). p without m,
-        h or S4 is now a config failure on every role but PD decode (which
-        turns it off, test_a_pd_decode_server_turns_off_rules_it_never_runs),
-        before the cache checks; with one of them it starts."""
+        h or S4 is now a config failure before the cache checks, on every
+        role, PD decode included since review r10 F2
+        (test_a_pd_decode_server_turns_off_rules_it_never_runs); with one of
+        them it starts."""
         self.addCleanup(reset_cache_policy_for_test, False)
         for name, rules in {
             "p": {"boundary_kinds": frozenset("p")},
@@ -1250,8 +1252,8 @@ class TestParamsAgreement(CustomTestCase):
         that commits a c cut), so with SGLANG_CACHE_POLICY_BOUNDARY_TRUNCATE=0
         it changed nothing while the decision config and the requested rules
         named it. c with the cut forbidden is now a config failure on every
-        role but PD decode; m, h and S4 without the cut still start (they
-        take positions an extend already crosses)."""
+        role, PD decode included since review r10 F2; m, h and S4 without the
+        cut still start (they take positions an extend already crosses)."""
         self.addCleanup(reset_cache_policy_for_test, False)
         for name, rules in {
             "c": {"boundary_kinds": frozenset("c")},
@@ -1310,21 +1312,60 @@ class TestParamsAgreement(CustomTestCase):
         without chunked prefill) and kept them on, inert and without a log
         line, on a decode radix cache with chunked prefill. Now it always
         turns every requested rule off with exactly one warning naming them
-        and the reason, before any other check, and turns off the
-        statistics the rules turned on; statistics asked for with
-        SGLANG_CACHE_POLICY_STATS stay on where a stats-only run would."""
+        and the reason, before every check that depends on the server, and
+        turns off the statistics the rules turned on; statistics asked for
+        with SGLANG_CACHE_POLICY_STATS stay on where a stats-only run would.
+
+        Review r10 F2: kind p without m, h or S4 and kind c without the cut
+        (r9 F2, F3) contradict themselves in the env alone, whatever the
+        role. Decode turned them off with the same warning, so one env got
+        two verdicts (prefill stopped, decode started and logged a valid but
+        inactive config). They now stop every decode rank too, before the
+        downgrade, with no "off on this PD decode server" line."""
         self.addCleanup(reset_cache_policy_for_test, False)
         everything = {"state_pin": True, "boundary_kinds": frozenset("cmhp"), "mid_states": True}
         logger_name = cache_policy_module.logger.name
         rule_sets = {
             "all": everything,
             "S1": {"state_pin": True},
-            # Combinations that stop any other role (r9 F2, F3) are turned off too.
-            "p": {"boundary_kinds": frozenset("p")},
-            "c no cut": {"boundary_kinds": frozenset("c"), "boundary_truncate": False},
+        }
+        # Combinations that stop every role (r9 F2, F3; r10 F2), with the
+        # cause each names.
+        contradictions = {
+            "p": ({"boundary_kinds": frozenset("p")}, "kind p keeps the extra states"),
+            "c no cut": (
+                {"boundary_kinds": frozenset("c"), "boundary_truncate": False},
+                "kind c publishes its state only by cutting",
+            ),
         }
         # Whether a stats-only run is on over each cache (as on any server).
         stats_only_on = {"none": False, "disabled": True, "tree": True, "no_mamba": True, "session": True}
+        for name, (rules, cause) in contradictions.items():
+            for kind in stats_only_on:
+                for chunked in (True, False):
+                    for stats in (True, False):
+                        with self.subTest(stops=name, cache=kind, chunked=chunked, stats=stats):
+                            applied = []
+                            rt = reset_cache_policy_for_test(
+                                stats, dryrun_on=True, role_tokens=ROLES, **rules
+                            )
+                            # assertLogs needs one record: the check is that no
+                            # decode warning is among them.
+                            with self.assertLogs(logger_name, level="DEBUG") as logs:
+                                cache_policy_module.logger.debug("attach")
+                                with self.assertRaises(RuntimeError) as ctx:
+                                    rt.attach(
+                                        _cache_of(kind, applied), pd_decode=True, chunked_prefill=chunked
+                                    )
+                            msg = str(ctx.exception)
+                            self.assertIn("could not read its SGLANG_CACHE_POLICY", msg)
+                            self.assertIn(f"This rank: {rt.requested_rules()} requested, but {cause}", msg)
+                            self.assertFalse(rt.enabled)
+                            self.assertEqual(applied, [])
+                            self.assertFalse(
+                                [line for line in logs.output if "off on this PD decode server" in line],
+                                logs.output,
+                            )
         for name, rules in rule_sets.items():
             for kind, stats_on in stats_only_on.items():
                 for chunked in (True, False):
@@ -1381,6 +1422,18 @@ class TestParamsAgreement(CustomTestCase):
                     res = _run_two_ranks([arg, arg], _cannot_act_worker)
                     outcome = "on" if stats else "off"
                     self.assertEqual(res, {r: (outcome, [], (False, "", False)) for r in (0, 1)})
+        # Two decode ranks with a contradiction both stop, also one whose own
+        # config would start (and turn its rules off).
+        p_only = ({"boundary_kinds": frozenset("p")}, "disabled", {"pd_decode": True})
+        no_cut = (contradictions["c no cut"][0], "tree", {"pd_decode": True})
+        valid = (everything, "tree", {"pd_decode": True})
+        res = _run_two_ranks([p_only, p_only], _cannot_act_worker)
+        self.assertEqual([res[r][0] for r in (0, 1)], [("fail", "config", True)] * 2)
+        res = _run_two_ranks([valid, no_cut], _cannot_act_worker)
+        self.assertEqual(
+            [res[r][0] for r in (0, 1)],
+            [("fail", "config", False), ("fail", "config", True)],
+        )
 
     def test_s1_with_the_session_radix_cache_stops_at_startup(self):
         """Review r8 F3: the session radix cache runs on the Python tree core
