@@ -1075,8 +1075,9 @@ class Envs:
     # the newest message's start; h = a state at the end of the system part
     # (shared harness), both found by role tokens; p = keep S2/S4 states out
     # of the per-path state cap. Every kind needs a tree core with the rules,
-    # or the server stops at startup. Empty: off, unchanged. Turns the stats
-    # on.
+    # kinds c, m and h a tree with Mamba state, and m and h role tokens
+    # (below), or the server stops at startup. Empty: off, unchanged. Turns
+    # the stats on.
     SGLANG_CACHE_POLICY_BOUNDARY_STATES = EnvStr("")
     # S2/S4: a position inside a request's final extend may cut the extend
     # there (one more scheduling round for that request; at most one cut per
@@ -1085,12 +1086,14 @@ class Envs:
     # extend already crosses them.
     SGLANG_CACHE_POLICY_BOUNDARY_TRUNCATE = EnvBool(True)
     # S2 role tokens: comma-separated ids, the user role token first; empty =
-    # the GLM <|user|>,<|observation|> ids from the model's tokenizer.json.
+    # the GLM <|user|>,<|observation|> ids from the model's tokenizer.json
+    # (with kind m or h asked for, the server stops at startup when that file
+    # cannot be read or has no <|user|>).
     SGLANG_CACHE_POLICY_ROLE_TOKENS = EnvStr("")
     # Stage 2, S4: a state at every multiple of s4_interval tokens (default
     # 32768) a prefill crosses, within s4_states_per_s (SGLANG_CACHE_POLICY).
-    # Turns the stats on. Needs a tree core with the rules, or the server
-    # stops at startup. Off: unchanged.
+    # Turns the stats on. Needs a tree core with the rules and a tree with
+    # Mamba state, or the server stops at startup. Off: unchanged.
     SGLANG_CACHE_POLICY_MID_STATES = EnvBool(False)
     # Also write the extra states (S2 m and h, S4) to L3. Off (default): they
     # stay in GPU/DRAM and their nodes' L3 files carry KV only (HiCache in
