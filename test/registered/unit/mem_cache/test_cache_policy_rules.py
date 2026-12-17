@@ -2,14 +2,17 @@
 rules that change cache decisions.
 
 - 2-0b: the decision config is identical on every TP and PP rank or the
-  server stops; the compact parameter form.
+  server stops; a rank that cannot read its config, or whose tree core lacks
+  a method a requested rule calls (one check up front), stops every rank
+  with the same error; the compact parameter form.
 - S2 (kinds c, m, h) and S4: positions from role tokens and the interval;
   a non-final checkpoint at a position is published (and leases its slot)
   while the final insert still publishes the prompt end; the adder cuts a
   final extend at a branch point (c) or a position once per pass and refuses
   a second chunked request (also with the policy off), keeping the chunk
-  alignment; the S4 budget, refunded on every exit that publishes nothing;
-  extra states stay out of L3 unless asked.
+  alignment; the S4 budget, refunded on every exit that publishes nothing
+  and never for a published position; extra states stay out of L3 unless
+  asked.
 - S1 (state pins): pinned states survive the Mamba walks that free unpinned
   ones; an all-pinned pool still frees (lowest value first, counted); the
   path cap keeps pinned states and forks; a pinned GPU-only state gets a DRAM
@@ -55,15 +58,20 @@ from sglang.srt.mem_cache.buffer_mode.pipeline import (
     _UnifiedBackupIntent,
 )
 from sglang.srt.mem_cache.cache_observer import reset_cache_observer_for_test
+from sglang.srt.mem_cache import cache_policy as cache_policy_module
 from sglang.srt.mem_cache.cache_policy import (
+    CORE_METHODS_DRYRUN,
+    CORE_METHODS_STATS,
     OFF_DIGEST,
     CachePolicyParams,
     S2Cut,
     agree_across_ranks,
+    get_cache_policy,
     load_cache_policy_params,
     off_digest,
     reset_cache_policy_for_test,
     structural_boundaries,
+    tree_core_policy_methods,
 )
 from sglang.srt.mem_cache.common import checkpoint_kv_cache
 from sglang.srt.mem_cache.hicache_storage import PoolHitPolicy, PoolName, PoolTransfer
@@ -83,6 +91,10 @@ from sglang.srt.mem_cache.unified_cache.component_type import ComponentType
 from sglang.srt.mem_cache.unified_cache.components.base import LinkerTransferPhase
 from sglang.srt.mem_cache.unified_cache.unified_cache_linker import (
     UnifiedCacheLinkerWrapper,
+)
+from sglang.srt.mem_cache.unified_cache.unified_tree_core_interface import (
+    POLICY_METHODS,
+    UnifiedTreeCoreInterface,
 )
 from sglang.srt.sampling.sampling_params import SamplingParams
 from sglang.test.ci.ci_register import register_cpu_ci
@@ -305,6 +317,54 @@ def _rt(state_pin=True, **params):
     )
 
 
+# The policy methods of the TreeCore modules this branch built: the stage-1
+# statistics (91a40f97af..445f97afc1), then every method (9ac97f9bdf on).
+STAGE1_METHODS = CORE_METHODS_STATS + CORE_METHODS_DRYRUN + ("policy_stats_of",)
+_CORES = {"full": POLICY_METHODS, "stage1": STAGE1_METHODS, "none": ()}
+
+
+def _fake_core(methods, applied=None):
+    """A tree core outside the interface with exactly ``methods`` (no-ops);
+    set_policy_rules records its first two arguments in ``applied``."""
+    core = SimpleNamespace(**{name: (lambda *args: None) for name in methods})
+    if "set_policy_rules" in methods and applied is not None:
+        core.set_policy_rules = lambda *args: applied.append(args[:2])
+    return core
+
+
+def _fake_tree_cache(core):
+    """A cache with ``core`` and a Mamba component on the 4-token grid, so
+    S2/S4 stay on through `_setup_boundaries`."""
+    mamba = SimpleNamespace(mamba_checkpoint_grid=PAGE, mamba_cache_chunk_size=PAGE)
+    return SimpleNamespace(tree_core=core, page_size=PAGE, components={MAMBA: mamba})
+
+
+_STARTUP_KINDS = (
+    ("could not read its SGLANG_CACHE_POLICY", "config"),
+    ("lacks methods the requested", "tree-core"),
+    ("setup raised", "setup"),
+)
+
+
+def _outcome(attach):
+    """``attach()`` as "on" or "off", "mismatch" for a decision config that
+    differs, or for a startup failure ("fail", its kind, whether this rank's
+    own failure is in the message)."""
+    try:
+        return "on" if attach() else "off"
+    except RuntimeError as e:
+        msg = str(e)
+        if "differs across ranks" in msg:
+            return "mismatch"
+        if msg.startswith("Cache policy startup failed on a rank"):
+            kind = next((k for text, k in _STARTUP_KINDS if text in msg), msg)
+            return ("fail", kind, "This rank started fine" not in msg)
+        return repr(e)
+    except Exception as e:
+        # Raised before the check (a rank-local failure the check missed).
+        return repr(e)
+
+
 def _agree_worker(rank, rendezvous, raw_by_rank, out):
     torch.distributed.init_process_group(
         "gloo",
@@ -340,10 +400,7 @@ def _attach_worker(rank, rendezvous, on_by_rank, out):
             on, env = on
             os.environ.update(env)
         rt = reset_cache_policy_for_test(on)
-        tree_cache = SimpleNamespace(
-            tree_core=SimpleNamespace(set_policy_params=lambda *args: None),
-            page_size=PAGE,
-        )
+        tree_cache = SimpleNamespace(tree_core=_fake_core(STAGE1_METHODS), page_size=PAGE)
         try:
             on = rt.attach(tree_cache, torch.distributed.group.WORLD)
             out.put((rank, "on" if on else "off"))
@@ -353,11 +410,10 @@ def _attach_worker(rank, rendezvous, on_by_rank, out):
         torch.distributed.destroy_process_group()
 
 
-def _rules_worker(rank, rendezvous, core_by_rank, out):
-    """`attach` with S1 on, on a rank whose tree core takes the rules
-    ("rules"), is a module built without them ("missing": no
-    set_policy_rules) or has the interface's stub ("stub": raises
-    NotImplementedError)."""
+def _capability_worker(rank, rendezvous, arg_by_rank, out):
+    """`attach` with the switches ``rules`` (keyword arguments of
+    reset_cache_policy_for_test) on a rank whose tree core has the methods of
+    ``core`` (`_CORES`): (outcome, the rules handed to the core)."""
     torch.distributed.init_process_group(
         "gloo",
         init_method=f"file://{rendezvous}",
@@ -366,28 +422,68 @@ def _rules_worker(rank, rendezvous, core_by_rank, out):
         timeout=timedelta(seconds=60),
     )
     try:
+        core, rules = arg_by_rank[rank]
         applied = []
-        core = SimpleNamespace(set_policy_params=lambda *args: None)
-        if core_by_rank[rank] == "rules":
-            core.set_policy_rules = lambda *args: applied.append(args[:2])
-        elif core_by_rank[rank] == "stub":
+        rt = reset_cache_policy_for_test(True, role_tokens=ROLES, **rules)
+        tree_cache = _fake_tree_cache(_fake_core(_CORES[core], applied))
+        outcome = _outcome(lambda: rt.attach(tree_cache, torch.distributed.group.WORLD))
+        out.put((rank, (outcome, applied)))
+    finally:
+        torch.distributed.destroy_process_group()
 
-            def stub(*args):
-                raise NotImplementedError
 
-            core.set_policy_rules = stub
-        rt = reset_cache_policy_for_test(True, state_pin=True)
-        tree_cache = SimpleNamespace(tree_core=core, page_size=PAGE)
-        try:
-            on = rt.attach(tree_cache, torch.distributed.group.WORLD)
-            out.put((rank, ("on" if on else "off", rt.state_pin, applied)))
-        except RuntimeError as e:
-            if "differs across ranks" in str(e):
-                out.put((rank, "mismatch"))
-            elif "cannot apply these rules" in str(e):
-                out.put((rank, "no-rules"))
-            else:
-                out.put((rank, repr(e)))
+_POLICY_ENV = (
+    "SGLANG_CACHE_POLICY",
+    "SGLANG_CACHE_POLICY_STATS",
+    "SGLANG_CACHE_POLICY_DRYRUN",
+    "SGLANG_CACHE_POLICY_STATE_PIN",
+    "SGLANG_CACHE_POLICY_BOUNDARY_STATES",
+    "SGLANG_CACHE_POLICY_BOUNDARY_TRUNCATE",
+    "SGLANG_CACHE_POLICY_ROLE_TOKENS",
+    "SGLANG_CACHE_POLICY_MID_STATES",
+    "SGLANG_CACHE_POLICY_EXTRA_STATES_L3",
+)
+
+
+def _policy_env(env):
+    """Set exactly ``env`` of the SGLANG_CACHE_POLICY* variables (the suite
+    may run with some of them set)."""
+    for name in _POLICY_ENV:
+        os.environ.pop(name, None)
+    os.environ.update(env)
+
+
+def _startup_worker(rank, rendezvous, arg_by_rank, out):
+    """The scheduler's call, `get_cache_policy().attach`, on a rank with the
+    policy env ``env`` and a tree core with every method, or one whose
+    set_policy_params raises (``raises``). ``env`` values may name
+    ``{dir}``, a directory with a readable params.json."""
+    torch.distributed.init_process_group(
+        "gloo",
+        init_method=f"file://{rendezvous}",
+        rank=rank,
+        world_size=2,
+        timeout=timedelta(seconds=60),
+    )
+    try:
+        env, raises = arg_by_rank[rank]
+        tmp = os.path.dirname(rendezvous)
+        with open(os.path.join(tmp, f"params-{rank}.json"), "w") as f:
+            f.write('{"y_on": 3}')
+        os.rename(os.path.join(tmp, f"params-{rank}.json"), os.path.join(tmp, "params.json"))
+        _policy_env({k: v.format(dir=tmp) for k, v in env.items()})
+        cache_policy_module._RUNTIME = None
+        core = _fake_core(POLICY_METHODS)
+        if raises:
+
+            def set_policy_params(*args):
+                raise RuntimeError("tokenizer.json unreadable on this node")
+
+            core.set_policy_params = set_policy_params
+        tree_cache = _fake_tree_cache(core)
+        out.put((rank, _outcome(
+            lambda: get_cache_policy().attach(tree_cache, torch.distributed.group.WORLD)
+        )))
     finally:
         torch.distributed.destroy_process_group()
 
@@ -410,10 +506,7 @@ def _grid_worker(rank, rendezvous, raw_by_rank, out):
         pp_groups = [torch.distributed.new_group(r) for r in ([0, 2], [1, 3])]
         groups = (tp_groups[rank // 2], pp_groups[rank % 2])
         rt = reset_cache_policy_for_test(True, raw_params=raw_by_rank[rank])
-        tree_cache = SimpleNamespace(
-            tree_core=SimpleNamespace(set_policy_params=lambda *args: None),
-            page_size=PAGE,
-        )
+        tree_cache = SimpleNamespace(tree_core=_fake_core(STAGE1_METHODS), page_size=PAGE)
         try:
             on = rt.attach(tree_cache, groups)
             out.put((rank, "on" if on else "off"))
@@ -559,34 +652,176 @@ class TestParamsAgreement(CustomTestCase):
         )
 
     def test_a_rank_whose_tree_core_lacks_the_rules_stops_every_rank(self):
-        """Review r4 F1/T1: whether the loaded TreeCore module takes the S1/p
-        rules is a fact of each rank (each node loads its own module). The
-        rules go to the tree core before the check and its outcome is in the
-        digest, so a rank that cannot take them stops every rank instead of
-        turning S1 off on itself after the check passed; when no rank can
-        take them, every rank raises instead of running without them."""
-        for other in ("missing", "stub"):
-            with self.subTest(other=other):
-                self.assertEqual(
-                    _run_two_ranks(["rules", other], _rules_worker),
-                    {0: "mismatch", 1: "mismatch"},
-                )
-                self.assertEqual(
-                    _run_two_ranks([other, other], _rules_worker),
-                    {0: "no-rules", 1: "no-rules"},
-                )
-        # Both take them: on, S1 kept, the rules handed over once per rank.
-        on = ("on", True, [(True, False)])
+        """Review r4 F1 and r5 F1/F2/T1: whether the loaded TreeCore module
+        has every method the requested rules call is a fact of each rank
+        (each node loads its own module). It is checked before any call and
+        a missing method is a startup failure that every rank reports after
+        the agreement check: one rank with a stage-1 module stops both, and
+        when both lack it both stop, for S1 and for S2/S4 without S1 or p
+        (r5 F2: those passed startup and raised mid-serving at the first
+        boundary state)."""
+        fail_own = ("fail", "tree-core", True)
+        fail_other = ("fail", "tree-core", False)
+        s1 = {"state_pin": True}
         self.assertEqual(
-            _run_two_ranks(["rules", "rules"], _rules_worker), {0: on, 1: on}
+            _run_two_ranks([("full", s1), ("stage1", s1)], _capability_worker),
+            {0: (fail_other, [(True, False)]), 1: (fail_own, [])},
         )
-        # Without S1 or p nothing is asked of the core (the off-rule and
-        # stage-1 path is unchanged): a core without the rules stays on.
+        for rules in ({"boundary_kinds": frozenset("m")}, {"mid_states": True}):
+            with self.subTest(rules=rules):
+                self.assertEqual(
+                    _run_two_ranks([("stage1", rules)] * 2, _capability_worker),
+                    {0: (fail_own, []), 1: (fail_own, [])},
+                )
+        # Both have every method: on, and S1 is handed over once per rank.
+        both = {"state_pin": True, "mid_states": True}
+        on = ("on", [(True, False)])
+        self.assertEqual(
+            _run_two_ranks([("full", both)] * 2, _capability_worker), {0: on, 1: on}
+        )
+
+    def test_the_capability_check_covers_every_rule(self):
+        """Review r5 F1/F2: one up-front check of the tree-core methods each
+        requested switch calls while serving. On one rank (no check across
+        ranks) a missing method raises at once; a stats-only run on a core
+        without the statistics stays off, and a cache without a tree core
+        (PD decode's chunk cache) stays off whatever is asked."""
         self.addCleanup(reset_cache_policy_for_test, False)
+        rule_sets = {
+            "S1": {"state_pin": True},
+            "c": {"boundary_kinds": frozenset("c")},
+            "m": {"boundary_kinds": frozenset("m")},
+            "h": {"boundary_kinds": frozenset("h")},
+            "p": {"boundary_kinds": frozenset("p")},
+            "S4": {"mid_states": True},
+        }
+        lacking = {
+            "S1": "policy_pin_flags, policy_recompute_state_pins, policy_rule_counters, set_policy_rules",
+            "c": "policy_mark_boundary, policy_pin_flags, policy_rule_counters",
+            "m": "policy_mark_boundary, policy_pin_flags, policy_rule_counters",
+            "h": "policy_mark_boundary, policy_pin_flags, policy_rule_counters",
+            "p": "policy_rule_counters, set_policy_rules",
+            "S4": "policy_mark_boundary, policy_pin_flags, policy_rule_counters",
+        }
+        for name, rules in rule_sets.items():
+            with self.subTest(rules=name):
+                rt = reset_cache_policy_for_test(True, role_tokens=ROLES, **rules)
+                with self.assertRaises(RuntimeError) as ctx:
+                    rt.attach(_fake_tree_cache(_fake_core(STAGE1_METHODS)))
+                self.assertIn("lacks methods the requested", str(ctx.exception))
+                self.assertIn(f"SimpleNamespace lacks {lacking[name]}.", str(ctx.exception))
+                self.assertFalse(rt.enabled)
+                rt = reset_cache_policy_for_test(True, role_tokens=ROLES, **rules)
+                with self.assertRaises(RuntimeError):
+                    rt.attach(_fake_tree_cache(_fake_core(())))
+                rt = reset_cache_policy_for_test(True, role_tokens=ROLES, **rules)
+                self.assertTrue(rt.attach(_fake_tree_cache(_fake_core(POLICY_METHODS))))
+                rt = reset_cache_policy_for_test(True, role_tokens=ROLES, **rules)
+                self.assertFalse(rt.attach(SimpleNamespace(page_size=PAGE)))
+        # Stats only: a stage-1 module is enough; one without the statistics
+        # (or with the dry run asked for and missing) stays off.
         rt = reset_cache_policy_for_test(True)
-        core = SimpleNamespace(set_policy_params=lambda *args: None)
-        self.assertTrue(rt.attach(SimpleNamespace(tree_core=core, page_size=PAGE)))
-        self.assertTrue(rt.decision_config()["rules"]["tree_core_rules"])
+        self.assertTrue(rt.attach(_fake_tree_cache(_fake_core(CORE_METHODS_STATS))))
+        rt = reset_cache_policy_for_test(True, dryrun_on=True)
+        self.assertFalse(rt.attach(_fake_tree_cache(_fake_core(CORE_METHODS_STATS))))
+        rt = reset_cache_policy_for_test(True)
+        self.assertFalse(rt.attach(_fake_tree_cache(_fake_core(()))))
+        # A setup method that is a stub after all is a tree-core failure.
+        core = _fake_core(POLICY_METHODS)
+
+        def stub(*args):
+            raise NotImplementedError
+
+        core.set_policy_rules = stub
+        rt = reset_cache_policy_for_test(True, state_pin=True)
+        with self.assertRaises(RuntimeError) as ctx:
+            rt.attach(_fake_tree_cache(core))
+        self.assertIn("lacks methods the requested", str(ctx.exception))
+
+    def test_each_tree_core_reports_its_policy_methods(self):
+        """The cores' own report the check reads: the Python core and the
+        Rust module built from this head have every method; the Rust adapter
+        over a stage-1 module reports only what the module has, although the
+        adapter defines every method; an interface subclass reports what it
+        overrides, not the interface's stubs."""
+        from sglang.srt.mem_cache.rust_tree_core.adapter import RustUnifiedTreeCore
+
+        for backend in BACKENDS:
+            with self.subTest(backend=backend):
+                cache, _, _ = _build(backend, hicache=False)
+                self.assertEqual(cache._tree_core_backend, backend)
+                self.assertEqual(tree_core_policy_methods(cache.tree_core), frozenset(POLICY_METHODS))
+        stale = RustUnifiedTreeCore.__new__(RustUnifiedTreeCore)
+        stale._binding = _fake_core(STAGE1_METHODS)
+        self.assertEqual(tree_core_policy_methods(stale), frozenset(STAGE1_METHODS))
+
+        class Partial(UnifiedTreeCoreInterface):
+            def set_policy_params(self, *args):
+                pass
+
+            def policy_pin_flags(self, node_id):
+                return 0
+
+        Partial.__abstractmethods__ = frozenset()
+        self.assertEqual(
+            tree_core_policy_methods(Partial()),
+            frozenset({"set_policy_params", "policy_pin_flags"}),
+        )
+        self.assertEqual(
+            tree_core_policy_methods(_fake_core(("set_policy_params",))),
+            frozenset({"set_policy_params"}),
+        )
+
+    def test_a_rank_that_cannot_read_its_config_stops_every_rank(self):
+        """Review r5 F3: a rank that cannot read its config (here a missing
+        SGLANG_CACHE_POLICY=@file) or whose setup raises offers a failure to
+        the check instead of raising before it, so the other rank raises the
+        same error instead of waiting in the collective until the timeout."""
+        good = {"SGLANG_CACHE_POLICY_STATS": "1", "SGLANG_CACHE_POLICY": "@{dir}/params.json"}
+        missing = {**good, "SGLANG_CACHE_POLICY": "@{dir}/missing.json"}
+        self.assertEqual(
+            _run_two_ranks([(good, False), (missing, False)], _startup_worker),
+            {0: ("fail", "config", False), 1: ("fail", "config", True)},
+        )
+        self.assertEqual(
+            _run_two_ranks([(good, False), (good, True)], _startup_worker),
+            {0: ("fail", "setup", False), 1: ("fail", "setup", True)},
+        )
+        self.assertEqual(
+            _run_two_ranks([(good, False), (good, False)], _startup_worker),
+            {0: "on", 1: "on"},
+        )
+
+    def test_a_config_that_cannot_be_read_is_held_until_attach(self):
+        """Review r5 F3, one process: `get_cache_policy` does not raise for a
+        config it cannot read; it returns an off runtime holding the failure,
+        and `attach` raises it (alone, with no other rank to check)."""
+        saved = cache_policy_module._RUNTIME
+        self.addCleanup(setattr, cache_policy_module, "_RUNTIME", saved)
+        cases = (
+            {"SGLANG_CACHE_POLICY_STATS": "1", "SGLANG_CACHE_POLICY": "@/nonexistent/p.json"},
+            {"SGLANG_CACHE_POLICY_STATS": "1", "SGLANG_CACHE_POLICY": "nope:1"},
+            {"SGLANG_CACHE_POLICY_STATE_PIN": "maybe"},
+            {"SGLANG_CACHE_POLICY_BOUNDARY_STATES": "x"},
+        )
+        for env in cases:
+            with self.subTest(env=env), patch.dict(os.environ, {}):
+                _policy_env(env)
+                cache_policy_module._RUNTIME = None
+                rt = get_cache_policy()
+                self.assertFalse(rt.enabled)
+                self.assertIsNotNone(rt.startup_failure)
+                self.assertEqual(
+                    _outcome(lambda: rt.attach(_fake_tree_cache(_fake_core(POLICY_METHODS)))),
+                    ("fail", "config", True),
+                )
+        # Every switch off: nothing to read, nothing fails, off as before.
+        with patch.dict(os.environ, {}):
+            _policy_env({})
+            cache_policy_module._RUNTIME = None
+            rt = get_cache_policy()
+            self.assertIsNone(rt.startup_failure)
+            self.assertFalse(rt.attach(_fake_tree_cache(_fake_core(()))))
 
     def test_the_scheduler_checks_its_tp_and_pp_groups(self):
         """Review r3 F2: the scheduler hands `attach` its TP and PP CPU
@@ -1075,8 +1310,10 @@ class TestBoundaryPositions(CustomTestCase):
         rt.on_checkpoint_insert(req, None, 7, 64, existed=False)
         self.assertEqual(rt.counters["s2_published_s"], 1)
         self.assertEqual(rt._s4_tokens, 0.0)
-        # A position already picked stays a boundary; 2 s refill one.
-        self.assertTrue(rt.is_boundary(req, 64))
+        # A published position is no boundary again (review r5 F4); 2 s
+        # refill one.
+        self.assertFalse(rt.is_boundary(req, 64))
+        self.assertEqual(rt._s4_tokens, 0.0)
         rt.clock = 12.0
         self.assertEqual(rt.boundary_in_extend(other, 0, 100, 16), 32)
         self.assertEqual(rt._s4_tokens, 0.0)
@@ -1174,6 +1411,76 @@ class TestBoundaryPositions(CustomTestCase):
                 self.assertEqual(rt._s4_tokens, 1.0)
                 self.assertNotIn(32, req.policy_picked)
                 self.assertEqual(rt.counters["s2_skipped_no_slot"], 1)
+
+
+class TestPublishedPositions(CustomTestCase):
+    """Review r5 F4/F5 on the runtime alone (no tree core)."""
+
+    def _rt(self, burst=2.0):
+        rt = reset_cache_policy_for_test(
+            True,
+            mid_states=True,
+            raw_params=json.dumps(
+                {"s4_interval": 32, "s4_states_per_s": 0.0, "s4_burst": burst}
+            ),
+        )
+        rt.enabled = True
+        rt.s2_grid = 16
+        rt.clock = 10.0
+        rt._mark_boundary = lambda node_id: True
+        return rt
+
+    def test_a_published_position_is_neither_forced_nor_refunded(self):
+        """F4: an S4 cut ends a chunk at 32 and its insert publishes the
+        state. A later checkpoint that names 32 (none does today; see
+        `test_a_published_s4_state_is_not_refunded_by_the_next_checkpoint`)
+        is not forced past the base deferral, and neither the existing state
+        nor a missing slot refunds the state the published one spent."""
+        rt = self._rt()
+        req = SimpleNamespace(rid="x", policy_bounds=((32, "s"),))
+        rt.commit_cut(req, S2Cut(32, 32, "s"))
+        self.assertEqual(rt._s4_tokens, 1.0)
+        rt.on_checkpoint_insert(req, None, 7, 32, existed=False)
+        self.assertEqual(rt.counters["s2_published_s"], 1)
+        self.assertEqual(req.policy_picked, {})
+        self.assertEqual(req.policy_published, {32})
+        # The checkpoint at 32 again: deferred as without the policy.
+        self.assertFalse(rt.is_boundary(req, 32))
+        rt.on_no_slot(req, 32)
+        rt.on_checkpoint_insert(req, None, 7, 32, existed=True)
+        self.assertEqual(rt._s4_tokens, 1.0)
+        self.assertEqual(rt.counters["s2_skipped_exists_s"], 0)
+        self.assertEqual(rt.counters["s2_skipped_no_slot"], 0)
+        self.assertFalse(rt.extra_state_pending(req, 32))
+        # Picked again (a new cut there after a retraction whose state left):
+        # spent again, and only that spend is refunded once.
+        rt.commit_cut(req, S2Cut(32, 32, "s"))
+        self.assertEqual(rt._s4_tokens, 0.0)
+        self.assertTrue(rt.is_boundary(req, 32))
+        rt.on_checkpoint_insert(req, None, 7, 32, existed=True)
+        rt.on_checkpoint_insert(req, None, 7, 32, existed=True)
+        self.assertEqual(rt._s4_tokens, 1.0)
+        self.assertEqual(rt.counters["s2_skipped_exists_s"], 1)
+        # Another request's position is its own.
+        other = SimpleNamespace(rid="y", policy_bounds=((32, "s"),))
+        self.assertTrue(rt.is_boundary(other, 32))
+        self.assertEqual(rt._s4_tokens, 0.0)
+
+    def test_a_budget_skip_counts_once_per_request_and_position(self):
+        """F5: every admission attempt asks for the candidates again; an S4
+        position dropped for the budget counts once per request and
+        position, as the S2 skips count once per request and reason."""
+        rt = self._rt(burst=1.0)
+        rt._s4_tokens, rt._s4_clock = 0.0, rt.clock  # an empty bucket
+        req = SimpleNamespace(rid="x", policy_bounds=((32, "s"), (64, "s")))
+        for _ in range(5):
+            self.assertIsNone(rt.truncate_extend(req, 0, 100, (None,), False))
+            self.assertIsNone(rt.boundary_in_extend(req, 0, 100, 16))
+        self.assertEqual(rt.counters["s4_skipped_budget"], 2)
+        other = SimpleNamespace(rid="y", policy_bounds=((32, "s"),))
+        rt.truncate_extend(other, 0, 100, (None,), False)
+        rt.truncate_extend(other, 0, 100, (None,), False)
+        self.assertEqual(rt.counters["s4_skipped_budget"], 3)
 
 
 def _unfinished_checkpoint(
@@ -1573,6 +1880,69 @@ class TestBoundaryStates(CustomTestCase):
                 self.assertTrue(cache.tree_core.policy_pin_flags(mid) & PIN_BOUNDARY)
                 m = _match(cache, S2_PROMPT[:16] + [1, 1, 1, 1])
                 self.assertEqual(m.device_prefix_len + m.host_hit_length, 16)
+
+    def test_a_published_s4_state_is_not_refunded_by_the_next_checkpoint(self):
+        """Review r5 F4/T2 on both cores: an S4 cut ends the first chunk at
+        16 and its insert publishes the state.
+
+        The review's trigger does not occur: publishing clears the tracked
+        position, and a final chunk shorter than the checkpoint grid tracks
+        nothing (`prefill_checkpoint_boundary` is None, so no new boundary is
+        set), so the next checkpoint publishes no state at all. The fix is
+        checked where a checkpoint still names 16 (the tracked position set
+        back to 16 by hand): it is deferred as without the policy, with no
+        slot, no insert of the state and no refund, and the cache ends as
+        with one checkpoint there."""
+        out = {}
+        for backend in BACKENDS:
+            for named in (False, True):
+                with self.subTest(backend=backend, checkpoint_names_16=named):
+                    rt = reset_cache_policy_for_test(
+                        True,
+                        mid_states=True,
+                        raw_params=json.dumps(
+                            {"s4_interval": 8, "s4_states_per_s": 0.0, "s4_burst": 2}
+                        ),
+                    )
+                    cache, allocator, pool = _build(backend)
+                    self.assertTrue(rt.attach(cache))
+                    _intake(rt, 1.0)
+                    req = _unfinished_checkpoint(
+                        cache, allocator, pool, S2_PROMPT, computed=16, tracked=16,
+                        before=lambda r: rt.commit_cut(r, S2Cut(16, 16, "s")),
+                    )
+                    self.assertTrue(req.test_lease)
+                    mid = req.last_node
+                    self.assertEqual(rt.counters["s2_published_s"], 1)
+                    self.assertEqual(rt._s4_tokens, 1.0)
+                    # Publishing cleared the tracked position.
+                    self.assertIsNone(req.kv.mamba_last_track_seqlen)
+                    # The final chunk [16, 20) tracks nothing deeper.
+                    pool.write((req.kv.req_pool_idx, slice(16, 20)), allocator.alloc(4))
+                    req.kv.kv_committed_len = req.kv.kv_allocated_len = 20
+                    req.extend_end = 20
+                    if named:
+                        req.kv.mamba_last_track_seqlen = 16
+                    self.assertFalse(cache.components[MAMBA].checkpoint_takes_state_slot(req))
+                    cache.checkpoint(req, up_to=20)
+                    self.assertEqual(rt._s4_tokens, 1.0)
+                    self.assertEqual(rt.counters["s2_skipped_exists_s"], 0)
+                    self.assertEqual(rt.counters["s2_skipped_no_slot"], 0)
+                    self.assertEqual(rt.counters["s2_published_s"], 1)
+                    _finish_running(cache, allocator, pool, req)
+                    self.assertTrue(cache.tree_core.policy_pin_flags(mid) & PIN_BOUNDARY)
+                    m = _match(cache, S2_PROMPT[:16] + [1, 1, 1, 1])
+                    full = _match(cache, S2_PROMPT)
+                    self.assertEqual(m.device_prefix_len + m.host_hit_length, 16)
+                    self.assertEqual(full.full_kv_hit_length, 32)
+                    self.assertEqual(full.device_prefix_len + full.host_hit_length, 32)
+                    out[(backend, named)] = (
+                        m.device_prefix_len, full.full_kv_hit_length, rt._s4_tokens
+                    )
+        if "rust" not in BACKENDS:
+            self.skipTest(RUST_MISSING)
+        for named in (False, True):
+            self.assertEqual(out[("python", named)], out[("rust", named)])
 
     def test_a_cut_at_the_branch_point_inserts_the_whole_prompt(self):
         """S2 c: C forks from D at P. Today its single extend tracks the
