@@ -1052,8 +1052,8 @@ class Envs:
     # the same config. A rank that cannot read its SGLANG_CACHE_POLICY* config,
     # or whose tree core lacks a method the requested rules (S1, any S2 kind,
     # S4) call while serving (cache_policy.CORE_METHODS_*), stops every rank
-    # with the same error. So does a requested rule that cannot act on the
-    # server: a cache without a tree core, --disable-radix-cache, S2/S4 without
+    # with the same error. So does a requested rule that cannot act: kind p
+    # without m, h or S4, a cache without a tree core, --disable-radix-cache, S2/S4 without
     # chunked prefill, S1 with --enable-session-radix-cache, S1 or S2/S4 on a
     # tree without Mamba state. A PD decode server, which never runs the rules
     # (no prefill adder, no extend), always turns every requested rule off
@@ -1080,11 +1080,12 @@ class Envs:
     # c = cut a final extend at its branch point, so its state and the prompt
     # end are both published and the whole prompt is inserted; m = a state at
     # the newest message's start; h = a state at the end of the system part
-    # (shared harness), both found by role tokens; p = keep S2/S4 states out
-    # of the per-path state cap. Every kind needs a tree core with the rules,
-    # kinds c, m and h a tree with Mamba state, and m and h role tokens
-    # (below), or the server stops at startup. Empty: off, unchanged. Turns
-    # the stats on.
+    # (shared harness), both found by role tokens; p = keep the extra states
+    # of m, h and S4 out of the per-path state cap (c states are not exempt),
+    # so p needs m, h or SGLANG_CACHE_POLICY_MID_STATES with it. Every kind
+    # needs a tree core with the rules, kinds c, m and h a tree with Mamba
+    # state, and m and h role tokens (below), or the server stops at startup.
+    # Empty: off, unchanged. Turns the stats on.
     SGLANG_CACHE_POLICY_BOUNDARY_STATES = EnvStr("")
     # S2/S4: a position inside a request's final extend may cut the extend
     # there (one more scheduling round for that request; at most one cut per

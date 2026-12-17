@@ -305,9 +305,11 @@ _STARTUP_REASONS = {
         "value, the SGLANG_CACHE_POLICY parameters or the file it names), "
         "lacks an input a requested rule needs (the role tokens of "
         "boundary kinds m and h, a Mamba state in the tree for S1, S2 and "
-        "S4), or runs a cache or server option on which a requested rule "
-        "cannot act (no tree core, --disable-radix-cache, S2/S4 without "
-        "chunked prefill, S1 with --enable-session-radix-cache); every rank "
+        "S4), requests a rule that cannot act with the other switches "
+        "(boundary kind p without m, h or S4), or runs a cache or server "
+        "option on which a requested rule cannot act (no tree core, "
+        "--disable-radix-cache, S2/S4 without chunked prefill, S1 with "
+        "--enable-session-radix-cache); every rank "
         "must read the same, readable config, and a requested rule must be "
         "able to act"
     ),
@@ -566,8 +568,8 @@ def stats_wanted() -> bool:
 
 # S2 boundary kinds (w23 names): c = cut a final extend at its branch point so
 # the prompt end is published and inserted too; m = the newest message's
-# start; h = the end of the system part (shared harness); p = keep S2/S4
-# states out of the per-path state cap.
+# start; h = the end of the system part (shared harness); p = keep the extra
+# states of m, h and S4 out of the per-path state cap (so p needs one of them).
 BOUNDARY_KINDS = ("c", "m", "h", "p")
 
 
@@ -957,6 +959,25 @@ class CachePolicyRuntime:
             )
         )
 
+    def _check_kind_combinations(self) -> None:
+        """Boundary kinds that cannot act with the rest of the switches stop
+        the server (`_StartupFailed`, STARTUP_CONFIG) on every role but PD
+        decode, which turned them off before: kind p only keeps the extra
+        states of m, h and S4 out of the per-path cap (c states are not
+        marked), so p without one of them exempts nothing."""
+        kinds = self.boundary_kinds
+        if "p" in kinds and not (kinds & {"m", "h"} or self.mid_states):
+            raise _StartupFailed(
+                StartupFailure(
+                    STARTUP_CONFIG,
+                    f"{self.requested_rules()} requested, but kind p keeps the "
+                    "extra states of kinds m and h and of "
+                    "SGLANG_CACHE_POLICY_MID_STATES (S4) out of the per-path "
+                    "state cap, and none of them is requested, so p exempts "
+                    "nothing; request one of them or drop p",
+                )
+            )
+
     def _prepare(self, tree_cache, pd_decode: bool, chunked_prefill: bool) -> bool:
         """The rank-local part of `attach`: whether the policy can be on here,
         with the tree core's statistics and rules on and the S2/S4 inputs
@@ -968,9 +989,10 @@ class CachePolicyRuntime:
         requested rules can act on this server at all. A rule the operator
         asked for either works or stops every rank at startup
         (`_StartupFailed`, STARTUP_CONFIG; every input here is
-        rank-identical): a cache without a tree core, a disabled radix cache
-        (nothing is inserted), S2/S4 without chunked prefill (nothing is
-        cut), and below, S1 with the session radix cache and S1
+        rank-identical): kind p without m, h or S4
+        (`_check_kind_combinations`), a cache without a tree core, a disabled
+        radix cache (nothing is inserted), S2/S4 without chunked prefill
+        (nothing is cut), and below, S1 with the session radix cache and S1
         or S2/S4 on a tree without Mamba state.
 
         Then the capability check: every tree-core method the switches still
@@ -985,6 +1007,8 @@ class CachePolicyRuntime:
             self._rules_off_on_decode()
             if not self.stats_on:
                 return False
+        if self.rules_requested:
+            self._check_kind_combinations()
         tree_core = (
             getattr(tree_cache, "tree_core", None) if tree_cache is not None else None
         )
