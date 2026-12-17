@@ -41,6 +41,7 @@ import inspect
 import json
 import multiprocessing as mp
 import os
+import queue
 import sys
 import tempfile
 import types
@@ -625,13 +626,13 @@ class _CaseOut:
     its case so that a late result of an earlier case is never read as one
     of this case."""
 
-    def __init__(self, queue, case):
-        self.queue = queue
+    def __init__(self, out, case):
+        self.out = out
         self.case = case
 
     def put(self, item):
         rank, result = item
-        self.queue.put(("result", self.case, rank, result))
+        self.out.put(("result", self.case, rank, result))
 
 
 def _rank_server(rank, inbox, out):
@@ -639,12 +640,20 @@ def _rank_server(rank, inbox, out):
     from the state of a freshly spawned process (the env it started with, no
     policy runtime, no cache clock switch, no observer), then reports it
     done. A worker that raises ends the process, as its own process ended
-    before the pool; the pool then starts afresh."""
+    before the pool; the pool then starts afresh. A test process that ends
+    without closing the pool (killed, or exited without tearDownModule) is
+    seen within seconds, so no rank process outlives it."""
     from sglang.srt.mem_cache import cache_observer as cache_observer_module
 
+    parent = mp.parent_process()
     start_env = dict(os.environ)
     while True:
-        job = inbox.get()
+        try:
+            job = inbox.get(timeout=5)
+        except queue.Empty:
+            if parent is not None and not parent.is_alive():
+                return
+            continue
         if job is None:
             return
         case, worker, rendezvous, arg_by_rank = job
