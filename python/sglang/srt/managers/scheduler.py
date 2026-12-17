@@ -764,8 +764,8 @@ class Scheduler(
         self.init_chunked_prefill()
         # INF-1099: node reuse statistics and the cache-policy rules; every
         # TP and PP rank must agree on the policy's decision config. After
-        # init_chunked_prefill: S2/S4 need chunked prefill, and a PD decode
-        # server turns off rules it never runs instead of stopping.
+        # init_chunked_prefill: S2/S4 need chunked prefill. A PD decode
+        # server runs none of the rules and turns them all off.
         get_cache_policy().attach(
             self.tree_cache,
             self.cache_policy_agreement_groups(),
@@ -4685,7 +4685,8 @@ class Scheduler(
         it once per step, after the HiCache events and before any rank-local
         decision: normal and overlap (`get_next_batch_to_run`), PD prefill
         (`get_next_disagg_prefill_batch_to_run` and the PP PD prefill loop)
-        and PD decode (`get_next_disagg_decode_batch_to_run`). Every rank of
+        and PD decode (`get_next_disagg_decode_batch_to_run`; a PD decode
+        server never has S1 on, so there it returns at once). Every rank of
         a loop reaches it at the same step, so the pins agree across ranks.
         Not from `_process_hicache_events`: the PD prefill loop also pumps
         those while it waits for a batch result, which is rank-local."""
