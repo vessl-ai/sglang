@@ -18,6 +18,7 @@ non-blocking `writing_check` loop does. The tree decisions run in the real
 TreeCore (Python and, when the extension loads, Rust).
 """
 
+import os
 import sys
 import types
 import unittest
@@ -206,9 +207,18 @@ def _state(cache, node):
 
 def _backends():
     """Python always; Rust when the extension resolves on this host (the
-    fixture falls back to Python otherwise)."""
+    fixture falls back to Python otherwise). With
+    SGLANG_TEST_REQUIRE_RUST_TREE_CORE=1 (the CPU stage) a module that does
+    not load fails the suite instead of dropping the Rust subtests."""
     cache, _, _ = _build("rust")
-    return ["python", "rust"] if cache._tree_core_backend == "rust" else ["python"]
+    if cache._tree_core_backend == "rust":
+        return ["python", "rust"]
+    if os.environ.get("SGLANG_TEST_REQUIRE_RUST_TREE_CORE") == "1":
+        raise RuntimeError(
+            "SGLANG_TEST_REQUIRE_RUST_TREE_CORE=1 but the Rust tree core module "
+            "did not load; build it or unset the variable"
+        )
+    return ["python"]
 
 
 BACKENDS = _backends()
