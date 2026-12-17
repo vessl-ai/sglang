@@ -1066,7 +1066,10 @@ class CachePolicyRuntime:
     def _candidates(self, req, lo: int, hi: int) -> list[tuple[int, str]]:
         """Positions strictly inside (lo, hi): the static ones (S4 only while
         its budget lasts or already picked for this request) and, for kind c,
-        the request's branch point."""
+        the request's branch point. An S4 position dropped for the budget is
+        counted once per request and position (``s4_skipped_budget``), as the
+        S2 skips are counted once per request and reason, although every
+        admission attempt asks again."""
         picked = getattr(req, "policy_picked", None) or ()
         out = []
         s4_ok = None
@@ -1077,7 +1080,12 @@ class CachePolicyRuntime:
                 if s4_ok is None:
                     s4_ok = self._s4_budget_left()
                 if not s4_ok:
-                    self.counters["s4_skipped_budget"] += 1
+                    skipped = getattr(req, "policy_s4_skipped", None)
+                    if skipped is None:
+                        skipped = req.policy_s4_skipped = set()
+                    if b not in skipped:
+                        skipped.add(b)
+                        self.counters["s4_skipped_budget"] += 1
                     continue
             out.append((b, kind))
         if "c" in self.boundary_kinds:
