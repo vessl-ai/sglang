@@ -18,6 +18,7 @@ import sys
 import time
 import traceback
 import unittest
+from collections import deque
 from types import SimpleNamespace
 from unittest import mock
 
@@ -297,6 +298,9 @@ def _radix_stub(cc):
     cache.attn_tp_group = None
     cache.tp_group = None
     cache.tp_world_size = 1
+    # writing_check first logs the stream-fenced write-back acks (write_back
+    # only, so always empty here).
+    cache._fenced_write_acks = deque()
     return cache
 
 
