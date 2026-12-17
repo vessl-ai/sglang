@@ -1491,28 +1491,56 @@ class TestAllocationDigest(unittest.TestCase):
                 cache._sync_hicache_ready_counts()
 
     def test_ready_count_sync_releases_writes_and_checks_loads(self):
-        state = _local_state(writer=True)
-        tokens = _pages_to_tokens([1, 2])
-        _, winfo = state.on_write_submit([], tokens)
-        lstate_info = state.on_load_submit(_pages_to_tokens([5]))
-        done = _FakeEvent()
-        write_ack = HiCacheAck(done, done, [1], shared_host=winfo)
-        load_ack = HiCacheAck(done, done, [2], shared_host=lstate_info)
-        cc = SimpleNamespace(
-            ack_write_queue=[write_ack], ack_load_queue=[load_ack], shared_host_kv=state
-        )
-        cache = _radix_stub(cc)
-        with mock.patch.object(
-            UnifiedRadixCache, "_shm_count_exchange", return_value=None
-        ):
-            counts = cache._sync_hicache_ready_counts()
-        self.assertEqual(counts[:2], (1, 1))
-        self.assertEqual(
-            state.gens[[1, 2]].tolist(), [2, 2]
-        )  # released before the reduce
-        self.assertEqual(
-            (state.released_writes, state.checked_loads, state.torn_reads), (1, 1, 0)
-        )
+        """The writer releases its finished backups and the rank checks its
+        finished loads before the counts leave the rank: when the exchange
+        runs (the gloo MIN reduce or the shm allgather), the written pages'
+        generation words are already even and the load is already checked.
+        A peer acts on the counts only after the exchange, so a load it
+        submits then never snapshots a page still marked mid-write."""
+        for path in ("gloo", "shm"):
+            with self.subTest(path=path):
+                state = _local_state(writer=True)
+                _, winfo = state.on_write_submit([], _pages_to_tokens([1, 2]))
+                linfo = state.on_load_submit(_pages_to_tokens([5]))
+                self.assertEqual(state.gens[[1, 2]].tolist(), [1, 1])
+                done = _FakeEvent()
+                cc = SimpleNamespace(
+                    ack_write_queue=[HiCacheAck(done, done, [1], shared_host=winfo)],
+                    ack_load_queue=[HiCacheAck(done, done, [2], shared_host=linfo)],
+                    shared_host_kv=state,
+                )
+                cache = _radix_stub(cc)
+                at_exchange = []
+
+                def record(*_):
+                    at_exchange.append(
+                        (state.gens[[1, 2]].tolist(), state.checked_loads)
+                    )
+
+                class _Exchange:
+                    width = 8
+
+                    def allgather(self, values):
+                        record()
+                        return [list(values)]
+
+                with (
+                    mock.patch.object(
+                        UnifiedRadixCache,
+                        "_shm_count_exchange",
+                        return_value=_Exchange() if path == "shm" else None,
+                    ),
+                    mock.patch.object(
+                        UnifiedRadixCache, "_all_reduce", side_effect=record
+                    ),
+                ):
+                    counts = cache._sync_hicache_ready_counts()
+                self.assertEqual(at_exchange, [([2, 2], 1)])
+                self.assertEqual(counts[:2], (1, 1))
+                self.assertEqual(
+                    (state.released_writes, state.checked_loads, state.torn_reads),
+                    (1, 1, 0),
+                )
 
     def test_flag_off_sync_digest_unchanged(self):
         cc = SimpleNamespace(ack_write_queue=[], ack_load_queue=[], shared_host_kv=None)
@@ -1570,9 +1598,9 @@ class TestSingleWriter(unittest.TestCase):
         )
 
     def test_base_controller_ack_counts_what_the_rank_copied(self):
-        """Review R10-1: the base controller's write ack counts the KV this
-        rank copied. A reader copies none of it, while the writer and a
-        flag-off controller copy all of it."""
+        """The base controller's write ack counts the KV this rank copied.
+        A reader copies none of it, while the writer and a flag-off
+        controller copy all of it."""
         host = _pages_to_tokens([2, 5])
         # The base controller's host pool is the (shared) KV pool itself.
         kv = SimpleNamespace(size_per_token=10)
@@ -1849,9 +1877,9 @@ class TestRealWiring(unittest.TestCase):
                 self.assertEqual(value["built"], ["kv", "indexer", "state"])
 
     def test_write_ack_counts_what_each_rank_copied(self):
-        """Review R10-1: a reader's write ack counts only the per-rank state
-        transfer it submitted, not the KV and index-K rank 0 copied for it.
-        Rank 0's counts are those of a flag-off controller for the same op."""
+        """A reader's write ack counts only the per-rank state transfer it
+        submitted, not the KV and index-K rank 0 copied for it. Rank 0's
+        counts are those of a flag-off controller for the same op."""
         values = _assert_all_ok(self, _scenario("real_transfers"))
         for rank, value in values.items():
             with self.subTest(rank=rank):
@@ -1872,12 +1900,12 @@ class TestRealWiring(unittest.TestCase):
                     )
 
     def test_reader_copies_and_counts_a_draft_sidecar(self):
-        """Review R11-1: a DRAFT sidecar rides the KV slots on a per-rank
-        pool. A reader still submits its transfer, and its write ack counts
-        the DRAFT bytes over those slots (with the state transfer), while it
-        leaves out the KV and the index-K sidecar that rank 0 copies. Rank 0
-        submits and counts what a flag-off controller does for the same op.
-        Sidecars stay out of the per-pool token counts on every rank."""
+        """A DRAFT sidecar rides the KV slots on a per-rank pool. A reader
+        still submits its transfer, and its write ack counts the DRAFT bytes
+        over those slots (with the state transfer), while it leaves out the
+        KV and the index-K sidecar that rank 0 copies. Rank 0 submits and
+        counts what a flag-off controller does for the same op. Sidecars stay
+        out of the per-pool token counts on every rank."""
         values = _assert_all_ok(self, _scenario("real_transfers"))
         for rank, value in values.items():
             with self.subTest(rank=rank):

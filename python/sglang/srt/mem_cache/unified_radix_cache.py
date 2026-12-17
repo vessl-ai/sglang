@@ -4311,6 +4311,10 @@ class UnifiedRadixCache(BasePrefixCache):
 
         # Piggybacked TP check: [digest, -digest] MIN-reduces to [min, -max],
         # equal iff reclaim victim order and live prefetch set matched on every rank.
+        # With SGLANG_HICACHE_SHARED_HOST_KV the digest also covers the host KV
+        # allocation order, and bit 62 marks a torn read on the rank that found
+        # one (see _hicache_sync_digest), so raise_if_torn reads the largest
+        # digest before the equality check.
         digest = self._hicache_sync_digest()
         exchange = self._shm_count_exchange()
         if exchange is not None:
