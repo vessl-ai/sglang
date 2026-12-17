@@ -59,7 +59,12 @@ logger = logging.getLogger(__name__)
 class CachePolicyParams:
     """Policy constants. Stage 1 reads the statistics constants and the
     dry-run thresholds; later stages add their rules here, all off by
-    default."""
+    default.
+
+    Every float field must be finite (`__post_init__`): no field gives NaN
+    or inf a meaning, and inf breaks the arithmetic the rules do
+    (``inf - inf`` and ``0 * inf`` are NaN). Where a limit should not bind,
+    give a large finite value such as ``1e18``."""
 
     # Decayed admission count half-life (s) and gap EWMA weight.
     half_life_s: float = 600.0
@@ -101,9 +106,11 @@ class CachePolicyParams:
     def __post_init__(self):
         # Types first: a float such as 32768.0 in an integer field would pass
         # the range checks below and fail at the first request instead, and
-        # bool is an int subclass (true would read as 1). A bad value raises
-        # here, while the runtime reads its config, so every rank reports it
-        # at the startup check (`get_cache_policy`, STARTUP_CONFIG).
+        # bool is an int subclass (true would read as 1). NaN passes a range
+        # check written as `x < 0` (every comparison with NaN is False). A
+        # bad value raises here, while the runtime reads its config, so every
+        # rank reports it at the startup check (`get_cache_policy`,
+        # STARTUP_CONFIG).
         for field in dataclasses.fields(self):
             value = getattr(self, field.name)
             if field.type in (int, "int"):
@@ -117,6 +124,13 @@ class CachePolicyParams:
                     f"{field.name} must be {want}, got {type(value).__name__} "
                     f"{value!r}"
                 )
+            if want == "a number":
+                try:
+                    as_float = float(value)
+                except OverflowError:  # an int beyond the float range
+                    as_float = math.inf
+                if not math.isfinite(as_float):
+                    raise ValueError(f"{field.name} must be finite, got {value!r}")
         if not self.half_life_s > 0:
             raise ValueError("half_life_s must be positive")
         if not 0.0 <= self.gap_alpha <= 1.0:
