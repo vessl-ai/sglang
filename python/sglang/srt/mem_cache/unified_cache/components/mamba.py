@@ -1045,11 +1045,13 @@ class MambaComponent(TreeComponent):
         (no free state slot, or no source slot for a host-only copy): an
         S2/S4 position picked there (by `_defers_checkpoint`, a committed cut
         or a tracked position) gives its S4 state back (INF-1099,
-        `CachePolicyRuntime.on_no_slot`). Slot allocation and the source slot
-        are rank-replicated, so every rank refunds the same."""
-        policy = get_cache_policy()
-        if policy.is_boundary(req, cache_len):
-            policy.on_no_slot(req, cache_len)
+        `CachePolicyRuntime.on_no_slot`). Only a position already picked: not
+        `is_boundary`, which would pick (and spend, then refund and count) a
+        static position here when `_defers_checkpoint` returned before
+        asking it (checkpoint level >= 3, a sliding-window tree, the
+        branching point). Slot allocation and the source slot are
+        rank-replicated, so every rank refunds the same."""
+        get_cache_policy().on_no_slot(req, cache_len)
 
     def prepare_for_caching_req(
         self,
