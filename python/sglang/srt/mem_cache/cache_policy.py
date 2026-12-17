@@ -1045,11 +1045,14 @@ class CachePolicyRuntime:
         committed cut, a tracked position, a checkpoint at a position) and
         refunded once, with the pick forgotten, when its checkpoint publishes
         nothing (no free state slot, `on_no_slot`; the state exists already,
-        `on_checkpoint_insert`). The bucket never goes below zero and never
-        over-spends. It can under-spend: a picked position whose request
-        ends (finishes, aborts) or moves on before the checkpoint at it is
-        taken is not refunded, since the finished insert does not report
-        which picks it published."""
+        `on_checkpoint_insert`). A pick that publishes leaves the picks for
+        the request's published positions (`req.policy_published`), so a
+        later checkpoint at the same position is neither forced (it is
+        deferred as without the policy) nor refunded. The bucket never goes
+        below zero and never over-spends. It can under-spend: a picked
+        position whose request ends (finishes, aborts) or moves on before
+        the checkpoint at it is taken is not refunded, since the finished
+        insert does not report which picks it published."""
         p = self.params
         if self._s4_clock is None:
             self._s4_clock, self._s4_tokens = self.clock, p.s4_burst
@@ -1131,12 +1134,22 @@ class CachePolicyRuntime:
 
     def is_boundary(self, req, checkpoint_len: int) -> bool:
         """Whether a running request's checkpoint at ``checkpoint_len`` is an
-        S2/S4 state to publish (never deferred)."""
+        S2/S4 state to publish (never deferred). Not at a position whose
+        state this request published already and has not picked again: a
+        checkpoint there is deferred as without the policy, and nothing is
+        picked, spent or refunded for it. (A published checkpoint clears
+        the tracked position, so today a running checkpoint comes back to a
+        published position only after a new pick there, such as an extend
+        that crosses it again after a retraction; this keeps the budget
+        exact if another path ever does.)"""
         if not self.enabled or not self.boundary_states:
             return False
         picked = getattr(req, "policy_picked", None)
         if picked and checkpoint_len in picked:
             return True
+        published = getattr(req, "policy_published", None)
+        if published and checkpoint_len in published:
+            return False
         for b, kind in self.s2_boundaries(req):
             if b == checkpoint_len:
                 if kind == "s" and not self._s4_budget_left():
@@ -1206,7 +1219,11 @@ class CachePolicyRuntime:
         """After a running request's checkpoint insert at a picked position:
         count it; an extra state (m, h, S4) is marked on its node (class 3:
         kept out of L3 unless SGLANG_CACHE_POLICY_EXTRA_STATES_L3=1, and out
-        of the path cap with kind p); an S4 state spends its budget."""
+        of the path cap with kind p). A state that existed already gives its
+        S4 state back and the pick is forgotten. A published state keeps
+        what it spent: its pick moves to ``req.policy_published``, so no
+        later checkpoint at the position finds it picked and refunds it
+        (`is_boundary`, `on_no_slot`)."""
         if not self.enabled or not self.boundary_states:
             return
         picked = getattr(req, "policy_picked", None)
@@ -1217,6 +1234,11 @@ class CachePolicyRuntime:
             self.counters[f"s2_skipped_exists_{kind}"] += 1
             self._unpick(req, cache_len)
             return
+        del picked[cache_len]
+        published = getattr(req, "policy_published", None)
+        if published is None:
+            published = req.policy_published = set()
+        published.add(cache_len)
         self.counters[f"s2_published_{kind}"] += 1
         if kind != "c":
             self._mark_boundary(node_id)
