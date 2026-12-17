@@ -4,7 +4,7 @@
 from __future__ import annotations
 
 import logging
-from typing import Any
+from typing import Any, Optional
 
 from sglang.srt.arg_groups.model_override_base import resolving_view, use_mla_backend
 from sglang.srt.arg_groups.overrides import declare_resolution
@@ -17,6 +17,19 @@ UNIFIED_KEY_SCHEME_STORAGE_BACKENDS = ("file", "mooncake")
 _SHARED_MEMORY_STAGING_GB = 4
 
 
+def _model_uses_mla(server_args: Any) -> Optional[bool]:
+    """Whether the model uses MLA attention, or None for an instance
+    connector (no hf_config to read)."""
+    from sglang.srt.connector import ConnectorType
+    from sglang.srt.utils.common import parse_connector_type
+
+    if parse_connector_type(resolving_view(server_args).model_path) == (
+        ConnectorType.INSTANCE
+    ):
+        return None
+    return use_mla_backend(server_args)
+
+
 def handle_hicache(server_args: Any):
     """Normalize hicache-related knobs into a valid runtime configuration.
 
@@ -25,9 +38,16 @@ def handle_hicache(server_args: Any):
     2) Storage <-> layout compatibility (may rewrite layout).
     """
     cfg = resolving_view(server_args)
+    from sglang.srt.mem_cache.pool_host.shared_host_kv import (
+        validate_shared_host_kv_server_args,
+    )
     from sglang.srt.mem_cache.unified_cache.linker_config import (
         UnifiedCacheLinkerConfig,
         parse_linker_load_options,
+    )
+
+    validate_shared_host_kv_server_args(
+        cfg, is_mla_model=lambda: _model_uses_mla(server_args)
     )
 
     config = cfg.unified_cache_external_linker_config

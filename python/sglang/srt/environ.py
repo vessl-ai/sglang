@@ -1053,6 +1053,32 @@ class Envs:
     SGLANG_HUGEPAGE_MODE = EnvStr("")
     # >0: prefault host pools with a private THP mapping using this many threads; 0 disables.
     SGLANG_HICACHE_HOST_PARALLEL_ALLOC_THREADS = EnvInt(0)
+    # The TP ranks of one server keep a single shared host buffer (memfd) for
+    # the rank-replicated MLA KV and DSA index-K host pools instead of one copy
+    # each. TP rank 0 alone writes backups; every rank loads from the shared
+    # buffer. Off by default; refuses to start when its conditions do not hold
+    # (prefill or non-disaggregated servers only, no --enable-pd-role-switch,
+    # since a prefill server may switch to decode at run time; no attention
+    # DP; needs --hicache-ratio or --hicache-size). Those size the host pools
+    # as without the flag, but the KV and index-K pools are then held once per
+    # TP group, not once per rank (the state pool stays per rank; each
+    # --dp-size replica has its own buffer).
+    SGLANG_HICACHE_SHARED_HOST_KV = EnvBool(False)
+    # Where the shared buffer's pages are placed (first touch decides for shmem):
+    #   ranks: every rank prefaults its own 2 MiB chunks (chunk i to group rank
+    #          i % world) under its GPU's NUMA CPU binding; needs no capability.
+    #   owner: TP rank 0 prefaults the whole buffer (all pages on its node).
+    #   interleave: mbind(MPOL_INTERLEAVE) over the NUMA nodes of the group's
+    #          CPU bindings (needs CAP_SYS_NICE); falls back to ranks, with a
+    #          warning, when the bindings cover at most one node, the CPU
+    #          architecture has no known mbind syscall number (only x86_64 and
+    #          aarch64 have one), or the kernel refuses the call.
+    SGLANG_HICACHE_SHARED_HOST_KV_PLACEMENT = EnvStr("ranks")
+    # A torn read of a shared host page stops the server (default); 0 only
+    # counts and logs it.
+    SGLANG_HICACHE_SHARED_HOST_KV_STRICT = EnvBool(True)
+    # Seconds between the shared host KV counter log lines; 0 disables them.
+    SGLANG_HICACHE_SHARED_HOST_KV_LOG_INTERVAL_S = EnvFloat(60.0)
     SGLANG_TEST_HICACHE_BACKEND_RANDOM_DELAY = EnvFloat(None)
     SGLANG_TEST_HICACHE_BACKEND_RANDOM_FAILURE = EnvFloat(None)
 

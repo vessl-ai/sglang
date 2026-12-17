@@ -58,6 +58,10 @@ from sglang.srt.mem_cache.hicache_key_scheme import (
 from sglang.srt.mem_cache.kv.memory.views import KVLayoutView, MLAKVView
 from sglang.srt.mem_cache.l2_transfer import L2Transfer, L2TransferEngine
 from sglang.srt.mem_cache.pool_host.page_interleave import PageInterleaveHostPool
+from sglang.srt.mem_cache.pool_host.shared_host_kv import (
+    check_shared_host_kv_storage_backend,
+    shared_host_kv_state,
+)
 from sglang.srt.mem_cache.utils import get_storage_hash_str
 from sglang.srt.runtime_context import get_memory, get_parallel
 from sglang.srt.utils import get_device_module
@@ -253,7 +257,13 @@ class HiCacheAck(NamedTuple):
     num_tokens_by_pool: Optional[dict[str, int]] = None
     # Total bytes moved by the op across all pools, including draft piggyback
     # and sidecar transfers that the per-pool token counts exclude.
+    # With SGLANG_HICACHE_SHARED_HOST_KV, a reader rank's write ack counts only
+    # what that rank copied: this and num_tokens_by_pool leave out the shared
+    # KV and index-K pools, which TP rank 0 copies.
     num_bytes: int = 0
+    # SGLANG_HICACHE_SHARED_HOST_KV bookkeeping for this op's shared host
+    # pages (pool_host/shared_host_kv.py); None when the flag is off.
+    shared_host: Optional[Any] = None
 
 
 @dataclass
@@ -478,6 +488,9 @@ def check_dcp_l3_extra_pool(entry: Any, anchor: Any) -> None:
 
 
 class HiCacheController:
+    # SharedHostKVState when SGLANG_HICACHE_SHARED_HOST_KV shares the host KV
+    # buffer across TP ranks (set by the hybrid pool assembler); None = off.
+    shared_host_kv = None
     # Default for controllers built without __init__ (unit tests read backup_skip).
     storage_backend = None
     # SGLANG_HICACHE_PREFETCH_IO_CONCURRENCY / _ORDER / STATE_OVERLAP, read
@@ -870,6 +883,7 @@ class HiCacheController:
         """
         if self.enable_storage:
             raise RuntimeError("Storage backend already attached.")
+        check_shared_host_kv_storage_backend(storage_backend)
         key_scheme = get_memory().hicache_storage_key_scheme
         if key_scheme != "unified" and self.storage_host_pool.layout == "page_unified":
             raise ValueError(
@@ -1269,6 +1283,11 @@ class HiCacheController:
 
         self.write_queue.clear()
         self.load_queue.clear()
+        shared_host_kv = shared_host_kv_state(self)
+        if shared_host_kv is not None:
+            # The write acks dropped below would leave their pages marked
+            # mid-write (odd) for good.
+            shared_host_kv.on_reset()
         self.ack_write_queue.clear()
         self.ack_load_queue.clear()
         if self.enable_storage:
@@ -1326,13 +1345,40 @@ class HiCacheController:
             )
 
         transfers = self._l2_transfers(host_indices, device_indices, pool_transfers)
-        completion = self.l2_transfer_engine.submit_device_to_host(transfers)
+        shared_host = None
+        skipped_pool_ids = None
+        shared_host_kv = shared_host_kv_state(self)
+        if shared_host_kv is not None:
+            # Only TP rank 0 copies into the shared host buffer; the others keep
+            # their per-rank transfers and still queue this op's ack below.
+            transfers, shared_host = shared_host_kv.on_write_submit(
+                transfers, op.host_indices
+            )
+            if not shared_host_kv.is_writer:
+                # The ack's token and byte counts cover what this rank copied:
+                # every pool but the shared ones, which rank 0 copies.
+                skipped_pool_ids = shared_host_kv.shared_pool_ids
+        try:
+            completion = self.l2_transfer_engine.submit_device_to_host(transfers)
+        except BaseException:
+            if shared_host is not None:
+                # No ack will release the pages on_write_submit marked.
+                shared_host_kv.on_write_failed(shared_host)
+            raise
 
         if self.kv_storage is not None:
             self.kv_storage.record_host_transfer(
                 completion.finish_event, transfers, writes=False
             )
 
+        if skipped_pool_ids is None:
+            num_tokens_by_pool = self._num_tokens_by_pool(op)
+            num_bytes = self._transfer_num_bytes(op)
+        else:
+            num_tokens_by_pool = self._num_tokens_by_pool(
+                op, skipped_pool_ids=skipped_pool_ids
+            )
+            num_bytes = self._transfer_num_bytes(op, skipped_pool_ids=skipped_pool_ids)
         self.ack_write_queue.append(
             HiCacheAck(
                 start_event=completion.start_event,
@@ -1340,15 +1386,26 @@ class HiCacheController:
                 node_ids=op.node_ids,
                 num_tokens=len(op.device_indices),
                 timing_enabled=completion.timing_enabled,
-                num_tokens_by_pool=self._num_tokens_by_pool(op),
-                num_bytes=self._transfer_num_bytes(op),
+                num_tokens_by_pool=num_tokens_by_pool,
+                num_bytes=num_bytes,
+                shared_host=shared_host,
             )
         )
 
-    def _transfer_num_bytes(self, op: CacheOperation) -> int:
+    def _transfer_num_bytes(
+        self, op: CacheOperation, skipped_pool_ids: frozenset[int] = frozenset()
+    ) -> int:
+        """``skipped_pool_ids``: the ``id`` of each host pool to leave out
+        (a shared host KV reader's shared pools)."""
+        if id(self.mem_pool_host) in skipped_pool_ids:
+            return 0
         return len(op.device_indices) * self.mem_pool_host.size_per_token
 
-    def _num_tokens_by_pool(self, op: CacheOperation) -> dict[str, int]:
+    def _num_tokens_by_pool(
+        self, op: CacheOperation, skipped_pool_ids: frozenset[int] = frozenset()
+    ) -> dict[str, int]:
+        if id(self.mem_pool_host) in skipped_pool_ids:
+            return {PoolName.KV.value: 0}
         return {PoolName.KV.value: len(op.device_indices)}
 
     def load(
@@ -1473,6 +1530,12 @@ class HiCacheController:
         transfers = self._l2_load_transfers(
             host_indices, device_indices, pool_transfers
         )
+        shared_host_kv = shared_host_kv_state(self)
+        shared_host = (
+            shared_host_kv.on_load_submit(op.host_indices)
+            if shared_host_kv is not None
+            else None
+        )
         part_names = getattr(self.layer_done_counter, "part_names", ())
         part_kwargs = (
             {
@@ -1507,6 +1570,7 @@ class HiCacheController:
                 timing_enabled=completion.timing_enabled,
                 num_tokens_by_pool=self._num_tokens_by_pool(op),
                 num_bytes=self._transfer_num_bytes(op),
+                shared_host=shared_host,
             )
         )
         return producer_id

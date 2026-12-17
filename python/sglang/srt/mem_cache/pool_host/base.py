@@ -24,6 +24,14 @@ from sglang.srt.mem_cache.pool_host.common import (
     hip_host_memory_is_gtt,
 )
 from sglang.srt.mem_cache.pool_host.page_unified import PageUnifiedLayout
+from sglang.srt.mem_cache.pool_host.shared_host_kv import (
+    OP_ALLOC,
+    OP_CLEAR,
+    OP_FREE,
+    SharedHostKVTensorAllocator,
+    fold_alloc_digest,
+    host_pool_log_size,
+)
 from sglang.srt.mem_cache.storage.mmap.mmap_allocator import (
     HUGEPAGE_MODE_OFF,
     HUGEPAGE_MODE_PREFER,
@@ -307,6 +315,12 @@ def host_memory_preflight(
     aggregate stack-level checks whose constituent pools bill themselves at
     construction.
     """
+    if isinstance(allocator, SharedHostKVTensorAllocator):
+        # One buffer for the whole TP group (SGLANG_HICACHE_SHARED_HOST_KV):
+        # every rank reports nothing here and TP rank 0 charges the whole
+        # buffer once inside the rendezvous (shared_host_kv.owner_budget_check).
+        return HostMemoryPreflight(0, 0)
+
     available = _host_memory_budget.get()
     if available is not None:
         plain_rem, pool_rem = available
@@ -427,6 +441,9 @@ class HostKVCache(abc.ABC):
     dcp_size = 1
     dcp_rank = 0
     shared_allocation_domain = None
+    # Running digest of this allocator's alloc/free results, folded only once
+    # enable_alloc_digest() ran (SGLANG_HICACHE_SHARED_HOST_KV); None = off.
+    alloc_digest: Optional[int] = None
     stores_page_envelope = False
     # Names this pool's page byte format in storage keys when it has one of its
     # own, so pages persisted in another format miss instead of loading.
@@ -526,25 +543,28 @@ class HostKVCache(abc.ABC):
                 f"size of the hierarchical cache."
             )
         else:
+            log_bytes, shared_note = host_pool_log_size(self, allocation_bytes)
             draft_layer_num = self.layer_num - self.target_layer_num
             if draft_layer_num > 0:
                 logger.info(
                     "Allocating %s hierarchical KV host pool: %d tokens, "
-                    "%.2f GB host memory, packed MTP KV layers: "
+                    "%.2f GB host memory%s, packed MTP KV layers: "
                     "target_layers=%d, draft_layers=%d, total_layers=%d.",
                     self.pool_label,
                     self.size,
-                    allocation_bytes / 1e9,
+                    log_bytes / 1e9,
+                    shared_note,
                     self.target_layer_num,
                     draft_layer_num,
                     self.layer_num,
                 )
             else:
                 logger.info(
-                    "Allocating %s hierarchical KV host pool: %d tokens, %.2f GB host memory.",
+                    "Allocating %s hierarchical KV host pool: %d tokens, %.2f GB host memory%s.",
                     self.pool_label,
                     self.size,
-                    allocation_bytes / 1e9,
+                    log_bytes / 1e9,
+                    shared_note,
                 )
 
         self.kv_buffer = self.init_kv_buffer()
@@ -823,8 +843,18 @@ class HostKVCache(abc.ABC):
         )
         return False
 
+    def enable_alloc_digest(self) -> None:
+        """Fold every later alloc/free result into ``alloc_digest``."""
+        with self.lock:
+            self.alloc_digest = 0
+
+    def _fold_alloc_digest(self, op: int, indices: Optional[torch.Tensor]) -> None:
+        self.alloc_digest = fold_alloc_digest(self.alloc_digest, op, indices)
+
     @synchronized
     def clear(self):
+        if self.alloc_digest is not None:
+            self._fold_alloc_digest(OP_CLEAR, None)
         self.free_slots = torch.arange(self.logical_size, dtype=torch.int64)
         # Keep freed chunks aside and consume them lazily from alloc() to avoid
         # concatenating a large free-list on every host-pool free.
@@ -892,6 +922,8 @@ class HostKVCache(abc.ABC):
             f"{select_index[self.slot_used[select_index]].tolist()}."
         )
         self.slot_used[select_index] = True
+        if self.alloc_digest is not None:
+            self._fold_alloc_digest(OP_ALLOC, select_index)
 
         return select_index
 
@@ -906,6 +938,8 @@ class HostKVCache(abc.ABC):
             f"{indices_cpu[~self.slot_used[indices_cpu]].tolist()}."
         )
         self.slot_used[indices_cpu] = False
+        if self.alloc_digest is not None:
+            self._fold_alloc_digest(OP_FREE, indices_cpu)
         self.release_slots.append(indices_cpu)
         self.num_release_slots += len(indices_cpu)
         return len(indices)

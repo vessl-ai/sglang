@@ -19,6 +19,9 @@ from sglang.srt.mem_cache.hybrid_cache.hybrid_cache_controller import (
     HybridCacheController,
 )
 from sglang.srt.mem_cache.kv.plan import TREE_WINDOW
+from sglang.srt.mem_cache.pool_host.shared_host_kv import (
+    shared_host_kv_write_policy_problem,
+)
 from sglang.srt.observability.metrics_collector import (
     STAT_LOGGER_ROLE_STORAGE,
     StorageMetricsCollector,
@@ -72,6 +75,13 @@ class StorageAttachment:
         )
         if invalid is not None:
             return False, invalid
+        # Both the new-backend and the same-backend (policy update) paths
+        # below change the write policy; start-up allows only write_through.
+        policy_problem = shared_host_kv_write_policy_problem(
+            cache.cache_controller, hicache_write_policy
+        )
+        if policy_problem is not None:
+            return False, policy_problem
         if (
             hicache_write_policy == "write_back"
             and cache.host_memory_mode == "buffer_only"

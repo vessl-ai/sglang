@@ -131,6 +131,12 @@ def _get_allocator_class_from_storage(
         return UMBPHostTensorAllocator
     if allocator_type == "shm":
         return ShmHostTensorAllocator
+    if allocator_type == "shared_host_kv":
+        from sglang.srt.mem_cache.pool_host.shared_host_kv import (
+            SharedHostKVTensorAllocator,
+        )
+
+        return SharedHostKVTensorAllocator
     if allocator_type == "tensorcast":
         from sglang.srt.mem_cache.storage.tensorcast_store.host_allocator import (
             tensorcast_host_allocator_class_from_runtime,

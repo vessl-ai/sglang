@@ -52,6 +52,13 @@ from sglang.srt.mem_cache.pool_host.page_interleave import (
 )
 from sglang.srt.mem_cache.pool_host.page_unified import resolve_kv_host_geometry
 from sglang.srt.mem_cache.pool_host.qsa import QSAIndexerPoolHost
+from sglang.srt.mem_cache.pool_host.shared_host_kv import (
+    SHARED_HOST_KV_ALLOCATOR,
+    attach_shared_host_kv,
+    check_shared_host_kv_pool,
+    is_shared_host_pool,
+    shared_host_kv_enabled,
+)
 from sglang.srt.mem_cache.pool_host.unified import UnifiedPageEnvelopeHostPool
 from sglang.srt.mem_cache.unified_cache.component_type import (
     ComponentType,
@@ -152,9 +159,16 @@ def build_kv_host_pool(
     host_size: Optional[float] = None,
     mtp_draft_device_pools: tuple[Any, ...] = (),
     pool_label: str = "kv",
+    shared_host_kv: bool = False,
 ):
     host_input = kv_pool.get_device_pool_infos()[0].buffer_info
     use_mla = isinstance(host_input, MLABufferInfo)
+    allocator_type = _get_allocator_type()
+    if shared_host_kv:
+        check_shared_host_kv_pool(
+            kv_pool=kv_pool, use_mla=use_mla, allocator_type=allocator_type
+        )
+        allocator_type = SHARED_HOST_KV_ALLOCATOR
     if use_mla:
         kv_host_pool_cls, mha_kwargs = MLATokenToKVPoolHost, {}
         # An fp8 DSA store is wider than kv_lora_rank + qk_rope_head_dim. NPU bf16
@@ -213,7 +227,7 @@ def build_kv_host_pool(
         get_memory().hicache_size if host_size is None else host_size,
         page_size,
         get_memory().hicache_mem_layout,
-        allocator_type=_get_allocator_type(),
+        allocator_type=allocator_type,
         pool_label=pool_label,
         **kwargs,
     )
@@ -1291,6 +1305,7 @@ def build_hybrid_mamba_stack(
         page_size=params.page_size,
         host_size=kv_host_size,
         mtp_draft_device_pools=config.packed_draft_device_pools,
+        shared_host_kv=shared_host_kv_enabled(),
     )
     entries = _build_pool_entries(config=config, root_host_pool=kv_host_pool) + [
         _mamba_entry(
@@ -1643,6 +1658,7 @@ def build_host_pool_group(*, config: HostPoolGroupConfig) -> HostPoolGroup:
         kv_pool=config.root,
         page_size=config.transfer_page_size,
         mtp_draft_device_pools=config.packed_draft_device_pools,
+        shared_host_kv=shared_host_kv_enabled(),
     )
     return HostPoolGroup(
         _build_pool_entries(config=config, root_host_pool=root_host_pool)
@@ -1652,7 +1668,13 @@ def build_host_pool_group(*, config: HostPoolGroupConfig) -> HostPoolGroup:
 def _build_sidecar_host_pool(
     *, config: HostPoolConfig, root: Any, root_host_pool: Any
 ) -> DSAIndexerPoolHost | QSAIndexerPoolHost:
+    shared_root = is_shared_host_pool(root_host_pool)
     if config.buffer_info.key_layout is IndexKeyLayout.KEY_ROWS:
+        if shared_root:
+            raise ValueError(
+                "SGLANG_HICACHE_SHARED_HOST_KV=1 does not support the QSA "
+                "(KEY_ROWS) index-key host pool."
+            )
         return _build_qsa_indexer_host_pool(
             config=config, root_host_pool=root_host_pool
         )
@@ -1678,7 +1700,11 @@ def _build_sidecar_host_pool(
         # One L3 key covers the anchor's widened page either way: a sharded
         # mirror spends one page per rank, a replicated one spends dcp_size.
         storage_pages_per_key=(1 if dsa_shards_index_k() else root_host_pool.dcp_size),
-        allocator_type=_get_allocator_type(),
+        # The replicated index-K shares the KV pool's host slots, so it shares
+        # its buffer mode too.
+        allocator_type=(
+            SHARED_HOST_KV_ALLOCATOR if shared_root else _get_allocator_type()
+        ),
     )
     host.start_layer, host.end_layer = root.start_layer, root.end_layer
     return host
@@ -2609,6 +2635,9 @@ def _apply_stack_result(
 ) -> None:
     cache.host_pool_group = result.host_pool_group
     cache.cache_controller = result.cache_controller
+    if shared_host_kv_enabled():
+        # Collective over the TP group; every rank reaches it at this point.
+        attach_shared_host_kv(result.host_pool_group, result.cache_controller)
 
     for ct, host_pool in result.component_host_pools.items():
         if ct in _COMPONENT_HOST_ATTR:
