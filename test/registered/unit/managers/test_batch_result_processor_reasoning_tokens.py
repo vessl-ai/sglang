@@ -9,7 +9,7 @@ numbers share one basis.
 import unittest
 from types import SimpleNamespace
 
-from sglang.srt.managers.schedule_batch import Req
+from sglang.srt.managers.req import Req
 from sglang.srt.managers.scheduler_components.batch_result_processor import (
     SchedulerBatchResultProcessor,
 )
@@ -25,9 +25,10 @@ THINK_END_IDS = [7, 8]
 def _make_processor() -> SchedulerBatchResultProcessor:
     return SchedulerBatchResultProcessor(
         is_generation=True,
-        disaggregation_mode=None,
         model_config=SimpleNamespace(
-            think_end_ids=THINK_END_IDS, self_opened_think_start_ids=None
+            think_end_ids=THINK_END_IDS,
+            self_opened_think_start_ids=None,
+            think_end_lookahead_id=None,
         ),
         token_to_kv_pool_allocator=None,
         tree_cache=None,

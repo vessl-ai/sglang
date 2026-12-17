@@ -589,6 +589,10 @@ def _then_attn_cp_gather(
     hidden_states, residual = gather(
         hidden_states, residual, forward_batch, norm, update=update, cache=cache, **call
     )
+    from sglang.srt.models.deepseek_common import hc_cp_moe_fp8
+
+    if hc_cp_moe_fp8.skips_cp_gather():
+        return hidden_states, residual
     return attn_cp_interleave_gather(hidden_states), residual
 
 

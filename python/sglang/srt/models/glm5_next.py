@@ -13,6 +13,7 @@ from sglang.kernels.ops.attention.fla.fused_norm_gate import FusedRMSNormGated
 from sglang.kernels.ops.layernorm.mhc import hc_contract
 from sglang.kernels.ops.layernorm.mhc import hc_post as _hc_post_fn
 from sglang.kernels.ops.layernorm.mhc import hc_pre as _hc_pre_fn
+from sglang.srt.batch_invariant_ops import is_batch_invariant_mode_enabled
 from sglang.srt.batch_overlap.two_batch_overlap import (
     model_forward_stages,
 )
@@ -24,6 +25,7 @@ from sglang.srt.eplb.expert_distribution import (
     get_global_expert_distribution_recorder,
 )
 from sglang.srt.eplb.expert_location import ModelConfigForExpertLocation
+from sglang.srt.layers import layernorm_sp
 from sglang.srt.layers.attention import vision_utils
 from sglang.srt.layers.attention.vision import VisionAttention
 from sglang.srt.layers.aux_hidden_states import AuxHiddenStateList
@@ -31,8 +33,10 @@ from sglang.srt.layers.conv import Conv2dLayer
 from sglang.srt.layers.dp_attention import is_dp_attention_enabled
 from sglang.srt.layers.layer_boundary import (
     PLAIN_RESIDUAL_OPS,
+    AttentionInputs,
     MHCState,
     SumGroup,
+    TokenAxis,
     append_stages,
     declare_attn,
     declare_ffn,
@@ -52,11 +56,13 @@ from sglang.srt.layers.linear import (
     RowParallelLinear,
 )
 from sglang.srt.layers.logits_processor import LogitsProcessor
+from sglang.srt.layers.moe import post_experts_output_is_complete
 from sglang.srt.layers.moe.fused_moe_triton.layer import FusedMoE
 from sglang.srt.layers.moe.utils import (
     get_moe_a2a_backend,
     get_moe_runner_backend,
     get_num_fused_shared_experts,
+    is_moe_input_scattered_across_dp_ranks,
 )
 from sglang.srt.layers.quantization.base_config import QuantizationConfig
 from sglang.srt.layers.quantization.fp8 import Fp8LinearMethod
@@ -71,6 +77,7 @@ from sglang.srt.layers.vocab_parallel_embedding import (
     VocabParallelEmbedding,
     get_embedding_tp_kwargs,
 )
+from sglang.srt.lora.utils import get_default_hidden_dim
 from sglang.srt.managers.mm_utils import (
     general_mm_embed_routine,
     pad_mm_tokens,
@@ -120,6 +127,7 @@ from sglang.srt.multimodal.mm_utils import (
     run_dp_sharded_mrope_vision_model,
 )
 from sglang.srt.runtime_context import (
+    get_forward,
     get_lora,
     get_mm,
     get_parallel,
@@ -584,6 +592,17 @@ class Glm5NextLinearAttention(nn.Module):
             reduce_results=reduce_results,
             parallel_group=head_parallel_group,
         )
+        from sglang.srt.models import glm5_kda_cp_comm
+
+        if glm5_kda_cp_comm.ENABLED:
+            # Every head's o_proj, filled from the shards at load (CP transport).
+            self.o_proj_full = ReplicatedLinear(
+                projection_size,
+                self.hidden_size,
+                bias=False,
+                quant_config=None,
+                prefix=f"{prefix}.o_proj_full",
+            )
 
         conv_weights = self.qkv_conv1d.weight.squeeze(1)
         bias = self.qkv_conv1d.bias
@@ -663,7 +682,10 @@ class Glm5NextLinearAttention(nn.Module):
     def quantize_projections_to_fp8(self, fp8_method: Fp8LinearMethod) -> None:
         # Must run before the loader's process_weights_after_loading pass,
         # which prepares these weights for the FP8 GEMM backend.
-        for proj in (self.qkv_proj, self.o_proj):
+        projs = [self.qkv_proj, self.o_proj]
+        if hasattr(self, "o_proj_full"):
+            projs.append(self.o_proj_full)
+        for proj in projs:
             weight, scale = per_block_cast_to_fp8(proj.weight.data)
             proj.weight = nn.Parameter(weight, requires_grad=False)
             proj.weight_scale_inv = nn.Parameter(scale, requires_grad=False)
@@ -722,11 +744,28 @@ class Glm5NextLinearAttention(nn.Module):
             cp_interleave_to_sequence_order,
             cp_sequence_to_interleave_order,
         )
+        from sglang.srt.models import glm5_kda_cp_comm
 
-        gathered_rows = hidden_states.shape[0]
-        hidden_states = cp_interleave_to_sequence_order(hidden_states, forward_batch)
+        cp_comm = kwargs.get("kda_cp_comm", False)
+        checked = False
+        if cp_comm:
+            # hidden_states are this rank's rows; the transport gathers them.
+            new_input = glm5_kda_cp_comm.gather_input(
+                self, hidden_states, forward_batch
+            )
+            checked = glm5_kda_cp_comm.check_once(
+                self, hidden_states, forward_batch, new_input
+            )
+            mixed_qkv, beta, forget_gate, g_proj_states, gathered_rows = new_input
+        else:
+            gathered_rows = hidden_states.shape[0]
+            hidden_states = cp_interleave_to_sequence_order(
+                hidden_states, forward_batch
+            )
 
-        if self.do_fuse_qkvbfg:
+        if cp_comm:
+            pass
+        elif self.do_fuse_qkvbfg:
             mixed_qkv, beta, forget_gate, g_proj_states = self.forward_qkvbfg_fused(
                 hidden_states, forward_batch
             )
@@ -769,6 +808,11 @@ class Glm5NextLinearAttention(nn.Module):
         core_attn_out = cp_sequence_to_interleave_order(
             core_attn_out, forward_batch, gathered_rows
         )
+        if cp_comm:
+            out = glm5_kda_cp_comm.output(self, core_attn_out)
+            if checked:
+                glm5_kda_cp_comm.check_output(self, core_attn_out)
+            return out
         return self.o_proj(core_attn_out)[0]
 
 
@@ -990,7 +1034,12 @@ class Glm5NextDecoderLayer(nn.Module):
         # still launches separately, so this is two launches instead of three.
         assert self.config.mhc, "hc_ffn_post_pre is only valid when config.mhc=True"
         num_tokens, hidden_size = hidden_states.shape
-        if num_tokens > _MHC_FUSED_BOUNDARY_MAX_TOKENS:
+        # The fused boundary is used only up to a token count, so in batch-invariant
+        # mode a token's kernels would follow its batch size.
+        if (
+            num_tokens > _MHC_FUSED_BOUNDARY_MAX_TOKENS
+            or is_batch_invariant_mode_enabled()
+        ):
             return None
         hc_mult = self.config.hc_mult
         fused = apply_mhc_post_pre_boundary(
@@ -1053,29 +1102,72 @@ class Glm5NextDecoderLayer(nn.Module):
     ):
         hidden_states_orig = residual_access.buffer(hidden_states)
 
-        hidden_states = self.attn_boundary.prepare(
-            hidden_states, forward_batch, capture=capture_output
-        )
+        from sglang.srt.models import glm5_kda_cp_comm
+        from sglang.srt.models.deepseek_common import hc_cp_moe_fp8
 
-        hidden_states = self.self_attn(
-            positions=positions,
-            hidden_states=hidden_states,
-            forward_batch=forward_batch,
-            zero_allocator=zero_allocator,
-            input_on_attn_tp_slices=(self.attn_boundary.input_on_attn_tp_slices),
-            prev_topk_indices=prev_topk_indices,
-        )
-        if isinstance(hidden_states, tuple):
-            hidden_states, topk_indices = hidden_states
+        attn_kwargs = {}
+        if isinstance(
+            self.self_attn, Glm5NextLinearAttention
+        ) and glm5_kda_cp_comm.eligible(forward_batch):
+            # The KDA layer gathers its own input (see glm5_kda_cp_comm).
+            with hc_cp_moe_fp8.local_ffn_rows():
+                hidden_states = self.attn_boundary.prepare(
+                    hidden_states, forward_batch, capture=capture_output
+                )
+            attn_kwargs["kda_cp_comm"] = True
         else:
-            topk_indices = None
+            hidden_states = self.attn_boundary.prepare(
+                hidden_states, forward_batch, capture=capture_output
+            )
+        # LayerNorm SP keeps the residual and mHC on this rank's rows; attention
+        # and the FFN run on the gathered rows and hand back this rank's rows.
+        sp_active = get_forward().sp_active
+
+        if sp_active:
+            # SP needs attn_cp_size == 1 and the KDA CP comm needs CP, so
+            # attn_kwargs is empty here.
+            hidden_states, topk_indices = self._run_attn_sp(
+                positions=positions,
+                hidden_states=hidden_states,
+                forward_batch=forward_batch,
+                zero_allocator=zero_allocator,
+                prev_topk_indices=prev_topk_indices,
+            )
+        else:
+            hidden_states, topk_indices = self._run_attn(
+                positions=positions,
+                hidden_states=hidden_states,
+                forward_batch=forward_batch,
+                zero_allocator=zero_allocator,
+                input_on_attn_tp_slices=self.attn_boundary.input_on_attn_tp_slices,
+                prev_topk_indices=prev_topk_indices,
+                **attn_kwargs,
+            )
         get_attn_tp_context().clear_attn_inputs()
 
         hidden_states = self.attn_boundary.finish(hidden_states, forward_batch)
-        hidden_states = self.ffn_boundary.prepare(hidden_states, forward_batch)
+
+        if hc_cp_moe_fp8.eligible(self.mlp, forward_batch):
+            with hc_cp_moe_fp8.local_ffn_rows():
+                hidden_states = self.ffn_boundary.prepare(hidden_states, forward_batch)
+            hidden_states = hc_cp_moe_fp8.gather(self.mlp, hidden_states)
+        else:
+            hidden_states = self.ffn_boundary.prepare(hidden_states, forward_batch)
+        glm5_kda_cp_comm.check_consumed()
 
         if isinstance(self.mlp, Glm5NextMLP):
             gemm_output_zero_allocator = None
+
+        if sp_active:
+            hidden_states = layernorm_sp.run_replicated_token_rows(
+                hidden_states,
+                lambda full_rows: self.mlp(
+                    full_rows, forward_batch, gemm_output_zero_allocator
+                ),
+                output_is_tp_partial=self._sp_mlp_output_is_tp_partial(),
+                total_rows=positions.shape[-1],
+            )
+            return self.ffn_boundary.finish(hidden_states, forward_batch), topk_indices
 
         if (
             isinstance(self.mlp, Glm5NextMoE)
@@ -1095,14 +1187,63 @@ class Glm5NextDecoderLayer(nn.Module):
                 forward_batch,
                 gemm_output_zero_allocator,
             )
+        hc_cp_moe_fp8.check_consumed()
         hidden_states = self.ffn_boundary.finish(hidden_states, forward_batch)
 
         return (hidden_states, topk_indices)
 
+    def _run_attn(self, **kwargs):
+        output = self.self_attn(**kwargs)
+        if isinstance(output, tuple):
+            return output
+        return output, None
+
+    def _run_attn_sp(
+        self,
+        *,
+        positions,
+        hidden_states,
+        forward_batch,
+        zero_allocator,
+        prev_topk_indices,
+    ):
+        topk_indices = None
+
+        def attn_on_full_rows(full_rows):
+            nonlocal topk_indices
+            if not self.is_linear_attn:
+                # MLA reads its QKV latent from the boundary's cached input, which
+                # holds this rank's rows; point it at the gathered rows instead.
+                get_attn_tp_context().set_attn_inputs(
+                    AttentionInputs(
+                        full_rows, forward_batch, self.self_attn.prepare_qkv_latent
+                    )
+                )
+            output, topk_indices = self._run_attn(
+                positions=positions,
+                hidden_states=full_rows,
+                forward_batch=forward_batch,
+                zero_allocator=zero_allocator,
+                input_on_attn_tp_slices=False,
+                prev_topk_indices=prev_topk_indices,
+            )
+            return output
+
+        hidden_states = layernorm_sp.run_replicated_token_rows(
+            hidden_states,
+            attn_on_full_rows,
+            output_is_tp_partial=True,
+            total_rows=positions.shape[-1],
+        )
+        return hidden_states, topk_indices
+
+    def _sp_mlp_output_is_tp_partial(self) -> bool:
+        if isinstance(self.mlp, Glm5NextMoE):
+            return not post_experts_output_is_complete(is_tp_path=True)
+        return not is_dense_ffn_fully_dp()
+
 
 class Glm5NextModel(nn.Module):
-    fall_back_to_pt_during_load = False
-
     def __init__(
         self,
         config: Glm5NextTextConfig,
@@ -1195,18 +1336,18 @@ class Glm5NextModel(nn.Module):
             )
         self.layers_to_capture = []
         self.dflash_capture = False
-        if (
-            get_moe_a2a_backend().is_deepep()
-            or get_moe_a2a_backend().is_ascend_ops()
-            or get_moe_a2a_backend().is_mooncake()
-            or get_moe_a2a_backend().is_deepep_v2()
-        ):
-            self.enable_a2a_moe = True
-        else:
-            self.enable_a2a_moe = False
+        self.enable_a2a_moe = is_moe_input_scattered_across_dp_ranks()
 
     def get_input_embeddings(self) -> torch.Tensor:
         return self.embed_tokens
+
+    @staticmethod
+    def _captures_attn_tp_slices(layer, forward_batch) -> bool:
+        # The capture sees the previous FFN's output rows for this batch, which
+        # stay whole on an unpadded batch (--disable-attn-tp-gather).
+        plan = layer.attn_boundary.plan
+        edge = plan.edges[plan.variant_for(forward_batch)].incoming
+        return TokenAxis.ATTN_TP in edge.produced.layout.sharded
 
     def _prepare_aux_hidden_state(self, aux_hidden_state: torch.Tensor) -> torch.Tensor:
         if self.dflash_capture and self.config.mhc:
@@ -1279,7 +1420,13 @@ class Glm5NextModel(nn.Module):
                 def capture_output(aux_hidden_state, *, owned=False):
                     aux_hidden_state = self._prepare_aux_hidden_state(aux_hidden_state)
                     owned = owned or (self.dflash_capture and self.config.mhc)
-                    if self.enable_a2a_moe and i > self.first_k_dense_replace:
+                    if (
+                        self.enable_a2a_moe
+                        and i > self.first_k_dense_replace
+                        and self._captures_attn_tp_slices(
+                            layer=self.layers[i], forward_batch=forward_batch
+                        )
+                    ):
                         group = get_parallel().attn_tp_group
                         aux_hidden_state = group.all_gather(aux_hidden_state, dim=0)
                         owned = owned or group.world_size > 1
@@ -1351,18 +1498,15 @@ class Glm5NextForConditionalGeneration(nn.Module):
     }
     fall_back_to_pt_during_load = False
 
-    @classmethod
-    def register_modelslim_projection_aliases(
-        cls, quant_config: Optional[QuantizationConfig]
-    ) -> None:
-        if quant_config is None or quant_config.get_name() != "modelslim":
-            return
-        quant_config.update_packed_modules_mapping(
-            {
-                "f_a_proj": ["forget_gate.f_a_proj"],
-                "f_b_proj": ["forget_gate.f_b_proj"],
-            }
-        )
+    def get_hidden_dim(self, module_name: str, layer_idx: int):
+        if self.config.is_kda_layer(layer_idx):
+            linear = self.config.linear_attn_config
+            width = linear["num_heads"] * linear["head_dim"]
+            if module_name == "qkv_proj":
+                return self.config.hidden_size, 3 * width
+            if module_name == "o_proj":
+                return width, self.config.hidden_size
+        return get_default_hidden_dim(module_name, self.config, layer_idx)
 
     def __init__(
         self,
@@ -1371,6 +1515,7 @@ class Glm5NextForConditionalGeneration(nn.Module):
         prefix: str = "",
     ) -> None:
         super().__init__()
+        self.moe_a2a_backend = get_moe_a2a_backend()
         vision_utils.update_vit_attn_dummy_heads_config(config)
         self.mm_config = config
         text_config = config.text_config
@@ -1385,7 +1530,6 @@ class Glm5NextForConditionalGeneration(nn.Module):
         self.pp_group = get_parallel().pp_group
         self.config = text_config
         self.quant_config = quant_config
-        self.register_modelslim_projection_aliases(quant_config)
         self.use_dsa = is_deepseek_dsa(text_config)
         self.num_fused_shared_experts = 0
         self.model = None
@@ -1627,7 +1771,7 @@ class Glm5NextForConditionalGeneration(nn.Module):
         backend = get_moe_runner_backend()
         return (
             (backend.is_flashinfer_trtllm() or backend.is_flashinfer_trtllm_routed())
-            and get_moe_a2a_backend().is_none()
+            and self.moe_a2a_backend.is_none()
             and not is_dp_attention_enabled()
         )
 
@@ -2041,11 +2185,15 @@ class Glm5NextForConditionalGeneration(nn.Module):
                     weight_loader(param, loaded_weight)
 
         if not is_nextn and envs.SGLANG_GLM5_KDA_FP8_PROJ.get():
+            from sglang.srt.models import glm5_kda_cp_comm
+
             fp8_method = Fp8LinearMethod(self.quant_config)
             for layer in self.model.layers:
                 if not isinstance(layer, PPMissingLayer) and isinstance(
                     layer.self_attn, Glm5NextLinearAttention
                 ):
+                    if glm5_kda_cp_comm.ENABLED:
+                        glm5_kda_cp_comm.prepare_weights(layer.self_attn)
                     layer.self_attn.quantize_projections_to_fp8(fp8_method)
 
         # Weight-loading unit tests run this unbound on a stand-in with no decoder stack.
@@ -2083,18 +2231,6 @@ class Glm5NextForConditionalGeneration(nn.Module):
                 layer.self_attn, Glm5NextLinearAttention
             ):
                 layer.self_attn._prepare_fused_decode()
-
-    def load_kv_cache_scales(self, quantization_param_path: str) -> None:
-        if self.model is None:
-            raise AttributeError(
-                "load_kv_cache_scales() is not available in encoder-only mode"
-            )
-        if callable(getattr(self.model, "load_kv_cache_scales", None)):
-            self.model.load_kv_cache_scales(quantization_param_path)
-        else:
-            logger.warning(
-                f"{self.model.__class__} does not support loading scaling factors."
-            )
 
     def get_embed_and_head(self):
         if self.model is None or self.lm_head is None:

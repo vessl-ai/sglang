@@ -1,8 +1,7 @@
 from __future__ import annotations
 
 import logging
-import random
-from typing import List, Optional
+from typing import Optional
 
 import msgspec
 import torch
@@ -37,6 +36,7 @@ from sglang.kernels.ops.speculative.dspark.simulated_bonus import (
     simulated_bonus_sample_graph,
 )
 from sglang.kernels.ops.speculative.dspark.static_accept_tail import static_accept_tail
+from sglang.srt.configs.model_execution import draft_model_scope
 from sglang.srt.environ import envs
 from sglang.srt.layers.logits_processor import LogitsProcessorOutput
 from sglang.srt.managers.overlap_utils import (
@@ -44,14 +44,13 @@ from sglang.srt.managers.overlap_utils import (
     offer_future_relay_buffers,
 )
 from sglang.srt.managers.schedule_batch import ScheduleBatch
+from sglang.srt.mem_cache.kv.alloc.id_space import IdSpaceKind
 from sglang.srt.model_executor.forward_mode import CaptureHiddenMode, ForwardMode
-from sglang.srt.sampling import solar_open2_fsm as _fsm
+from sglang.srt.sampling.sampling_batch_info import SamplingFacts
+from sglang.srt.sampling.verify_accept import BlockAccept
 from sglang.srt.speculative.dflash_info import DFlashVerifyInput
 from sglang.srt.speculative.dflash_info_v2 import DFlashDraftInputV2
-from sglang.srt.speculative.dflash_utils import (
-    apply_dflash_verify_logits_adjustments,
-    build_speculative_verify_target_probs,
-)
+from sglang.srt.speculative.dflash_utils import build_speculative_verify_target_probs
 from sglang.srt.speculative.dspark_components.dspark_deferred_draft_kv import (
     DeferredDraftKVStore,
 )
@@ -59,10 +58,7 @@ from sglang.srt.speculative.dspark_components.dspark_draft import DraftBlockResu
 from sglang.srt.speculative.dspark_components.dspark_kv_inject import (
     TargetHiddenKvInjector,
 )
-from sglang.srt.speculative.dspark_components.dspark_planner import (
-    VerifyWindow,
-    apply_logits_adjustments_strided,
-)
+from sglang.srt.speculative.dspark_components.dspark_planner import VerifyWindow
 from sglang.srt.speculative.ragged_verify import RaggedVerifyLayout
 from sglang.srt.speculative.spec_tp_sync import SpecTpSync, SpecTpSyncSite
 from sglang.srt.speculative.spec_utils import (
@@ -90,21 +86,23 @@ def target_model_type(target_worker) -> Optional[str]:
     )
 
 
-def verify_logits_adjustments_are_noop(sampling_info) -> bool:
-    if sampling_info is None:
-        return True
-    if sampling_info.has_custom_logit_processor:
+def draft_folds_static_commit(
+    *, draft_model, kv_injector: Optional[TargetHiddenKvInjector]
+) -> bool:
+    """The draft opts in and its FULL slots are the target's, unremapped, so it
+    can store the verify commit at the target's cache locations."""
+    if kv_injector is None or not getattr(
+        draft_model, "folds_static_verify_commit", False
+    ):
         return False
-    if getattr(sampling_info, "acc_linear_penalties", None) is not None:
-        return False
-    penalizer = getattr(sampling_info, "penalizer_orchestrator", None)
-    if penalizer is not None and penalizer.is_required:
-        return False
-    if getattr(sampling_info, "grammar_mask", None) is not None:
-        return False
-    if getattr(sampling_info, "logit_bias", None) is not None:
-        return False
-    return True
+    target = kv_injector.model_runner.runner_ids.space(IdSpaceKind.FULL)
+    draft = kv_injector.draft_model_runner.runner_ids.space(IdSpaceKind.FULL)
+    return (
+        target is not None
+        and draft is not None
+        and draft.key == target.key
+        and target.write is None
+    )
 
 
 class TargetVerifyResult(msgspec.Struct, frozen=True):
@@ -150,7 +148,7 @@ class TargetVerifyExecutor:
         tp_sync: SpecTpSync,
         verify_epilogue=None,
         simulate_acc_len: float = 0.0,
-        simulated_correct_len: Optional[torch.Tensor] = None,
+        simulated_num_correct_drafts: Optional[torch.Tensor] = None,
         block_verification: bool = False,
         rejection_noise: Optional[RejectionNoise] = None,
     ) -> None:
@@ -168,12 +166,12 @@ class TargetVerifyExecutor:
         self._block_verification = block_verification
         # Block-wise rejection draws (blockwise_rejection.py); None keeps the classic kernel.
         self._rejection_noise = rejection_noise
-        self._simulated_correct_len = simulated_correct_len
+        self._simulated_num_correct_drafts = simulated_num_correct_drafts
         # SGLANG_SIMULATE_ACC_LEN: every TP rank draws the same correct length and
         # bonus seed from the server seed, whatever else reads the process RNG.
         self._simulated_acc_len_rng = (
             simulated_acc_len_generator(target_worker.random_seed)
-            if simulated_correct_len is not None
+            if simulated_num_correct_drafts is not None
             else None
         )
         self._simulated_bonus_seed: Optional[int] = None
@@ -192,7 +190,7 @@ class TargetVerifyExecutor:
         prefix_lens: torch.Tensor,
         draft_tokens: torch.Tensor,
         simulate_bonus_sampling_info=None,
-    ) -> AcceptOuts:
+    ) -> BlockAccept:
         """Produce the per-request accept outcome after target verify.
 
         Folded path: the accept/finalize/out-token kernels already ran inside
@@ -215,15 +213,15 @@ class TargetVerifyExecutor:
             block_verification=self._block_verification,
             rejection_noise=self._rejection_noise,
         )
-        greedy_bonus = simulate_bonus_sampling_info is None and (
-            sampling_info is None or sampling_info.is_all_greedy
+        greedy_bonus = (
+            simulate_bonus_sampling_info is None and sampling_info.facts.all_greedy
         )
         sync_site = (
             SpecTpSyncSite.DSPARK_ACCEPT_GREEDY
             if greedy_bonus
             else SpecTpSyncSite.DSPARK_ACCEPT_SAMPLE
         )
-        return build_accept_outs(
+        return build_block_accept(
             correct_len=correct_len,
             bonus=bonus,
             cap_trim_lens=cap_trim_lens,
@@ -233,7 +231,7 @@ class TargetVerifyExecutor:
             verify_num_draft_tokens=self.verify_num_draft_tokens,
             tp_sync=self._tp_sync,
             sync_site=sync_site,
-            simulated_correct_len=self._simulated_correct_len,
+            simulated_num_correct_drafts=self._simulated_num_correct_drafts,
             target_logits=target_logits,
             simulate_bonus_sampling_info=simulate_bonus_sampling_info,
             simulated_bonus_seed=self._simulated_bonus_seed,
@@ -242,13 +240,13 @@ class TargetVerifyExecutor:
     def begin_simulated_step(self) -> None:
         """Draw this step's SGLANG_SIMULATE_ACC_LEN correct length and bonus seed,
         before the target verify, so the folded accept in the graph applies them too."""
-        if self._simulated_correct_len is None:
+        if self._simulated_num_correct_drafts is None:
             return
         rng = self._simulated_acc_len_rng
         simulated_acc_len = sample_simulated_acc_len(
             self._simulate_acc_len, SIMULATE_ACC_METHOD, self.gamma + 1, generator=rng
         )
-        self._simulated_correct_len.fill_(simulated_acc_len - 1)
+        self._simulated_num_correct_drafts.fill_(simulated_acc_len - 1)
         self._simulated_bonus_seed = int(torch.randint(0, 2**31, (1,), generator=rng))
         if self.verify_epilogue is not None:
             self.verify_epilogue.sim_seed_buf.fill_(self._simulated_bonus_seed)
@@ -297,11 +295,12 @@ class TargetVerifyExecutor:
         verify_forward_batch, _ = verify_input.prepare_for_verify(
             batch, self.target_worker
         )
+        if not _is_npu:
+            verify_forward_batch.mark_forward_metadata_ready()
         self.target_worker.forward_batch_generation(
             batch=None,
             forward_batch=verify_forward_batch,
             is_verify=True,
-            skip_attn_backend_init=True if not _is_npu else None,
         )
 
     def run_non_compact(
@@ -311,7 +310,6 @@ class TargetVerifyExecutor:
         draft_input: DFlashDraftInputV2,
         verify_ids_2d: torch.Tensor,
         verify_window: VerifyWindow,
-        sampling_info,
     ) -> TargetVerifyResult:
         verify_w = self.verify_num_draft_tokens
         positions_2d = verify_window.positions_2d
@@ -342,21 +340,12 @@ class TargetVerifyExecutor:
                 batch.seq_lens_cpu = draft_input.nxt_kv_lens_cpu
                 batch.seq_lens_sum = int(draft_input.nxt_kv_lens_sum)
 
-        result = self._forward_prepared_verify(
+        return self._forward_prepared_verify(
             batch=batch,
             verify_input=verify_input,
             seq_lens_cpu_backup=seq_lens_cpu_backup,
             seq_lens_sum_backup=seq_lens_sum_backup,
         )
-
-        if sampling_info is not None:
-            apply_dflash_verify_logits_adjustments(
-                next_token_logits=result.logits_output.next_token_logits,
-                sampling_info=sampling_info,
-                draft_token_num=verify_w,
-            )
-
-        return result
 
     def _forward_prepared_verify(
         self,
@@ -376,11 +365,12 @@ class TargetVerifyExecutor:
         batch.seq_lens_cpu = seq_lens_cpu_backup
         batch.seq_lens_sum = seq_lens_sum_backup
 
+        if not _is_npu:
+            verify_forward_batch.mark_forward_metadata_ready()
         target_out = self.target_worker.forward_batch_generation(
             batch=None,
             forward_batch=verify_forward_batch,
             is_verify=True,
-            skip_attn_backend_init=True if not _is_npu else None,
         )
         return TargetVerifyResult(
             logits_output=target_out.logits_output,
@@ -441,7 +431,6 @@ class TargetVerifyExecutor:
         batch: ScheduleBatch,
         layout: RaggedVerifyLayout,
         ragged_window: RaggedVerifyWindow,
-        sampling_info,
         iteration_ids,
     ) -> TargetVerifyResult:
         verify_input = DFlashVerifyInput(
@@ -486,7 +475,6 @@ class TargetVerifyExecutor:
         draft_tokens: torch.Tensor,
         bs: int,
         device: str,
-        sampling_info,
         verify_window: VerifyWindow,
         inject_gate: bool = False,
     ) -> tuple[TargetVerifyResult, torch.Tensor]:
@@ -494,12 +482,11 @@ class TargetVerifyExecutor:
         full_block = layout.is_full_block(stride)
         if full_block:
             # Nothing to pack: the verify rows are the verify window.
+            verify_ids_2d = torch.cat((draft_block_ids[:, :1], draft_tokens), dim=1)
             ragged_window = RaggedVerifyWindow(
                 positions=verify_window.positions_2d.reshape(-1),
                 verify_cache_loc=verify_window.verify_cache_loc,
-                verify_ids=torch.cat((draft_block_ids[:, :1], draft_tokens), dim=1)
-                .reshape(-1)
-                .to(torch.int64),
+                verify_ids=verify_ids_2d.reshape(-1).to(torch.int64),
                 window_index=None,
             )
         else:
@@ -519,7 +506,6 @@ class TargetVerifyExecutor:
             batch=batch,
             layout=layout,
             ragged_window=ragged_window,
-            sampling_info=sampling_info,
             iteration_ids=verify_window.iteration_ids,
         )
         logits_output = target_verify.logits_output
@@ -556,11 +542,6 @@ class TargetVerifyExecutor:
                     fill_value=0.0,
                     verify_num_draft_tokens=stride,
                 )
-        apply_logits_adjustments_strided(
-            next_token_logits=strided_logits,
-            sampling_info=sampling_info,
-            verify_num_draft_tokens=stride,
-        )
         logits_output.next_token_logits = strided_logits
         logits_output.hidden_states = hidden_strided
         return target_verify, hidden_strided
@@ -585,15 +566,6 @@ class CommitInjectCtx(msgspec.Struct):
     resolve_engram_hasher: Optional[object] = None
 
 
-class AcceptOuts(msgspec.Struct):
-    correct_len: torch.Tensor
-    bonus: torch.Tensor
-    cap_trim_lens: torch.Tensor
-    commit_lens: torch.Tensor
-    new_seq_lens: torch.Tensor
-    out_tokens: torch.Tensor
-
-
 class StaticVerifyIO(msgspec.Struct, frozen=True):
     """A static verify graph's input and output tensors for one captured batch size."""
 
@@ -606,112 +578,6 @@ class StaticVerifyIO(msgspec.Struct, frozen=True):
     positions: torch.Tensor
 
 
-def _fsm_forbidden_ids() -> List[int]:
-    """The reasoning forbidden set, resolved once at epilogue construction.
-
-    Returns a one-element placeholder when the FSM is off, so the mask kernels
-    still have a static index to write through and the captured graph is the
-    same shape either way. That placeholder is only ever paired with an
-    all-False row buffer -- ``folded_mask_flags`` returns None
-    while the FSM is inactive, which disarms every row -- so it writes nothing.
-    """
-    # A misconfigured SOLAR_FSM_TOKENIZER_DIR raises out of is_active() on
-    # purpose, and it must keep raising here: swallowing it would leave the
-    # placeholder in place for the process's life and mask token id 0 instead
-    # of the EOS ids, which is an unmasked row that looks masked.
-    if _fsm.is_active() and _fsm.CFG.reasoning_forbidden:
-        return list(_fsm.CFG.reasoning_forbidden)
-    return [0]
-
-
-def _fsm_content_forbidden_ids() -> List[int]:
-    """The sentinels a content row may not emit, minus the tool-call internals.
-
-    Same placeholder contract as :func:`_fsm_forbidden_ids`. One subtraction
-    from ``CFG.content_done_forbidden``, because this buffer is armed per
-    request off committed state and then applied to every chain row:
-
-    the tool-call internals (``<|tool_arg:start|>``, ``<|tool_arg:value|>``,
-      ``<|tool_arg:end|>``, ``<|tool_call:end|>``). A chain may legally open a
-      tool call -- ``<|tool_call:start|>`` is allowed in CONTENT -- and the
-      rows after it are in tool states, which need exactly those sentinels.
-      Masking them there would not reject the row, it would commit a different
-      token and hand back a malformed call. Committed tool states go eager
-      (``_content_needs_eager``), so the eager plan covers them properly.
-    Nothing else is dropped -- what remains (``<|think:start|>``, ``<|think:end|>``,
-      ``<|im:start|>``, ``<|im:content|>``, ``<|tool_response:*|>``) is illegal
-      in CONTENT and in every state one chain can reach from it.
-
-    Only the tools-available variant is carried here. A request that offers
-    no tools is masked by :func:`_fsm_content_notools_forbidden_ids` on top of
-    this, which carries its whole set rather than a difference against it.
-    """
-    if not (_fsm.is_active() and _fsm.CFG.content_done_forbidden):
-        return [0]
-    tool_internals = {
-        tid
-        for tid in (
-            _fsm.CFG.tool_arg_start,
-            _fsm.CFG.tool_arg_value,
-            _fsm.CFG.tool_arg_end,
-            _fsm.CFG.tool_call_end,
-        )
-        if tid is not None
-    }
-    ids = [i for i in _fsm.CFG.content_done_forbidden if i not in tool_internals]
-    if ids:
-        return ids
-    # The sibling above keeps a misconfiguration raising for exactly this
-    # reason, and this is the same failure with a worse tail: the buffer is
-    # captured into the verify graph, so a process that starts here serves
-    # armed rows masking token id 0 -- and no sentinel -- for its whole life.
-    # The flags never consult this set, so nothing downstream can notice.
-    # A boot that fails is visible and revertible; this is neither.
-    #
-    # The tokenizer path cannot produce it: CONTENT allows only
-    # <|tool_call:start|> and <|im:end|>, so the required think ids stay in the
-    # set and the tool-internals subtraction cannot empty it. ``configure_ids``
-    # itself takes an arbitrary id map, which can.
-    raise RuntimeError(
-        "SOLAR_FSM: the CONTENT forbidden set is nothing but the tool "
-        f"internals this buffer subtracts ({list(_fsm.CFG.content_done_forbidden)}); "
-        "every armed row would mask token id 0 and no sentinel"
-    )
-
-
-def _fsm_content_notools_forbidden_ids() -> List[int]:
-    """The whole CONTENT forbidden set for a request that offers no tools.
-
-    Not the difference against :func:`_fsm_content_forbidden_ids` -- the whole
-    set, applied on top of it (it also holds ``<|tool_call:start|>``, which the
-    shared buffer never carries), because the subtraction that shape the
-    shared buffer both lose their justification here:
-
-    the tool-call internals are dropped there because a chain may legally
-      open a tool call and the rows after it need them. No tools makes
-      ``<|tool_call:start|>`` illegal in every state, so no such chain exists
-      and there is no legal call for masking them to break.
-    Carrying the full set needs no coordination with what the shared buffer
-    holds, which is the point: a difference-set buffer would silently
-    under-mask the moment ``configure_ids`` made the two tables differ by
-    anything new.
-
-    The placeholder goes back only with the FSM off, where the flags return
-    None and disarm every row. An active FSM with an empty set is the same
-    failure the sibling above refuses to boot on, for the same reason, so it
-    refuses here too.
-    """
-    if not _fsm.is_active():
-        return [0]
-    ids = _fsm.CFG.content_done_forbidden_notools
-    if not ids:
-        raise RuntimeError(
-            "SOLAR_FSM: the no-tools CONTENT forbidden set is empty; every "
-            "armed row would mask token id 0 and no sentinel"
-        )
-    return list(ids)
-
-
 class DsparkVerifyEpilogue:
     def __init__(
         self,
@@ -721,7 +587,7 @@ class DsparkVerifyEpilogue:
         device,
         tp_sync: SpecTpSync,
         commit_ctx: Optional[CommitInjectCtx] = None,
-        simulated_correct_len: Optional[torch.Tensor] = None,
+        simulated_num_correct_drafts: Optional[torch.Tensor] = None,
         simulate_fold: bool = False,
         fused_accept_tail: bool = False,
         accept_tail_min_bs: int = 1,
@@ -738,9 +604,11 @@ class DsparkVerifyEpilogue:
         # stage its stores; the next draft forward runs them.
         self.deferred_draft_kv = deferred_draft_kv
         # SGLANG_SIMULATE_ACC_LEN with a sampled bonus inside the graph too: the bonus
-        # is drawn at the simulated correct_len from these buffers, which
+        # is drawn at the simulated num_correct_drafts from these buffers, which
         # begin_sim_bonus writes before replay (<= 0 temperature: argmax).
-        self.simulate_fold = bool(simulate_fold) and simulated_correct_len is not None
+        self.simulate_fold = (
+            bool(simulate_fold) and simulated_num_correct_drafts is not None
+        )
         self.sim_temperatures_buf = torch.zeros(
             (self.max_bs,), dtype=torch.float32, device=device
         )
@@ -749,6 +617,8 @@ class DsparkVerifyEpilogue:
         self.stride = int(verify_num_draft_tokens)
         self.gamma = self.stride - 1
         self.commit_ctx = commit_ctx
+        self._draft_folds_static_commit_cache: Optional[bool] = None
+        self._folds_static_commit_cache: Optional[bool] = None
         self._tp_sync = tp_sync
         self.inject_gate_buf = torch.zeros((1,), dtype=torch.int32, device=device)
         self.verify_lens_buf = torch.zeros(
@@ -757,14 +627,14 @@ class DsparkVerifyEpilogue:
         self.draft_tokens_buf = torch.zeros(
             (self.max_bs * self.gamma,), dtype=torch.int64, device=device
         )
-        self.correct_len_buf = torch.zeros(
+        self.num_correct_drafts_buf = torch.zeros(
             (self.max_bs,), dtype=torch.int64, device=device
         )
         self.bonus_buf = torch.zeros((self.max_bs,), dtype=torch.int64, device=device)
         self.cap_trim_lens_buf = torch.zeros(
             (self.max_bs,), dtype=torch.int32, device=device
         )
-        self.commit_lens_buf = torch.zeros(
+        self.accept_lens_buf = torch.zeros(
             (self.max_bs,), dtype=torch.int32, device=device
         )
         self.new_seq_lens_buf = torch.zeros(
@@ -792,53 +662,9 @@ class DsparkVerifyEpilogue:
             else None
         )
         # SGLANG_SIMULATE_ACC_LEN: the step's correct length, filled per step.
-        self.simulated_correct_len = simulated_correct_len
+        self.simulated_num_correct_drafts = simulated_num_correct_drafts
         self.strided_logits: Optional[torch.Tensor] = None
         self.strided_hidden: Optional[torch.Tensor] = None
-        # --- solar-open2 FSM in-graph reasoning mask ---
-        # The reasoning mask is the common case and would cost the folded path
-        # for most of a generation if it forced the eager one, so it lands
-        # inside the graph instead.
-        #
-        # Scope, precisely: these kernels are captured into the verify graph
-        # (the epilogue runs from capture_tail_hooks), so they execute on every
-        # replay of it and on nothing else. On a replayed step that covers both
-        # accept paths: run_compact adopts strided_logits as next_token_logits
-        # exactly when the graph ran, and the static epilogue masks the target
-        # logits in place. A step that does not replay -- no epilogue, a
-        # non-compact step outside static mode, or can_run_cuda_graph false --
-        # never runs them, and dspark_worker_v2 falls back to plan_verify on
-        # the eager path for that case.
-        # Both buffers are allocated here, before graph capture, and both are
-        # unconditional: _apply_fsm_mask has to emit its kernels into the
-        # captured graph whether or not the FSM is on, because a graph is
-        # captured once and replayed for every later step. An off step is an
-        # all-False row buffer, which writes each selected logit back
-        # unchanged -- the kernels run and the values do not move.
-        self.fsm_row_buf = torch.zeros(
-            (self.max_bs * self.stride,), dtype=torch.bool, device=device
-        )
-        self.fsm_forbid_buf = torch.tensor(
-            _fsm_forbidden_ids(), dtype=torch.long, device=device
-        )
-        # The CONTENT half, armed for the rows plan_gate leaves on this path.
-        self.fsm_content_row_buf = torch.zeros(
-            (self.max_bs * self.stride,), dtype=torch.bool, device=device
-        )
-        self.fsm_content_forbid_buf = torch.tensor(
-            _fsm_content_forbidden_ids(), dtype=torch.long, device=device
-        )
-        # The no-tools set, layered over the CONTENT half for the subset of
-        # those rows whose request offers no tools.
-        self.fsm_content_notools_row_buf = torch.zeros(
-            (self.max_bs * self.stride,), dtype=torch.bool, device=device
-        )
-        self.fsm_content_notools_forbid_buf = torch.tensor(
-            _fsm_content_notools_forbidden_ids(), dtype=torch.long, device=device
-        )
-        # Which forbid buffers have had their ids checked against the FSM.
-        # One check each, on the buffer's first armed staging call.
-        self._ids_checked: set[str] = set()
         self._static_step_state: Optional[tuple[int, bool]] = None
         # Set when a captured static epilogue recorded the engram history commit.
         self.folds_engram_commit = False
@@ -880,143 +706,6 @@ class DsparkVerifyEpilogue:
                 self.verify_lens_buf[bs:].zero_()
         self.inject_gate_buf.fill_(1 if armed else 0)
 
-    def _check_forbid_ids(self, *, buf, want, label: str) -> None:
-        """Warn once if a forbid buffer and the FSM describe different worlds.
-
-        ``want`` is a thunk so the set it builds costs nothing after the one
-        check it exists for; ``label`` keys that check and names the buffer in
-        the log, and must be unique per buffer or one of them is never checked.
-
-        The ids are snapshotted at construction and the flags are decided per
-        step, so an FSM that resolved after this object was built leaves the
-        buffer masking the wrong ids -- a row that looks masked and is not,
-        with nothing in the logs. Checked on the first *armed* staging call, so
-        an off step does not burn the one shot.
-        """
-        if label in self._ids_checked:
-            return
-        self._ids_checked.add(label)
-        have = buf.tolist()
-        wanted = list(want())
-        if wanted != have:
-            logger.error(
-                "[SOLAR-FSM] in-graph %s mask holds %s but the FSM now forbids "
-                "%s; captured before the FSM resolved, so armed rows are "
-                "masking the wrong ids",
-                label,
-                have,
-                wanted,
-            )
-
-    @staticmethod
-    def _stage_rows(*, buf, flags) -> None:
-        """Copy ``flags`` into a row buffer, zeroing whatever it does not fill.
-
-        Flags past the buffer are dropped: the buffer is sized for ``max_bs``,
-        so a longer list would mean a batch the graph was never captured for.
-        """
-        n = min(len(flags), buf.shape[0])
-        buf[:n].copy_(torch.tensor(flags[:n], dtype=torch.bool), non_blocking=True)
-        buf[n:].zero_()
-
-    def set_fsm_content_rows(self, flags) -> None:
-        """Stage the in-graph CONTENT mask for the step about to launch.
-
-        The companion of :meth:`set_fsm_rows` for the rows ``plan_gate`` keeps
-        on the folded path: ``solar_open2_fsm.folded_content_mask_flags``.
-        None disarms it for this step.
-        """
-        if not flags:
-            self.fsm_content_row_buf.zero_()
-            return
-        self._check_forbid_ids(
-            buf=self.fsm_content_forbid_buf,
-            want=_fsm_content_forbidden_ids,
-            label="CONTENT",
-        )
-        self._stage_rows(buf=self.fsm_content_row_buf, flags=flags)
-
-    def set_fsm_content_notools_rows(self, flags) -> None:
-        """Stage the no-tools half of the CONTENT mask for the step about to
-        launch: ``solar_open2_fsm.folded_content_notools_mask_flags``.
-
-        Arms the whole no-tools CONTENT set over the rows whose request offers
-        no tools, on top of the shared content mask those rows already carry.
-        None disarms it for this step.
-        """
-        if not flags:
-            self.fsm_content_notools_row_buf.zero_()
-            return
-        self._check_forbid_ids(
-            buf=self.fsm_content_notools_forbid_buf,
-            want=_fsm_content_notools_forbidden_ids,
-            label="no-tools CONTENT",
-        )
-        self._stage_rows(buf=self.fsm_content_notools_row_buf, flags=flags)
-
-    def set_fsm_rows(self, flags) -> None:
-        """Stage the in-graph reasoning mask for the step about to launch.
-
-        Host-side, before the target verify, in the same window ``begin_step``
-        uses: a graph replay reads fixed addresses, so writing the buffer's
-        contents is enough and nothing is re-captured. ``flags`` is one bool per
-        (request, chain position) row from
-        ``solar_open2_fsm.folded_mask_flags``; None disarms the mask for this
-        step. The forbidden ids themselves are fixed at construction.
-        """
-        if not flags:
-            self.fsm_row_buf.zero_()
-            return
-        self._check_forbid_ids(
-            buf=self.fsm_forbid_buf,
-            want=_fsm_forbidden_ids,
-            label="reasoning",
-        )
-        self._stage_rows(buf=self.fsm_row_buf, flags=flags)
-
-    def _apply_fsm_mask(self, logits: torch.Tensor, bs: int) -> None:
-        """Write -inf over the forbidden ids of every armed row of ``logits``.
-
-        Captured into the verify graph ahead of the in-graph accept: on the
-        ragged path ``logits`` is ``strided_logits`` after the scatter, on the
-        static path it is the target logits themselves. Shapes are static for a
-        given ``bs``, which is what a captured graph requires; an unarmed step
-        is an all-False row buffer, so the same kernels run and write nothing.
-
-        Every row of ``bs * stride`` is masked, including the padding rows past
-        a request's ``verify_lens`` that ``VerifyPlan.apply`` filters out. The
-        accept trims them (``cutoff_verify_lens``), so the extra writes do not
-        reach a committed token.
-
-        The tensor work itself is ``solar_open2_fsm.apply_folded_mask``, which
-        is where it is unit-tested.
-
-        This runs on every replayed verify step, and ``VerifyPlan.apply`` may
-        run over the same tensor on the same step -- ``plan_gate`` decides whether the
-        eager plan is built, not whether these kernels fire. Both only ever
-        write ``-inf`` and neither restores a logit, so the applied mask is the
-        **union** of the two, never the eager one alone. That is why
-        ``SOLAR_FSM_SPEC_ALWAYS_EAGER`` can only narrow what is reachable: it
-        adds the eager plan to a step, and cannot take this one away. An arm
-        that flips it therefore does not isolate the in-graph mask, and a null
-        result from one says nothing about it.
-        """
-        n = bs * self.stride
-        _fsm.apply_folded_mask(logits[:n], self.fsm_row_buf[:n], self.fsm_forbid_buf)
-        # Disjoint by construction: a row is REASONING or CONTENT, never both.
-        _fsm.apply_folded_mask(
-            logits[:n],
-            self.fsm_content_row_buf[:n],
-            self.fsm_content_forbid_buf,
-        )
-        # Not disjoint from the call above -- deliberately a subset of it. The
-        # no-tools rows carry the shared content set and the whole no-tools set.
-        _fsm.apply_folded_mask(
-            logits[:n],
-            self.fsm_content_notools_row_buf[:n],
-            self.fsm_content_notools_forbid_buf,
-        )
-
     def begin_static_step(self, bs: int, armed: bool) -> None:
         state = (bs, armed)
         if self._static_step_state == state:
@@ -1039,10 +728,6 @@ class DsparkVerifyEpilogue:
 
     def _static_epilogue(self, out, forward_batch) -> None:
         bs = forward_batch.batch_size
-        # --- solar-open2 FSM in-graph reasoning mask ---
-        # Rows are (request-major, chain-minor) here too, so the staged row
-        # buffers line up; masked in place, so the eager path reads it as well.
-        self._apply_fsm_mask(out.next_token_logits, bs)
         io = StaticVerifyIO(
             candidates=forward_batch.input_ids.view(bs, self.stride),
             logits=out.next_token_logits,
@@ -1070,13 +755,13 @@ class DsparkVerifyEpilogue:
         returns whether the engram history was committed."""
         bs = io.candidates.shape[0]
         verify_lens = self.verify_lens_buf[:bs]
-        folds = self.folds_commit
+        folds = self.folds_static_commit
         gated_commit_lens = accept(io, verify_lens=verify_lens, gate=gate, gated=folds)
-        # Both accept branches leave the ungated commit lengths in commit_lens_buf.
+        # Both accept branches leave the ungated accept lengths in accept_lens_buf.
         committed_engram = self._commit_engram_history(
             io.candidates,
             io.req_pool_indices,
-            self.commit_lens_buf[:bs],
+            self.accept_lens_buf[:bs],
             verify_lens,
             gate,
         )
@@ -1084,6 +769,15 @@ class DsparkVerifyEpilogue:
             self._scatter_future_relay(io.req_pool_indices, bs)
         if not folds:
             return committed_engram
+        if self._draft_folds_static_commit:
+            with draft_model_scope():
+                self.commit_ctx.draft_model.store_verify_commit(
+                    req_pool_indices=io.req_pool_indices,
+                    verify_hidden=io.hidden,
+                    commit_lens=self.accept_lens_buf[:bs],
+                    stride=self.stride,
+                    valid=gated_commit_lens > 0,
+                )
         cache_loc = io.out_cache_loc
         state_slot = None
         if self.commit_ctx.kv_injector.swa_ring_size is not None:
@@ -1129,9 +823,9 @@ class DsparkVerifyEpilogue:
             block = self.read_block_accept_lens(bs)
             if block is not None:
                 # The static tail never cap-trims (it writes cap_trim_lens 0).
-                block.copy_(self.commit_lens_buf[:bs])
+                block.copy_(self.accept_lens_buf[:bs])
             return gated_commit_lens
-        commit_lens = self._accept(
+        accept_lens = self._accept(
             candidates=io.candidates,
             logits=io.logits,
             draft_tokens=io.candidates[:, 1:].contiguous(),
@@ -1139,7 +833,7 @@ class DsparkVerifyEpilogue:
         )
         # Same staged locations as target verify; padded and fallback rows skip KV.
         return (
-            torch.minimum(commit_lens, verify_lens.to(torch.int32)) * gate
+            torch.minimum(accept_lens, verify_lens.to(torch.int32)) * gate
             if gated
             else None
         )
@@ -1176,13 +870,13 @@ class DsparkVerifyEpilogue:
             seq_lens=seq_lens,
             verify_lens=verify_lens,
             gate=self.inject_gate_buf,
-            correct_len_out=self.correct_len_buf,
+            num_correct_drafts_out=self.num_correct_drafts_buf,
             bonus_out=self.bonus_buf,
             cap_trim_lens_out=self.cap_trim_lens_buf,
-            commit_lens_out=self.commit_lens_buf,
+            accept_lens_out=self.accept_lens_buf,
             new_seq_lens_out=self.new_seq_lens_buf,
             out_tokens_out=self.out_tokens_buf,
-            simulated_correct_len=self.simulated_correct_len,
+            simulated_num_correct_drafts=self.simulated_num_correct_drafts,
             bonus_parts=bonus_parts,
             gated_commit_lens_out=self.gated_commit_lens_buf if gated else None,
         )
@@ -1192,7 +886,7 @@ class DsparkVerifyEpilogue:
         return dict(
             target_logits=logits,
             # One length for every request: a stride-0 view, no copy node in the graph.
-            correct_len=self.simulated_correct_len.expand(bs),
+            correct_len=self.simulated_num_correct_drafts.expand(bs),
             temperatures=self.sim_temperatures_buf[:bs],
             seed=self.sim_seed_buf,
             bs=bs,
@@ -1219,7 +913,7 @@ class DsparkVerifyEpilogue:
         )
 
     def _commit_engram_history(
-        self, candidates, req_pool_indices, commit_lens, verify_lens, gate
+        self, candidates, req_pool_indices, accept_lens, verify_lens, gate
     ) -> bool:
         """The post-verify engram history commit, gated per row: padded rows
         (verify_lens 0) and steps the graph does not commit (gate 0) are skipped."""
@@ -1230,7 +924,7 @@ class DsparkVerifyEpilogue:
             history,
             candidates,
             req_pool_indices,
-            commit_lens,
+            accept_lens,
             live_rows=verify_lens,
             gate=gate,
         )
@@ -1254,18 +948,18 @@ class DsparkVerifyEpilogue:
         self.future_relay.new_seq_lens[rows] = self.new_seq_lens_buf[:bs]
         self.future_relay.output_tokens[rows] = self.bonus_buf[:bs]
 
-    def read_accept(self, bs: int) -> AcceptOuts:
-        return AcceptOuts(
-            correct_len=self.correct_len_buf[:bs],
-            bonus=self.bonus_buf[:bs],
+    def read_accept(self, bs: int) -> BlockAccept:
+        return BlockAccept(
+            num_correct_drafts=self.num_correct_drafts_buf[:bs],
+            bonus_tokens=self.bonus_buf[:bs],
             cap_trim_lens=self.cap_trim_lens_buf[:bs],
-            commit_lens=self.commit_lens_buf[:bs],
+            accept_lens=self.accept_lens_buf[:bs],
             new_seq_lens=self.new_seq_lens_buf[:bs],
-            out_tokens=self.out_tokens_buf[:bs],
+            tokens=self.out_tokens_buf[:bs],
         )
 
     def read_block_accept_lens(self, bs: int) -> Optional[torch.Tensor]:
-        """commit_lens + cap_trim_lens from the in-graph accept, or None."""
+        """accept_lens + cap_trim_lens from the in-graph accept, or None."""
         if self.block_accept_lens_buf is None:
             return None
         return self.block_accept_lens_buf[:bs]
@@ -1276,6 +970,28 @@ class DsparkVerifyEpilogue:
             return False
         pool = self.commit_ctx.resolve_pool()
         return hasattr(pool, "set_swa_key_buffer_radix_fused_norm_rope")
+
+    @property
+    def _draft_folds_static_commit(self) -> bool:
+        if self._draft_folds_static_commit_cache is None:
+            self._draft_folds_static_commit_cache = (
+                self._resolve_draft_folds_static_commit()
+            )
+        return self._draft_folds_static_commit_cache
+
+    def _resolve_draft_folds_static_commit(self) -> bool:
+        return self.commit_ctx is not None and draft_folds_static_commit(
+            draft_model=self.commit_ctx.draft_model,
+            kv_injector=self.commit_ctx.kv_injector,
+        )
+
+    @property
+    def folds_static_commit(self) -> bool:
+        if self._folds_static_commit_cache is None:
+            self._folds_static_commit_cache = (
+                self.folds_commit or self._draft_folds_static_commit
+            )
+        return self._folds_static_commit_cache
 
     def _ensure_out(
         self, buf: Optional[torch.Tensor], compact: torch.Tensor
@@ -1311,9 +1027,6 @@ class DsparkVerifyEpilogue:
         self.strided_hidden = self._ensure_out(self.strided_hidden, compact_hidden)
         verify_lens = self.verify_lens_buf[:bs]
         self._scatter(compact_logits, compact_hidden, verify_lens, bs)
-        # --- solar-open2 FSM in-graph reasoning mask ---
-        # After the scatter fills strided_logits and before the accept reads it.
-        self._apply_fsm_mask(self.strided_logits, bs)
         candidates = torch.zeros(
             (bs * self.stride, 1), dtype=input_ids.dtype, device=input_ids.device
         )
@@ -1324,7 +1037,7 @@ class DsparkVerifyEpilogue:
             stride=self.stride,
             fill_value=0,
         )
-        commit_lens = self._accept(
+        accept_lens = self._accept(
             candidates=candidates.view(bs, self.stride),
             logits=self.strided_logits[: bs * self.stride],
             draft_tokens=self.draft_tokens_buf[: bs * self.gamma].view(bs, self.gamma),
@@ -1333,7 +1046,7 @@ class DsparkVerifyEpilogue:
         )
         if self.folds_commit:
             self._commit_inject(
-                commit_lens, verify_lens, seq_lens, req_pool_indices, bs
+                accept_lens, verify_lens, seq_lens, req_pool_indices, bs
             )
 
     def _scatter(self, compact_logits, compact_hidden, verify_lens, bs: int) -> None:
@@ -1364,9 +1077,9 @@ class DsparkVerifyEpilogue:
             cutoff_verify_lens=cutoff_verify_lens,
         )
         if self.simulate_fold:
-            # Before the TP broadcast in build_accept_outs: every rank commits rank 0's draw.
+            # Before the TP broadcast in build_block_accept: every rank commits rank 0's draw.
             bonus = self.sim_bonus(logits, bs).to(bonus.dtype).view_as(bonus)
-        accept = build_accept_outs(
+        accept = build_block_accept(
             correct_len=correct_len,
             bonus=bonus,
             cap_trim_lens=cap_trim_lens,
@@ -1376,20 +1089,20 @@ class DsparkVerifyEpilogue:
             verify_num_draft_tokens=self.stride,
             tp_sync=self._tp_sync,
             sync_site=SpecTpSyncSite.DSPARK_ACCEPT_GRAPH,
-            simulated_correct_len=self.simulated_correct_len,
+            simulated_num_correct_drafts=self.simulated_num_correct_drafts,
             target_logits=None if self.simulate_fold else logits,
             out=self.read_accept(bs),
             block_accept_lens_out=self.read_block_accept_lens(bs),
         )
-        return accept.commit_lens
+        return accept.accept_lens
 
     def _commit_inject(
-        self, commit_lens, verify_lens, seq_lens, req_pool_indices, bs: int
+        self, accept_lens, verify_lens, seq_lens, req_pool_indices, bs: int
     ) -> None:
         ctx = self.commit_ctx
         pool = ctx.resolve_pool()
         gated_commit_lens = (
-            torch.minimum(commit_lens, verify_lens.to(torch.int32))
+            torch.minimum(accept_lens, verify_lens.to(torch.int32))
             * self.inject_gate_buf
         )
         if pool.swa_req_ring_size is not None:
@@ -1412,15 +1125,16 @@ class DsparkVerifyEpilogue:
                 stride=self.stride,
             )
         with torch.inference_mode():
-            ctx.draft_model.write_target_hidden_kv(
-                main_hidden=self.strided_hidden[: bs * self.stride],
-                swa_loc=inject_layout.swa_loc,
-                positions=inject_layout.positions,
-                pool=pool,
-            )
+            with draft_model_scope():
+                ctx.draft_model.write_target_hidden_kv(
+                    main_hidden=self.strided_hidden[: bs * self.stride],
+                    swa_loc=inject_layout.swa_loc,
+                    positions=inject_layout.positions,
+                    pool=pool,
+                )
 
 
-def build_accept_outs(
+def build_block_accept(
     *,
     correct_len: torch.Tensor,
     bonus: torch.Tensor,
@@ -1431,20 +1145,20 @@ def build_accept_outs(
     verify_num_draft_tokens: int,
     tp_sync: SpecTpSync,
     sync_site: SpecTpSyncSite,
-    simulated_correct_len: Optional[torch.Tensor] = None,
+    simulated_num_correct_drafts: Optional[torch.Tensor] = None,
     target_logits: Optional[torch.Tensor] = None,
     simulate_bonus_sampling_info=None,
     simulated_bonus_seed: Optional[int] = None,
-    out: Optional[AcceptOuts] = None,
+    out: Optional[BlockAccept] = None,
     block_accept_lens_out: Optional[torch.Tensor] = None,
-) -> AcceptOuts:
+) -> BlockAccept:
     """``out``: static buffers (the in-graph accept's) to copy the results into;
-    ``block_accept_lens_out`` (with ``out``) gets commit_lens + cap_trim_lens.
+    ``block_accept_lens_out`` (with ``out``) gets accept_lens + cap_trim_lens.
     ``simulated_bonus_seed`` (with ``simulate_bonus_sampling_info``) seeds the bonus."""
     bs = correct_len.shape[0]
-    if simulated_correct_len is not None:
+    if simulated_num_correct_drafts is not None:
         # The accept runs as served; only its length is replaced.
-        correct_len = simulated_correct_len.repeat(bs).to(correct_len.dtype)
+        correct_len = simulated_num_correct_drafts.repeat(bs).to(correct_len.dtype)
         if simulate_bonus_sampling_info is not None:
             assert target_logits is not None and simulated_bonus_seed is not None
             bonus = sample_simulated_bonus(
@@ -1482,24 +1196,24 @@ def build_accept_outs(
         verify_num_draft_tokens=verify_num_draft_tokens,
         gamma=gamma,
     )
-    accept = AcceptOuts(
-        correct_len=correct_len,
-        bonus=bonus,
+    accept = BlockAccept(
+        num_correct_drafts=correct_len,
+        bonus_tokens=bonus,
         cap_trim_lens=finalized.cap_trim_lens,
-        commit_lens=finalized.commit_lens,
+        accept_lens=finalized.commit_lens,
         new_seq_lens=finalized.new_seq_lens,
-        out_tokens=out_tokens,
+        tokens=out_tokens,
     )
     if out is not None:
-        out.correct_len.copy_(accept.correct_len)
-        out.bonus.copy_(accept.bonus)
+        out.num_correct_drafts.copy_(accept.num_correct_drafts)
+        out.bonus_tokens.copy_(accept.bonus_tokens)
         out.cap_trim_lens.copy_(accept.cap_trim_lens)
-        out.commit_lens.copy_(accept.commit_lens)
+        out.accept_lens.copy_(accept.accept_lens)
         out.new_seq_lens.copy_(accept.new_seq_lens)
-        out.out_tokens.copy_(accept.out_tokens)
+        out.tokens.copy_(accept.tokens)
         if block_accept_lens_out is not None:
             torch.add(
-                accept.commit_lens, accept.cap_trim_lens, out=block_accept_lens_out
+                accept.accept_lens, accept.cap_trim_lens, out=block_accept_lens_out
             )
         return out
     return accept
@@ -1516,8 +1230,8 @@ def sample_simulated_bonus(
     seed: int,
 ) -> torch.Tensor:
     """The bonus token at the (simulated) correct_len row, drawn from the target
-    distribution the sampling accept uses: temperature, then top-k / top-p."""
-    if sampling_info.need_top_k_sampling or sampling_info.need_top_p_sampling:
+    distribution the sampling accept uses: temperature, then top-k / top-p / min-p."""
+    if sampling_info.facts.truncates:
         probs = build_speculative_verify_target_probs(
             next_token_logits=target_logits.index_select(
                 0, _simulated_rows(correct_len, verify_num_draft_tokens)
@@ -1548,18 +1262,17 @@ def _simulated_rows(correct_len: torch.Tensor, rows_per_request: int) -> torch.T
 
 
 def _accepts_on_shards(
-    draft_block: DraftBlockResult, sampling_info, block_verification: bool
+    draft_block: DraftBlockResult, facts: SamplingFacts, block_verification: bool
 ) -> bool:
     # The sharded accept is a Triton chain rule on temperature-only target
-    # probabilities; block verification and top-k/top-p need the whole vocab.
+    # probabilities; block verification and truncated sampling need the whole vocab.
     # A SimpleNamespace stand-in (unit tests) has no vocab_shard.
     shard = getattr(draft_block, "vocab_shard", None)
     return (
         shard is not None
         and not getattr(draft_block, "greedy_draft", False)
         and not block_verification
-        and not sampling_info.need_top_k_sampling
-        and not sampling_info.need_top_p_sampling
+        and not facts.truncates
     )
 
 
@@ -1586,15 +1299,12 @@ def _note_blockwise_rejection() -> None:
 
 def _blockwise_rejection_applies(
     *,
-    sampling_info,
+    facts: SamplingFacts,
     rejection_noise: Optional[RejectionNoise],
     block_verification: bool,
 ) -> bool:
     return (
-        rejection_noise is not None
-        and not block_verification
-        and not sampling_info.need_top_k_sampling
-        and not sampling_info.need_top_p_sampling
+        rejection_noise is not None and not block_verification and not facts.truncates
     )
 
 
@@ -1633,15 +1343,14 @@ def accept_draft_tokens(
 ) -> tuple[torch.Tensor, torch.Tensor, torch.Tensor]:
     greedy_mask = draft_block.greedy_mask
     cutoff_verify_lens = None if cutoff_layout is None else cutoff_layout.verify_lens
-    all_greedy = sampling_info is None or sampling_info.is_all_greedy
-    if all_greedy:
+    if sampling_info.facts.all_greedy:
         return AcceptGreedy.execute(
             candidates=candidates,
             target_logits=target_logits,
             verify_num_draft_tokens=verify_num_draft_tokens,
             cutoff_verify_lens=cutoff_verify_lens,
         )
-    if _accepts_on_shards(draft_block, sampling_info, block_verification):
+    if _accepts_on_shards(draft_block, sampling_info.facts, block_verification):
         # Block-wise rejection scans the whole draft vocab. This kernel is the
         # same chain rule and reads the draft logits on the local shard.
         shard = draft_block.vocab_shard
@@ -1658,7 +1367,7 @@ def accept_draft_tokens(
             verify_lens=cutoff_verify_lens,
         )
     elif _blockwise_rejection_applies(
-        sampling_info=sampling_info,
+        facts=sampling_info.facts,
         rejection_noise=rejection_noise,
         block_verification=block_verification,
     ):
@@ -1688,7 +1397,7 @@ def accept_draft_tokens(
             cutoff_verify_lens=cutoff_verify_lens,
             block_verification=block_verification,
         )
-    if not sampling_info.is_any_greedy:
+    if not sampling_info.facts.any_greedy:
         return sampled
     greedy_len, greedy_bonus, greedy_trim = AcceptGreedy.execute(
         candidates=candidates,

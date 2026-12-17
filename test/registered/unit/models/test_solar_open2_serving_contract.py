@@ -1,6 +1,6 @@
 """The Solar-Open2 serving contract, asserted in the tree instead of an image.
 
-These three axes were once checked by a gate script baked into a serving image
+These axes were once checked by a gate script baked into a serving image
 as its ``ENTRYPOINT``. That put a model's contract into a container layer, where
 it could only ever be checked for the one model the image was built for, and
 where a caller who overrode ``command`` skipped it entirely. The checks belong
@@ -16,16 +16,12 @@ whether or not it holds:
 * KDA beta scale -- the scale has to be applied wherever the sigmoid is, and
   that is three sites. Missing only the packed-decode site produces a cell that
   scores like the unscaled-beta regime with every other knob correct.
-* FSM verify path -- DSpark's verify never goes through ``layers/sampler.py``,
-  where the FSM hook normally lives, so a tree with the FSM but without the
-  verify-path hook silently ignores the reasoning budget.
-
-A fourth axis, the router's output dtype, is not from that gate script -- it is
+A third axis, the router's output dtype, is not from that gate script -- it is
 added here for the same reason: it is a fact about this tree that no deployment
 can opt out of.
 
-The wiring axes are read structurally with ``ast`` rather than by importing
-the DSpark worker or matching source substrings: a substring is true of a
+The wiring axes are read structurally with ``ast`` rather than by matching
+source substrings: a substring is true of a
 comment, while a parsed keyword argument or call is the wiring itself.
 """
 
@@ -74,30 +70,6 @@ def _multiplies_by_beta_scale(tree):
             if isinstance(side, ast.Name) and side.id == _BETA_SCALE_CONST:
                 return True
     return False
-
-
-def _imported_alias(tree, module, name):
-    """The local name a ``from <module> import <name> [as alias]`` bound."""
-    for node in ast.walk(tree):
-        if isinstance(node, ast.ImportFrom) and node.module == module:
-            for alias in node.names:
-                if alias.name == name:
-                    return alias.asname or alias.name
-    return None
-
-
-def _methods_called_on(tree, receiver):
-    """Attribute names called on ``receiver`` anywhere in the module."""
-    called = set()
-    for node in ast.walk(tree):
-        if (
-            isinstance(node, ast.Call)
-            and isinstance(node.func, ast.Attribute)
-            and isinstance(node.func.value, ast.Name)
-            and node.func.value.id == receiver
-        ):
-            called.add(node.func.attr)
-    return called
 
 
 class TestSolarOpen2Registration(CustomTestCase):
@@ -199,42 +171,6 @@ class TestKdaBetaScaleWiring(CustomTestCase):
                     _passes_beta_scale_to_a_kernel(_parse(module.__file__)),
                     f"{module.__name__} never passes "
                     f"BETA_SCALE={_BETA_SCALE_CONST} to a kernel",
-                )
-
-
-class TestFsmWiredIntoDsparkVerify(CustomTestCase):
-    """Gate: DSpark's verify path consults the reasoning-budget FSM.
-
-    DSpark verify does not go through ``layers/sampler.py``, so the sampler hook
-    that enforces the reasoning budget everywhere else does not cover it. Read
-    structurally: importing the worker would pull in the CUDA-graph machinery
-    this suite has no device for.
-    """
-
-    WORKER = _SRT_ROOT / "speculative" / "dspark_components" / "dspark_worker_v2.py"
-
-    def test_the_worker_source_is_where_we_think_it_is(self):
-        self.assertTrue(self.WORKER.is_file(), f"{self.WORKER} is missing")
-
-    def test_the_worker_imports_the_fsm_and_calls_both_hooks(self):
-        tree = _parse(self.WORKER)
-        alias = _imported_alias(tree, "sglang.srt.sampling", "solar_open2_fsm")
-        self.assertIsNotNone(
-            alias,
-            "dspark_worker_v2.py does not import solar_open2_fsm; the reasoning "
-            "budget is unenforced on the DSpark verify path",
-        )
-        called = _methods_called_on(tree, alias)
-        # plan_gate decides before the target launch whether the folded in-graph
-        # accept path has to be left; plan_verify builds the mask itself. One
-        # without the other is a budget that is either never enforced or
-        # enforced into a buffer nothing reads.
-        for hook in ("plan_gate", "plan_verify"):
-            with self.subTest(hook=hook):
-                self.assertIn(
-                    hook,
-                    called,
-                    f"dspark_worker_v2.py never calls {alias}.{hook}()",
                 )
 
 

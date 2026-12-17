@@ -6,6 +6,8 @@ import os
 import threading
 import time
 from array import array
+from concurrent.futures import ThreadPoolExecutor
+from contextlib import contextmanager, nullcontext
 from dataclasses import dataclass, field, replace
 from enum import Enum, auto
 from queue import Empty, Queue
@@ -41,6 +43,7 @@ from sglang.srt.mem_cache.hicache_storage import (
     count_pool_hits,
     merge_source_transfers,
 )
+from sglang.srt.mem_cache.kv.decl import STATE_PART
 from sglang.srt.mem_cache.l2_transfer import L2Transfer
 from sglang.srt.mem_cache.pool_host import HostPoolGroup, PoolEntry
 from sglang.srt.mem_cache.pool_host.base import uses_shared_host_layout
@@ -135,6 +138,7 @@ class PPPrefetchTicket:
     prefix_keys: Optional[List[str]]
     matched_prefix_tokens: List[int]
     pool_specs: tuple[PPPrefetchPoolSpec, ...]
+    storage_read_metadata: Optional[dict[str, Any]] = None
 
 
 class PPPrefetchDecision(Enum):
@@ -191,10 +195,15 @@ class StorageOperation(BaseStorageOperation):
         hash_value: Optional[List[str]] = None,
         prefix_keys: Optional[List[str]] = None,
         pool_transfers: Optional[list[PoolTransfer]] = None,
+        *,
+        kv_event_metadata: Optional[dict] = None,
     ):
         super().__init__(host_indices, token_ids, last_hash, hash_value, prefix_keys)
         self.pool_transfers = pool_transfers
         self.pool_storage_result = PoolTransferResult.empty()
+        # Only for a backend that publishes KV events; see
+        # HiCacheStorageExtraInfo.extra_info["kv_event_metadata"].
+        self.kv_event_metadata = kv_event_metadata
 
 
 class PrefetchOperation(StorageOperation):
@@ -206,7 +215,17 @@ class PrefetchOperation(StorageOperation):
         prefix_keys: Optional[List[str]] = None,
         pool_transfers: Optional[list[PoolTransfer]] = None,
         assume_stored: bool = False,
+        *,
+        storage_read_metadata: Optional[dict[str, Any]] = None,
+        kv_event_metadata_builder: Optional[Callable[[list[str]], dict]] = None,
     ):
+        self.storage_read_metadata = storage_read_metadata
+        # Stepped prefetch IO: window tails the sidecar read trimmed, released
+        # by the sync thread with the agreed completion.
+        self.deferred_host_releases: list[PoolTransfer] = []
+        # Builds kv_event_metadata from the rank-agreed hit page keys, a prefix
+        # of the span's; only for a shard that publishes KV events.
+        self.kv_event_metadata_builder = kv_event_metadata_builder
         self.handle = handle
         self.request_id = handle.rid
         self._lock = threading.Lock()
@@ -310,6 +329,43 @@ def _storage_trace_extra(operation: Any, include_request_id: bool = True) -> dic
     return extra_info
 
 
+def _storage_read_extra(operation: PrefetchOperation) -> Optional[dict]:
+    fields = _storage_trace_extra(operation)
+    metadata = getattr(operation, "storage_read_metadata", None)
+    if metadata is not None:
+        fields.update(metadata)
+    # Separate from storage_read_metadata, which is gated on kv_hints actions.
+    event_metadata = operation.kv_event_metadata
+    if event_metadata is not None:
+        fields["kv_event_metadata"] = event_metadata
+    return fields or None
+
+
+def _build_kv_event_metadata(operation: PrefetchOperation, hit_pages: int) -> None:
+    # Only the reads carry identities, so a miss builds none.
+    if operation.kv_event_metadata_builder is None or not hit_pages:
+        return
+    try:
+        operation.kv_event_metadata = operation.kv_event_metadata_builder(
+            operation.all_hash_values[:hit_pages]
+        )
+    except Exception:
+        # Advertising is optional: the hit still restores, unadvertised.
+        logger.exception(
+            "HiCache KV event identity build failed for request %s",
+            operation.request_id,
+        )
+
+
+def _storage_write_extra(operation: StorageOperation) -> Optional[dict]:
+    """Backup-write metadata: trace ids and, if any, the pages' event identities."""
+    fields = _storage_trace_extra(operation, include_request_id=False)
+    event_metadata = operation.kv_event_metadata
+    if event_metadata is not None:
+        fields["kv_event_metadata"] = event_metadata
+    return fields or None
+
+
 class HybridCacheController(BaseHiCacheController):
     is_kv_sharded: bool = False
 
@@ -390,12 +446,19 @@ class HybridCacheController(BaseHiCacheController):
         )
         # Hybrid transfer IDs span every component pool, including holes for
         # uncached layers that the anchor pool alone cannot describe.
+        part_names = (STATE_PART,) if PoolName.MAMBA in mem_pool_host.entry_map else ()
         if (
             transfer_layer_id_max is not None
             and transfer_layer_id_max != self.transfer_layer_id_max
         ):
             self.transfer_layer_id_max = transfer_layer_id_max
-            self.layer_done_counter = LayerDoneCounter(self.transfer_layer_id_max)
+            self.layer_done_counter = LayerDoneCounter(
+                self.transfer_layer_id_max, part_names=part_names
+            )
+        elif part_names:
+            self.layer_done_counter = LayerDoneCounter(
+                self.transfer_layer_id_max, part_names=part_names
+            )
 
         self.storage_host_pool = mem_pool_host.anchor_entry.host_pool
         if startup_storage_backend is not None:
@@ -427,7 +490,35 @@ class HybridCacheController(BaseHiCacheController):
     def prefetch_io_aux_func(self) -> None:
         """Run the inherited transfer loop with hybrid caller attribution."""
         self._register_thread_trace_info("Prefetch")
-        super().prefetch_io_aux_func()
+        with self._prefetch_state_readers():
+            super().prefetch_io_aux_func()
+
+    def _prefetch_io_worker_init(self) -> None:
+        self._register_thread_trace_info("Prefetch")
+
+    # SGLANG_HICACHE_PREFETCH_STATE_OVERLAP: the IO worker's state readers.
+    _prefetch_state_pool: Optional[ThreadPoolExecutor] = None
+
+    @contextmanager
+    def _prefetch_state_readers(self):
+        """SGLANG_HICACHE_PREFETCH_STATE_OVERLAP: the threads that read the
+        state pools beside the KV, one per IO slot, each registered for trace
+        attribution once. They live as long as the IO worker, the only caller
+        of _page_transfer, and every transfer waits for its state read before
+        it returns."""
+        if not self.prefetch_state_overlap:
+            yield
+            return
+        with ThreadPoolExecutor(
+            max_workers=self.prefetch_io_concurrency,
+            thread_name_prefix="hicache-prefetch-state",
+            initializer=self._prefetch_io_worker_init,
+        ) as pool:
+            self._prefetch_state_pool = pool
+            try:
+                yield
+            finally:
+                self._prefetch_state_pool = None
 
     def _prefetch_producers_alive(self) -> bool:
         thread = self.pp_prefetch_command_thread
@@ -514,6 +605,17 @@ class HybridCacheController(BaseHiCacheController):
                 torch.distributed.destroy_process_group(self.pp_prefetch_command_group)
                 self.pp_prefetch_command_group = None
             raise
+
+        if (
+            self.storage_backend.consumes_kv_hints()
+            and self.page_get_func == self._generic_page_get
+        ):
+            logger.warning(
+                "Storage backend %r consumes kv_hints, but its KV reads use the "
+                "legacy batch_get(), which receives no extra_info. Lookups still "
+                "carry hints; set extra_config interface_v1=1 so reads do too.",
+                storage_backend,
+            )
 
         for entry in host_pools or []:
             self.storage_backend.register_mem_host_pool_v2(entry.host_pool, entry.name)
@@ -1090,6 +1192,7 @@ class HybridCacheController(BaseHiCacheController):
                     device_indices=device_indices,
                     layer_mapper=anchor.layer_mapper,
                     device_translate=anchor.device_translate,
+                    part_name=STATE_PART if anchor.name == PoolName.MAMBA else None,
                 )
             )
         for pool_transfer in pool_transfers or []:
@@ -1112,6 +1215,9 @@ class HybridCacheController(BaseHiCacheController):
                     device_indices=pool_transfer.device_indices,
                     layer_mapper=entry.layer_mapper,
                     device_translate=entry.device_translate,
+                    part_name=(
+                        STATE_PART if pool_transfer.name == PoolName.MAMBA else None
+                    ),
                 )
             )
         return transfers
@@ -1159,6 +1265,7 @@ class HybridCacheController(BaseHiCacheController):
                         device_indices=target_transfer.device_indices,
                         layer_mapper=draft_layer_mapper,
                         is_draft=True,
+                        part_name=target_transfer.part_name,
                     )
                 )
         return transfers
@@ -1323,6 +1430,9 @@ class HybridCacheController(BaseHiCacheController):
         prefix_keys: Optional[List[str]] = None,
         extra_pools: Optional[list[PoolTransfer]] = None,
         assume_stored: bool = False,
+        *,
+        storage_read_metadata: Optional[dict[str, Any]] = None,
+        kv_event_metadata_builder: Optional[Callable[[list[str]], dict]] = None,
     ) -> PrefetchOperation:
         operation = PrefetchOperation(
             handle,
@@ -1331,6 +1441,8 @@ class HybridCacheController(BaseHiCacheController):
             prefix_keys=prefix_keys,
             pool_transfers=extra_pools,
             assume_stored=assume_stored,
+            storage_read_metadata=storage_read_metadata,
+            kv_event_metadata_builder=kv_event_metadata_builder,
         )
         self.prefetch_queue.put(operation)
         return operation
@@ -1358,6 +1470,9 @@ class HybridCacheController(BaseHiCacheController):
         matched_prefix_tokens: Optional[List[int]],
         pool_transfers: Optional[list[PoolTransfer]],
         assume_stored: bool = False,
+        *,
+        storage_read_metadata: Optional[dict[str, Any]] = None,
+        kv_event_metadata_builder: Optional[Callable[[list[str]], dict]] = None,
     ) -> PrefetchSubmission:
         if self.pp_prefetch_command_group is None:
             return PrefetchSubmission(
@@ -1368,8 +1483,12 @@ class HybridCacheController(BaseHiCacheController):
                     prefix_keys,
                     extra_pools=pool_transfers,
                     assume_stored=assume_stored,
+                    storage_read_metadata=storage_read_metadata,
+                    kv_event_metadata_builder=kv_event_metadata_builder,
                 )
             )
+        # PP tickets carry no kv_event_metadata: a backend that publishes KV
+        # events is rejected at PP > 1 (UnifiedRadixCache.init_hicache).
 
         if self.storage_config.pp_rank != 0:
             raise RuntimeError("Only PP0 can submit a PP prefetch ticket.")
@@ -1381,6 +1500,7 @@ class HybridCacheController(BaseHiCacheController):
                 array("q", prefetch_key.token_ids),
                 extra_key=prefetch_key.extra_key,
                 cache_salt=prefetch_key.cache_salt,
+                request_cache_salt=prefetch_key.request_cache_salt,
                 is_bigram=prefetch_key.is_bigram,
             ),
             last_hash=last_hash,
@@ -1390,6 +1510,7 @@ class HybridCacheController(BaseHiCacheController):
                 PPPrefetchPoolSpec.from_transfer(transfer)
                 for transfer in pool_transfers or []
             ),
+            storage_read_metadata=storage_read_metadata,
         )
         operation = PrefetchOperation(
             handle,
@@ -1397,6 +1518,7 @@ class HybridCacheController(BaseHiCacheController):
             last_hash,
             prefix_keys=ticket.prefix_keys,
             pool_transfers=pool_transfers,
+            storage_read_metadata=ticket.storage_read_metadata,
         )
 
         # Every rank queries and allocates in ticket order on the worker.
@@ -1572,6 +1694,12 @@ class HybridCacheController(BaseHiCacheController):
                             ticket.prefetch_key,
                             ticket.last_hash,
                             prefix_keys=ticket.prefix_keys,
+                            # PP0 decided from its own backend; honor ours too.
+                            storage_read_metadata=(
+                                ticket.storage_read_metadata
+                                if self.storage_backend.consumes_kv_hints()
+                                else None
+                            ),
                             # Keep sidecar ACKs aligned even if allocation fails.
                             pool_transfers=[
                                 PoolTransfer(
@@ -1603,10 +1731,9 @@ class HybridCacheController(BaseHiCacheController):
                         hash_value, storage_hit_count = self._storage_hit_query(
                             operation
                         )
-                        storage_hit_count = min(
-                            storage_hit_count,
-                            self.mem_pool_host.available_size(pool=PoolName.KV),
-                        )
+                        host_free = self.mem_pool_host.available_size(pool=PoolName.KV)
+                        cut = storage_hit_count > host_free
+                        storage_hit_count = min(storage_hit_count, host_free)
                         storage_hit_count -= storage_hit_count % self.page_size
                         operation.storage_hit_count = storage_hit_count
                         if (
@@ -1614,7 +1741,13 @@ class HybridCacheController(BaseHiCacheController):
                             or storage_hit_count < self.prefetch_threshold
                             or not self._allocate_pp_prefetch_buffers(ticket, operation)
                         ):
+                            # Below the threshold or no host space: a cut too.
+                            cut = cut or storage_hit_count > 0
                             storage_hit_count = 0
+                        # SGLANG_CACHE_OBS: a vote cut here before the reduce
+                        # looks like a missing state in the prefetch record;
+                        # the reduce tells every rank that some rank cut.
+                        operation.obs_host_capped = cut
                 except Exception:
                     logger.exception(
                         "PP HiCache query or allocation failed for req=%s.", rid
@@ -1661,6 +1794,8 @@ class HybridCacheController(BaseHiCacheController):
         hash_value: Optional[List[str]] = None,
         prefix_keys: Optional[List[str]] = None,
         extra_pools: Optional[list[PoolTransfer]] = None,
+        *,
+        kv_event_metadata: Optional[dict] = None,
     ) -> int:
         operation = StorageOperation(
             host_indices,
@@ -1668,6 +1803,7 @@ class HybridCacheController(BaseHiCacheController):
             hash_value=hash_value,
             prefix_keys=prefix_keys,
             pool_transfers=extra_pools,
+            kv_event_metadata=kv_event_metadata,
         )
         self.backup_queue.put(operation)
         return operation.id
@@ -1687,12 +1823,7 @@ class HybridCacheController(BaseHiCacheController):
             operation.query_pool_hit_pages = {}
             return hash_value, kv_hit_pages * self.page_size
 
-        # Carry caller_id/caller_role + the exported span ids (when present)
-        # plus request_id to the storage backend.
-        extra_info = HiCacheStorageExtraInfo(
-            prefix_keys=operation.prefix_keys.copy() if operation.prefix_keys else None,
-            extra_info=_storage_trace_extra(operation, include_request_id=True) or None,
-        )
+        extra_info = self._storage_read_extra_info(operation)
         if operation.pool_transfers:
             hit_result = self.storage_backend.batch_exists_v2(
                 hash_value, operation.pool_transfers, extra_info
@@ -1722,6 +1853,15 @@ class HybridCacheController(BaseHiCacheController):
         return (
             hash_value[:kv_hit_pages],
             kv_hit_pages * self.page_size,
+        )
+
+    @staticmethod
+    def _storage_read_extra_info(operation) -> HiCacheStorageExtraInfo:
+        # Carry caller_id/caller_role + the exported span ids (when present)
+        # plus request_id to the storage backend.
+        return HiCacheStorageExtraInfo(
+            prefix_keys=operation.prefix_keys.copy() if operation.prefix_keys else None,
+            extra_info=_storage_read_extra(operation),
         )
 
     def _sync_prefetch_hit_query(self, operation, storage_hit_count: int) -> int:
@@ -1755,8 +1895,13 @@ class HybridCacheController(BaseHiCacheController):
             hits = [storage_hit_count]
         pools = self._host_pool_schema(self.prefetch_hits_sync_groups)
         local = operation.query_pool_hit_pages
+        # One more slot, sent whatever SGLANG_CACHE_OBS says so the shape
+        # never depends on a per-rank env: 0 when this rank cut its vote
+        # before the reduce (PP only), else 1, so the MIN says whether any
+        # rank did.
+        cut_slot = 0 if getattr(operation, "obs_host_capped", False) else 1
         packed = torch.tensor(
-            hits + [local.get(pool, _NO_POOL_VERDICT) for pool in pools],
+            hits + [local.get(pool, _NO_POOL_VERDICT) for pool in pools] + [cut_slot],
             dtype=torch.int,
         )
         self._all_reduce(
@@ -1765,6 +1910,7 @@ class HybridCacheController(BaseHiCacheController):
             self.prefetch_hits_sync_groups,
         )
         reduced = packed.tolist()
+        operation.obs_host_capped = reduced.pop() == 0
         storage_hit_count = int(reduced[0])
         if storage_hit_count == 0:
             # A miss is never sent to the transfer worker, so finish its span here.
@@ -1774,10 +1920,32 @@ class HybridCacheController(BaseHiCacheController):
             for pool, pages in zip(pools, reduced[len(hits) :], strict=True)
             if pages != _NO_POOL_VERDICT
         }
-        if len(hits) == 1:
-            return storage_hit_count
-        restorable = reduced[: len(hits)]
-        return max(i for i, ok in enumerate(restorable) if ok) * self.page_size
+        if len(hits) > 1:
+            restorable = reduced[: len(hits)]
+            agreed_pages = max(i for i, ok in enumerate(restorable) if ok)
+            self._lease_agreed_prefix(operation=operation, pages=agreed_pages)
+            storage_hit_count = agreed_pages * self.page_size
+        # The rank-agreed restorable prefix (pages) before host allocation,
+        # for the SGLANG_CACHE_OBS prefetch record (L3 KV vs restorable pages).
+        operation.obs_agreed_pages = storage_hit_count // self.page_size
+        # After the reduce and outside the query's guard, so a failed build
+        # never turns this hit into a miss on any rank.
+        _build_kv_event_metadata(operation, storage_hit_count // self.page_size)
+        return storage_hit_count
+
+    def _lease_agreed_prefix(self, *, operation, pages: int) -> None:
+        """Re-query an agreed prefix shorter than this rank's longest hit, which its query did not lease."""
+        local = operation.pool_storage_result.restorable_prefix_pages
+        if pages == 0 or not local or pages >= max(local):
+            return
+        try:
+            self.storage_backend.batch_exists_v2(
+                keys=operation.all_hash_values[:pages],
+                pool_transfers=operation.pool_transfers,
+                extra_info=self._storage_read_extra_info(operation),
+            )
+        except Exception:
+            logger.warning("HiCache storage lease query failed", exc_info=True)
 
     def _move_pool_indices(
         self, host_pool, host_indices, device_indices, *, write_back_jit: bool
@@ -1870,10 +2038,58 @@ class HybridCacheController(BaseHiCacheController):
         # initialize here too; _init_op_trace is idempotent.
         _init_op_trace(operation, rid=operation.request_id, role="Prefetch")
         try:
+            if self.prefetch_state_overlap and self._sidecar_read_wanted(
+                operation, len(operation.hash_value)
+            ):
+                return self._page_transfer_state_overlap(operation)
+            if self._prefetch_lease_per_batch():
+                # Each storage batch of the KV read leases the layout itself
+                # (or each page write does; _prefetch_reads_need_layout_lease).
+                kv_completed_pages = super()._page_transfer(operation)
+                with self._prefetch_read_lease():
+                    return self._page_transfer_sidecar(operation, kv_completed_pages)
             with self.mem_pool_host.layout_lease():
                 return self._page_transfer_with_stable_layout(operation)
         finally:
             _finish_op_trace(operation)
+
+    def _prefetch_lease_per_batch(self) -> bool:
+        """Whether a prefetch read leases the host layout per storage batch
+        rather than for the whole operation: with reads at once (IO
+        concurrency above 1 or the state overlap), the settings that need
+        supports_concurrent_reads. A host layout compaction waits for every
+        lease while it blocks the allocating thread (scheduler or PP ticket),
+        so it then waits for one batch per reader instead of whole operations.
+        With one reader at a time (the serial path, and the stepped IO with
+        one slot, order "edf") a read keeps one lease per operation."""
+        return self.prefetch_io_concurrency > 1 or self.prefetch_state_overlap
+
+    def _prefetch_reads_need_layout_lease(self) -> bool:
+        """With reads at once (_prefetch_lease_per_batch): whether a storage
+        read must hold the host layout lease around it. The zero-copy KV read
+        (_page_get_zero_copy) and a backend whose batch_get_v2 or
+        read_pages_into_host writes host memory by physical address need it:
+        those addresses are valid only while the layout cannot move. A backend
+        that writes host pages only through set_from_flat_data_page
+        (host_writes_lease_per_page, e.g. the file backend), which leases the
+        layout and maps the logical page itself per page, needs none, so a
+        compaction does not wait for its storage reads. The KV-sharded File
+        read (_kv_sharded_page_get) writes through _generic_page_get too."""
+        return not (
+            self.page_get_func in (self._generic_page_get, self._kv_sharded_page_get)
+            and getattr(self.storage_backend, "host_writes_lease_per_page", False)
+        )
+
+    def _prefetch_read_lease(self):
+        """The lease around one storage read when reads lease per batch."""
+        if self._prefetch_reads_need_layout_lease():
+            return self.mem_pool_host.layout_lease()
+        return nullcontext()
+
+    def _prefetch_batch_lease(self):
+        if self._prefetch_lease_per_batch():
+            return self._prefetch_read_lease()
+        return nullcontext()
 
     def _page_transfer_kv_batch(
         self,
@@ -1884,10 +2100,9 @@ class HybridCacheController(BaseHiCacheController):
         kv_derived_transfers: List[PoolTransfer],
     ) -> int:
         """Add hybrid request/caller metadata before the inherited KV read."""
-        trace_extra = _storage_trace_extra(operation, include_request_id=True)
         extra_info = HiCacheStorageExtraInfo(
             prefix_keys=extra_info.prefix_keys,
-            extra_info=trace_extra or None,
+            extra_info=_storage_read_extra(operation),
         )
         return super()._page_transfer_kv_batch(
             operation,
@@ -1904,55 +2119,130 @@ class HybridCacheController(BaseHiCacheController):
         # Read non-KV derived sidecar pool, e.g. SWA, Mamba.
         self._page_transfer_sidecar(operation, kv_completed_pages)
 
-    def _page_transfer_sidecar(
+    def _page_transfer_state_overlap(self, operation: PrefetchOperation) -> None:
+        """SGLANG_HICACHE_PREFETCH_STATE_OVERLAP: read the sidecar pools on a
+        state reader thread now, assuming the KV completes, while this thread
+        reads the KV; _page_transfer_sidecar drops the result otherwise.
+
+        No thread waits for another while it holds a layout lease: the state
+        reader takes its own lease (a lease is per thread), this thread holds
+        one per KV storage batch only (_prefetch_batch_lease) and waits for
+        the state read after the last batch released it. (With a backend whose
+        page writes lease the layout themselves neither holds an outer lease;
+        _prefetch_reads_need_layout_lease.) A compaction waits
+        for every lease to be released and blocks new ones meanwhile, so
+        waiting for the state read under a lease could hang both (and the
+        allocating thread with them)."""
+        state_read = self._prefetch_state_pool.submit(
+            self._read_sidecar_pools_leased, operation, len(operation.hash_value)
+        )
+        try:
+            # KV pools and KV-derived pools: the completed page count.
+            kv_completed_pages = super()._page_transfer(operation)
+        except BaseException:
+            # Its host writes must end before the completion ack goes out.
+            try:
+                state_read.result()
+            except Exception:
+                pass
+            raise
+
+        # Outside any lease: waits for the state read, then sends the ack.
+        self._page_transfer_sidecar(operation, kv_completed_pages, state_read.result)
+
+    def _sidecar_read_wanted(
         self, operation: PrefetchOperation, kv_completed_pages: int
+    ) -> bool:
+        # Extra pools only after KV fully completes. If KV terminated early
+        # (IO failure, timeout, TP mismatch), skip extra IO entirely to avoid
+        # data misalignment. No sidecar read after the stop event either.
+        return (
+            operation.pool_transfers is not None
+            and not operation.is_terminated()
+            and not self.storage_stop_event.is_set()
+            and kv_completed_pages == len(operation.hash_value)
+        )
+
+    def _read_sidecar_pools_leased(
+        self, operation: PrefetchOperation, kv_completed_pages: int
+    ) -> dict:
+        """_read_sidecar_pools on a state reader thread, which needs its own
+        layout lease (a lease is per thread) unless the backend's page writes
+        lease the layout themselves."""
+        with self._prefetch_read_lease():
+            return self._read_sidecar_pools(operation, kv_completed_pages)
+
+    def _read_sidecar_pools(
+        self, operation: PrefetchOperation, kv_completed_pages: int
+    ) -> dict:
+        # KV-derived sidecar pools are handled in CacheController._page_transfer_kv_batch.
+        # Only handle non-KV-derived sidecar pools here.
+        transfers_nonkv = [
+            transfer
+            for transfer in operation.pool_transfers
+            if transfer.indices_from_pool != PoolName.KV
+        ]
+        sidecar_hashes = operation.sidecar_hash_values or operation.hash_value
+        sidecar_hit_pages = (
+            operation.sidecar_hit_pages
+            if operation.sidecar_hash_values is not None
+            else kv_completed_pages
+        )
+        trailing = (transfers_nonkv, sidecar_hashes, sidecar_hit_pages)
+        if self._prefetch_io_stepped():
+            # Reads finish in an order that differs by rank, and the scheduler
+            # drains the release queues by a rank-MIN count in queue order, so
+            # the sync thread releases a trimmed window tail when it publishes
+            # the completion, in agreed order (_publish_prefetch_ack).
+            trailing += (operation.deferred_host_releases.extend,)
+        self._sync_trailing_keys(*trailing)
+        self._resolve_sidecar_nonkv_derived_pool_transfers(operation)
+        try:
+            results = {}
+            for extra_info, transfers in _trailing_chain_groups(
+                operation.prefix_keys,
+                sidecar_hashes,
+                transfers_nonkv,
+                extra_info=_storage_read_extra(operation),
+            ):
+                results.update(
+                    self.storage_backend.batch_get_v2(transfers, extra_info=extra_info)
+                )
+            return count_pool_hits(results)
+        except Exception:
+            logger.exception(
+                "HiCache sidecar prefetch failed for request %s",
+                operation.request_id,
+            )
+            return {}
+
+    def _page_transfer_sidecar(
+        self,
+        operation: PrefetchOperation,
+        kv_completed_pages: int,
+        wait_sidecar: Optional[Callable[[], dict]] = None,
     ) -> None:
         if operation.pool_transfers is None:
             return
 
-        # Extra pools only after KV fully completes. If KV terminated early
-        # (IO failure, timeout, TP mismatch), skip extra IO entirely to avoid
-        # data misalignment.
+        # With wait_sidecar a state reader did the read under its own lease,
+        # and the caller holds none; otherwise the caller holds the lease the
+        # read needs (_prefetch_read_lease on the per-batch path).
         pool_hits: dict[str, int] = {}
-        # No sidecar read after the stop event either; its ack still goes out.
-        if (
-            not operation.is_terminated()
-            and not self.storage_stop_event.is_set()
-            and kv_completed_pages == len(operation.hash_value)
-        ):
-            # KV-derived sidecar pools are handled in CacheController._page_transfer_kv_batch.
-            # Only handle non-KV-derived sidecar pools here.
-            transfers_nonkv = [
-                transfer
-                for transfer in operation.pool_transfers
-                if transfer.indices_from_pool != PoolName.KV
-            ]
-            sidecar_hashes = operation.sidecar_hash_values or operation.hash_value
-            sidecar_hit_pages = (
-                operation.sidecar_hit_pages
-                if operation.sidecar_hash_values is not None
-                else kv_completed_pages
-            )
-            self._sync_trailing_keys(transfers_nonkv, sidecar_hashes, sidecar_hit_pages)
-            self._resolve_sidecar_nonkv_derived_pool_transfers(operation)
+        if self._sidecar_read_wanted(operation, kv_completed_pages):
+            if wait_sidecar is not None:
+                pool_hits = wait_sidecar()
+            else:
+                pool_hits = self._read_sidecar_pools(operation, kv_completed_pages)
+        elif wait_sidecar is not None:
+            # The KV fell short: drop the early read, as the serial path reads
+            # nothing, but let its host writes end before the ack lets the
+            # scheduler release the buffers.
             try:
-                results = {}
-                for extra_info, transfers in _trailing_chain_groups(
-                    operation.prefix_keys,
-                    sidecar_hashes,
-                    transfers_nonkv,
-                    extra_info=_storage_trace_extra(operation, include_request_id=True)
-                    or None,
-                ):
-                    results.update(
-                        self.storage_backend.batch_get_v2(
-                            transfers, extra_info=extra_info
-                        )
-                    )
-                pool_hits = count_pool_hits(results)
+                wait_sidecar()
             except Exception:
                 logger.exception(
-                    "HiCache sidecar prefetch failed for request %s",
+                    "HiCache overlapped sidecar prefetch failed for request %s",
                     operation.request_id,
                 )
         # Emit PrefetchAck to prefetch_sync_queue, even the operation has been canceled by the
@@ -1999,10 +2289,9 @@ class HybridCacheController(BaseHiCacheController):
             batch_host_indices = operation.host_indices[
                 start * self.page_size : (start + len(batch_hashes)) * self.page_size
             ]
-            trace_extra = _storage_trace_extra(operation, include_request_id=False)
             extra_info = HiCacheStorageExtraInfo(
                 prefix_keys=prefix_keys,
-                extra_info=trace_extra or None,
+                extra_info=_storage_write_extra(operation),
             )
             success = self.page_set_func(batch_hashes, batch_host_indices, extra_info)
             if not success:
@@ -2048,8 +2337,7 @@ class HybridCacheController(BaseHiCacheController):
                 operation.prefix_keys,
                 operation.hash_value,
                 backup_transfers,
-                extra_info=_storage_trace_extra(operation, include_request_id=False)
-                or None,
+                extra_info=_storage_write_extra(operation),
             ):
                 if self.storage_stop_event.is_set():
                     # Stopping: no new backend writes.
@@ -2102,9 +2390,14 @@ class HybridCacheController(BaseHiCacheController):
         if transfer.name == PoolName.MAMBA:
             return True
 
-        # Mooncake gives MHA draft and draft-SWA objects rank-specific keys.
-        # MLA/DeepSeek-V4 draft pools remain TP0-only.
-        if self.storage_backend_type == "mooncake" and transfer.name in (
+        # Mooncake (and a backend that says so) gives MHA draft and draft-SWA
+        # objects rank-specific keys. MLA/DeepSeek-V4 draft pools remain
+        # TP0-only.
+        rank_keyed = (
+            self.storage_backend_type == "mooncake"
+            or self.storage_backend.rank_keyed_mha_drafts is True
+        )
+        if rank_keyed and transfer.name in (
             PoolName.DRAFT,
             PoolName.DRAFT_SWA,
         ):
@@ -2163,6 +2456,7 @@ class HybridCacheController(BaseHiCacheController):
         pool_transfers: list[PoolTransfer],
         all_hashes: list[str],
         kv_hit_pages: int,
+        release: Optional[Callable[[list[PoolTransfer]], None]] = None,
     ) -> None:
         """Re-align trailing-page sidecar keys after KV hit truncation.
 
@@ -2171,6 +2465,9 @@ class HybridCacheController(BaseHiCacheController):
         hit range instead of the last N hashes of the original target range.
         For mamba (N=1) this is just the last hit page hash; for SWA (N>1) it
         is a sliding window of the last N hit pages.
+
+        A buffer tail the shorter hit leaves unused goes to release when
+        given, otherwise to append_host_mem_release at once.
         """
         for transfer in pool_transfers:
             if transfer.hit_policy == PoolHitPolicy.TRAILING_PAGES:
@@ -2198,14 +2495,16 @@ class HybridCacheController(BaseHiCacheController):
                 # transfer to match and release the tail now — otherwise the
                 # length mismatch makes batch_get_v2 fetch nothing and the
                 # whole window is silently lost downstream.
-                self.append_host_mem_release(
-                    extra_pools=[
-                        PoolTransfer(
-                            name=transfer.name,
-                            host_indices=transfer.host_indices[needed:],
-                        )
-                    ]
-                )
+                tail = [
+                    PoolTransfer(
+                        name=transfer.name,
+                        host_indices=transfer.host_indices[needed:],
+                    )
+                ]
+                if release is not None:
+                    release(tail)
+                else:
+                    self.append_host_mem_release(extra_pools=tail)
                 transfer.host_indices = transfer.host_indices[:needed]
 
     def _resolve_device_transfers(
@@ -2310,40 +2609,41 @@ class HybridCacheController(BaseHiCacheController):
         torch.distributed.all_gather_object(gathered, obj, group=group)
         return gathered
 
-    def prefetch_sync_thread_func(self) -> None:
-        """Synchronize progressive ACKs and publish PP ticket completion."""
-        while self._sync_thread_should_run():
-            try:
-                ack = self.prefetch_sync_queue.get(block=True, timeout=1)
-                if ack is None:
-                    continue
-                self._reduce_prefetch_ack(ack)
-                if not getattr(ack.operation, "is_pp_broadcast", False):
-                    self.ack_prefetch_queue.put(ack)
-                    continue
+    def _prefetch_pool_names(self) -> List[str]:
+        return self._host_pool_schema(self.prefetch_completion_sync_groups)
 
-                operation = ack.operation
-                if ack.completed_tokens is not None:
-                    operation.completed_tokens = ack.completed_tokens
-                if ack.pool_hits is not None:
-                    operation.pool_storage_result.update_extra_pool_hit_pages(
-                        ack.pool_hits
-                    )
-                    operation.pool_transfers_done = True
-                if not ack.completed_req:
-                    continue
+    def _publish_prefetch_ack(self, ack: PrefetchAck) -> None:
+        """Hand an agreed ack to the scheduler, or apply a PP ticket's ack to
+        its operation and publish the ticket's completion. Before an agreed
+        completion, release the window tails its sidecar read trimmed in
+        stepped mode (_read_sidecar_pools)."""
+        if ack.completed_req and getattr(ack.operation, "deferred_host_releases", None):
+            self.append_host_mem_release(
+                extra_pools=ack.operation.deferred_host_releases
+            )
+            ack.operation.deferred_host_releases = []
+        if not getattr(ack.operation, "is_pp_broadcast", False):
+            self.ack_prefetch_queue.put(ack)
+            return
 
-                with self.pp_prefetch_state_lock:
-                    state = self.pp_prefetch_states.get(operation.request_id)
-                    if state is None:
-                        continue
-                    operation.hash_value = operation.hash_value[
-                        : operation.completed_tokens // self.page_size
-                    ]
-                    operation.storage_hit_count = operation.completed_tokens
-                    state.ready_event.set()
-                    if state.release_requested:
-                        self._free_pp_prefetch_state(state)
-                        self.pp_prefetch_states.pop(operation.request_id, None)
-            except Empty:
-                continue
+        operation = ack.operation
+        if ack.completed_tokens is not None:
+            operation.completed_tokens = ack.completed_tokens
+        if ack.pool_hits is not None:
+            operation.pool_storage_result.update_extra_pool_hit_pages(ack.pool_hits)
+            operation.pool_transfers_done = True
+        if not ack.completed_req:
+            return
+
+        with self.pp_prefetch_state_lock:
+            state = self.pp_prefetch_states.get(operation.request_id)
+            if state is None:
+                return
+            operation.hash_value = operation.hash_value[
+                : operation.completed_tokens // self.page_size
+            ]
+            operation.storage_hit_count = operation.completed_tokens
+            state.ready_event.set()
+            if state.release_requested:
+                self._free_pp_prefetch_state(state)
+                self.pp_prefetch_states.pop(operation.request_id, None)

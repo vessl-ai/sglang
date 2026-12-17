@@ -2,6 +2,7 @@
 title: MiniMax-M3.1
 description: "Deploy MiniMax-M3.1-Flash with SGLang — the static-NVFP4 build of MiniMax's sparse-attention Mixture-of-Experts reasoning model, with its bundled DSpark draft or RadixArk's DFlash2 draft for speculative decoding, on NVIDIA and AMD."
 tag: NEW
+modalities: [text]
 ---
 
 ## Deployment
@@ -387,7 +388,7 @@ A man in a yellow shirt stands on the rear bumper of a yellow taxi, pressing clo
 
 **Supported topology**
 
-- **Same attention parallelism on both roles.** Prefill and decode must use the same `--tp` and `--attn-dp-size`. The sparse-index transfer cannot reshard across different attention TP sizes.
+- **Attention parallelism.** Prefill and decode may use different attention TP sizes, for example TP2 prefill servers behind a decode server with attention TP 1 (`--tp 8 --attn-dp-size 8`). Each prefill rank writes its KV heads into the decode page rows, and one prefill rank per decode rank sends the sparse index.
 - **Single pipeline stage.** PP must be 1, which DSpark also requires.
 - **Speculative decoding.** Run DSpark on both roles. DFlash2 is only supported in colocated serving.
 - **Transfer backend.** Mooncake over RDMA.
@@ -468,3 +469,133 @@ sgl-router \
 <Note>
 Correctness was validated on 1P1D with TP4 on each role (8×B300, Mooncake, DSpark on both roles, HiCache on prefill). GSM8K matched colocated serving, and `--disaggregation-enable-kv-checksum` reported no mismatch. The DP8 / TP1 / EP8 layout has not been benchmarked yet.
 </Note>
+
+**Measured layout for agentic traffic: four-GPU servers with DP4 / EP4.** On B300 nodes serving long multi-turn agentic sessions, one prefill server and one decode server per four GPUs was the fastest layout measured. Each server runs attention DP over four ranks and MegaMoE over four (`--tp 4 --attn-dp-size 4 --enable-dp-lm-head --ep 4`). One node holds a prefill server on GPUs 0–3 and a decode server on GPUs 4–7. Two nodes hold two prefill servers on one node and two decode servers plus the router on the other.
+
+```bash Prefill server (GPUs 0-3)
+FMHA_SM100_ALLOW_JIT=1 \
+SGLANG_OPT_DEEPGEMM_MEGA_MOE_NUM_MAX_TOKENS_PER_RANK=32768 \
+SGLANG_OPT_USE_BF16_ROUTER_GEMM=0 \
+SGLANG_FLASHINFER_AUTOTUNE_EXTEND=1 \
+SGLANG_DISAGG_PREFILL_EARLY_SEND_CACHED_PREFIX=0 \
+MM_SPARSE_PREFILL_Q8KV4_LOCALITY_DOMAINS=0 \
+SGLANG_DISAGGREGATION_BOOTSTRAP_TIMEOUT=1800 \
+SGLANG_DISAGGREGATION_WAITING_TIMEOUT=1800 \
+CUDA_VISIBLE_DEVICES=0,1,2,3 \
+sglang serve \
+  --model-path MiniMaxAI/MiniMax-M3.1-Flash \
+  --trust-remote-code \
+  --reasoning-parser minimax-m3 \
+  --tool-call-parser minimax-m3 \
+  --tp 4 --attn-dp-size 4 --enable-dp-lm-head --ep 4 \
+  --speculative-algorithm DSPARK \
+  --speculative-use-block-verification \
+  --speculative-draft-kv-cache-dtype fp8_e4m3 \
+  --cuda-graph-backend-prefill breakable \
+  --cuda-graph-backend-decode disabled \
+  --chunked-prefill-size 16384 \
+  --schedule-policy shortest-prefill-first \
+  --max-running-requests 128 \
+  --cuda-graph-max-bs-decode 128 \
+  --mem-fraction-static 0.8 \
+  --tokenizer-worker-num 8 \
+  --enable-hierarchical-cache --hicache-size 600 \
+  --disaggregation-mode prefill \
+  --disaggregation-transfer-backend mooncake \
+  --disaggregation-bootstrap-port 8998 \
+  --host 0.0.0.0 --port 31000
+```
+
+```bash Decode server (GPUs 4-7)
+FMHA_SM100_ALLOW_JIT=1 \
+SGLANG_OPT_DEEPGEMM_MEGA_MOE_NUM_MAX_TOKENS_PER_RANK=32768 \
+SGLANG_OPT_USE_BF16_ROUTER_GEMM=0 \
+SGLANG_DISAGGREGATION_BOOTSTRAP_TIMEOUT=1800 \
+SGLANG_DISAGGREGATION_WAITING_TIMEOUT=1800 \
+CUDA_VISIBLE_DEVICES=4,5,6,7 \
+sglang serve \
+  --model-path MiniMaxAI/MiniMax-M3.1-Flash \
+  --trust-remote-code \
+  --reasoning-parser minimax-m3 \
+  --tool-call-parser minimax-m3 \
+  --tp 4 --attn-dp-size 4 --enable-dp-lm-head --ep 4 \
+  --speculative-algorithm DSPARK \
+  --speculative-use-block-verification \
+  --speculative-dspark-block-size 7 \
+  --speculative-draft-kv-cache-dtype fp8_e4m3 \
+  --cuda-graph-backend-prefill breakable \
+  --chunked-prefill-size 32768 \
+  --max-running-requests 128 \
+  --cuda-graph-max-bs-decode 128 \
+  --mem-fraction-static 0.87 \
+  --tokenizer-worker-num 8 \
+  --disaggregation-decode-enable-radix-cache \
+  --disaggregation-mode decode \
+  --disaggregation-transfer-backend mooncake \
+  --disaggregation-bootstrap-port 8998 \
+  --dist-init-addr 127.0.0.1:24000 --nccl-port 24100 \
+  --host 0.0.0.0 --port 31001
+```
+
+The router sends each session to the same prefill DP rank, so the session finds its prefix in that rank's cache, and spreads decode by request count. The measurements used smg, the model gateway (`quay.io/vessl-ai/smg` 1.15.0):
+
+```bash Router
+smg \
+  --pd-disaggregation \
+  --prefill http://<prefill-host>:31000 8998 \
+  --decode http://<decode-host>:31001 \
+  --dp-aware \
+  --prefill-policy manual --assignment-mode min_load \
+  --routing-key-headers x-correlation-id \
+  --decode-policy power_of_two --power-of-two-load-metric least_requests \
+  --request-timeout-secs 1800 \
+  --host 0.0.0.0 --port 8000
+```
+
+Clients send a stable per-session `x-correlation-id` header. Repeat `--prefill` and `--decode` once per server when there are several. `--hicache-size` is per rank: 600 GB fits one prefill server per node (4 × 600 GB of host memory); with two prefill servers on one node use about 350 GB, or the shared Mooncake store below.
+
+Why these flags:
+
+- **DP4 / EP4 instead of TP4.** On B300, the decode verify step took 19.8 ms against 23.7 ms with TP4 and `flashinfer_trtllm_routed`. Decode throughput rose from about 156k–162k to 192k–194k tok/s per GPU, and the prefill server's throughput roughly doubled (about 56k to 121k tok/s, estimated from profiles).
+- **`SGLANG_OPT_USE_BF16_ROUTER_GEMM=0`** computes the MoE router in FP32, as the checkpoint stores it. In BF16 the output distribution drifts (KL about 0.05 at 64K–100K input, top-1 agreement 92%). The FP32 path runs on tensor cores and costs about 0.4% throughput.
+- **`--speculative-use-block-verification`** accepts more DSpark draft tokens without changing the output distribution: acceptance length 3.89 to 4.02 on coding prompts, and 2.89 to 2.95 across domains.
+- **Overlap scheduling stays on for prefill.** Turning it off left the prefill GPUs idle between steps (84.6% busy against 96.4% with it on).
+- **`MM_SPARSE_PREFILL_Q8KV4_LOCALITY_DOMAINS=0`** turns off the MSA locality placement. With it on, each prefill call builds a new workspace, startup takes about 17 minutes, and CUDA graphs can keep pointers to freed workspaces. It is worth about 0.4%.
+- **The two timeouts (1800 s).** Under bursts of long sessions, a request can wait more than the default 300 s for a decode KV slot. Prefill then gives up while waiting for decode to connect, decode times out waiting for KV, and the client request can hang without a response.
+
+Measured on B300 with AgentX agentic traffic (prompts median 85K tokens, prefix cache hit about 0.95), one hour per run, with the DSpark acceptance length fixed at 4.0:
+
+| Layout | Concurrent sessions | tok/s per GPU | TPOT p50 | TTFT p50 |
+| -- | -- | -- | -- | -- |
+| 1 node: 1 prefill + 1 decode server | 152 | 116,536 | 4.82 ms | 0.87 s |
+| 2 nodes: 2 prefill + 2 decode servers | 328 | 123,150 | 5.05 ms | 0.95 s |
+
+The one-node run predates block verification and the FP32 router and used NIXL transfer with acceptance fixed at 4.04. Both runs used an image with additional experimental scheduler patches and a DeepGEMM dev build (b23aba8); the `sgl-deep-gemm` 0.3.0 pinned here was 2–5% slower in MegaMoE.
+
+Prefill compute is the bottleneck in both layouts. Every prefill batch is full (4,096 new tokens per rank) while decode runs 10–13 requests per rank. More sessions only lengthen TTFT.
+
+**Pooling host memory across nodes for the prefill cache.** With two nodes, the prefill node's host memory alone does not hold the session prefixes: HiCache at 350 GB per rank reached a 0.915 hit rate. One Mooncake store, fed by the prefill ranks plus the idle host memory of the decode node, raised it to 0.953. Run a Mooncake master and store service processes on the decode node, and point the prefill servers at it in place of `--enable-hierarchical-cache`:
+
+```bash Prefill server with a shared Mooncake store
+MOONCAKE_MASTER=<decode-node-ip>:50051 \
+MOONCAKE_PROTOCOL=rdma \
+MOONCAKE_TE_META_DATA_SERVER=P2PHANDSHAKE \
+MOONCAKE_LOCAL_HOSTNAME=<this-node-ip> \
+MOONCAKE_GLOBAL_SEGMENT_SIZE=250gb \
+SGLANG_HICACHE_MOONCAKE_REUSE_TE=0 \
+sglang serve ... \
+  --enable-unified-cache-external-linker \
+  --unified-cache-external-linker-backend mooncake \
+  --unified-cache-external-linker-config '{"load_mode":"prefetch","enable_group_semantics":false}'
+```
+
+```bash Store service on the decode node (one per segment)
+MOONCAKE_MASTER=<decode-node-ip>:50051 MOONCAKE_PROTOCOL=rdma \
+MOONCAKE_TE_META_DATA_SERVER=P2PHANDSHAKE MOONCAKE_LOCAL_HOSTNAME=<decode-node-ip> \
+MOONCAKE_GLOBAL_SEGMENT_SIZE=600gb \
+python3 -m mooncake.mooncake_store_service --port 18080
+```
+
+- **`SGLANG_HICACHE_MOONCAKE_REUSE_TE=0`** gives the store its own transfer engine. When it shares the PD transfer engine, KV transfers fail with `Memory region not registered`.
+- **Containers need `--cap-add SYS_NICE`** for the store to bind memory to NUMA nodes. Without it, store setup fails (`mbind ... Operation not permitted`). The store service also loads the CUDA driver library, so run its container with the NVIDIA runtime even though it uses no GPU.
+- **Sizes are in GiB.** `MOONCAKE_GLOBAL_SEGMENT_SIZE=600gb` reserves 600 GiB. Leave room for the servers' own host memory when sizing the segments.

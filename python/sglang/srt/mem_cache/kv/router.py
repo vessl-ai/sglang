@@ -62,6 +62,9 @@ class KVLayer(msgspec.Struct, frozen=True, kw_only=True):
     def kv_scales(self):
         return self.view.get_kv_scale_buffer(self.view_layer_id)
 
+    def dequant_workspace(self):
+        return self.view.get_dequant_workspace()
+
     def store(self, layer, loc_info, cache_k, cache_v, *args, **kwargs) -> None:
         """Writes the layer's K and V at the ids of its sub-pool: the owner's
         (`full_loc`, else `loc`) or its window sub-pool's entry of
@@ -303,9 +306,9 @@ class KVLayerRouter:
 
     def wait_for_part(self, part: str) -> None:
         """Waits until a load-back has brought in every layer of the part on
-        this stage; layers land in order, so until its last. A part with no
-        layer on this stage (a pipeline stage without state layers) waits for
-        nothing."""
+        this stage: via the counter's independent part barrier when registered,
+        otherwise until the part's last layer. A part with no layer on this
+        stage (a pipeline stage without state layers) waits for nothing."""
         layer_ids = self._part_layer_ids[part]
         if layer_ids:
             self._wait(layer_ids[-1], part)
@@ -313,6 +316,10 @@ class KVLayerRouter:
     def _wait(self, layer_id: int, part: str) -> None:
         counter = self._pool.layer_transfer_counter
         if counter is not None and (part == KV_PART or self._parts_load_layer_wise):
+            if part != KV_PART:
+                wait_part = getattr(counter, "wait_part", None)
+                if wait_part is not None and wait_part(part):
+                    return
             counter.wait_until(layer_id - self._pool.start_layer)
 
     def sub_pools(self) -> Tuple[PublicSubPool, ...]:

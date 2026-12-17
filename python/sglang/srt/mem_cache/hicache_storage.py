@@ -54,6 +54,10 @@ class HiCacheStorageConfig:
 
     # Whole-page replication can differ from the target's attention layout.
     rank_replicated: Optional[bool] = None
+    # The controller filters storage I/O to pages owned by this rank.
+    kv_sharded_store: bool = False
+    # Page-interleaved File storage elects writers according to page placement.
+    storage_writer_override: Optional[bool] = None
 
     def __post_init__(self):
         if self.dcp_size < 1 or not 0 <= self.dcp_rank < self.dcp_size:
@@ -90,6 +94,8 @@ class HiCacheStorageConfig:
         MLA uses one writer per DCP shard in the first DCP group; with DCP
         disabled, MLA uses TP rank 0 and non-MLA uses every TP rank.
         """
+        if self.storage_writer_override is not None:
+            return self.storage_writer_override
         if self.unified_suffixes is not None and self.attn_cp_rank != 0:
             return False
         return not self.is_rank_replicated or self.tp_rank == self.dcp_rank
@@ -100,6 +106,36 @@ class HiCacheStorageExtraInfo:
     # Page hashes preceding the call's keys, from the sequence start;
     # prefix_keys + keys is one contiguous chain for KV batches and sidecars.
     prefix_keys: Optional[List[str]] = None
+    # Free-form per-call metadata. If the backend's consumes_kv_hints() is True,
+    # lookups (batch_exists, batch_exists_v2) and reads (batch_get_v1,
+    # batch_get_v2) for a request whose kv_hints has actions also carry:
+    #   "kv_hints": the request's KvHintsEnvelope (a msgspec Struct). It is
+    #       caller-supplied and unauthenticated; validate it before acting on it.
+    #   "storage_key_to_event_hash": only for a request with cache_salt or
+    #       extra_key. Maps each storage key to its KV event block ID, as
+    #       unsigned 64-bit (events carry the same value as signed int64), in
+    #       this rank's event format whether or not it publishes events. An
+    #       empty map means the prefix could not be verified, so treat those
+    #       pages as unbound. Without the map, the ID is int(storage_key[:16], 16).
+    # Legacy batch_get() takes no extra_info, so a "dynamic" backend needs
+    # extra_config interface_v1=1 for its primary KV reads to carry hints.
+    # With --hicache-host-memory-mode buffer_only and PP > 1, prefetch reads use
+    # PP0's entries, kept only where the local backend also opts in. Lookups
+    # and other prefetches decide on each rank.
+    # Decode-side lookups carry request_id "__storage_hit_query__".
+    # If the backend's publishes_kv_events is True and this rank's
+    # kv_event_shard is in range, the writes of a tree backup and the reads
+    # (not the lookups) of a prefetch also carry, independent of kv_hints:
+    #   "kv_event_metadata": maps each storage page key to the single-page
+    #       BlockStored the framework would publish for that page (hash,
+    #       parent, token ids, cache salt, LoRA name and, in the Dynamo format,
+    #       the caller's request_cache_salt when it differs from the cache
+    #       salt), without session or multimodal routing labels. A missing
+    #       page, or an empty map, means "do not advertise that page". A
+    #       prefetch read's map covers the hit pages all ranks agreed on.
+    #       Decode-offload backups and PP > 1 carry none. In buffer mode, the
+    #       KV pool's write (with its sidecars) or an all-pages pool's write
+    #       beside a logical KV carries it; trailing-window writes carry none.
     extra_info: Optional[dict] = None
 
 
@@ -192,6 +228,8 @@ class PoolTransfer:
     # BLOCK_GROUPS geometry: FULL pages per block and keys (pages) per group.
     block_pages: int = 0
     group_pages: int = 0
+    # Logical-page KV sharding: owner class of the first page; owners cycle.
+    start_owner: Optional[int] = None
 
     def __post_init__(self):
         self.name = host_pool_name(self.name)
@@ -383,6 +421,84 @@ class HiCacheStorage(ABC):
     It abstracts the underlying storage mechanism, allowing different implementations to be used.
     """
 
+    def consumes_kv_hints(self) -> bool:
+        """Whether lookups and reads should carry request kv_hints in extra_info.
+
+        Off by default: binding storage keys to event IDs rehashes the
+        request's prefix on the scheduler. Legacy batch_get() never carries
+        them; see HiCacheStorageExtraInfo.extra_info. Keep the answer the
+        same on every PP rank: buffer_only PP prefetch tickets carry PP0's
+        hint metadata, so a later stage that opts in alone gets none there.
+        """
+        return False
+
+    # A backend that keys objects by its own rank (not by the shared object)
+    # must back up on every rank, even where is_storage_writer elects one
+    # writer for rank-replicated KV such as MLA.
+    requires_rank_local_backup = False
+    # Where HiCache does elect one writer, the backend keys MHA draft and
+    # draft-SWA pools by rank, so every rank backs them up (see
+    # HybridCacheController.should_backup).
+    rank_keyed_mha_drafts = False
+
+    # Opt-in: the backend reports its own residency as KV events, published
+    # by the scheduler's KV event publisher. The value must be identical on
+    # every rank and fixed for the backend's lifetime: it adds a column to the
+    # HiCache cross-rank sync and, when any rank has events, an object gather
+    # over the attention groups. Such a backend must be configured at launch
+    # (no runtime attach or detach) and requires PP=1 and no DCP.
+    publishes_kv_events = False
+    # Which attention shard this rank's events describe, in
+    # [0, kv_event_shard_count), and how many shards must all hold a page
+    # before it is published. Ranks whose shard is out of range (e.g.
+    # replicas of a shard) are ignored, but the publishing rank (attention
+    # TP and CP rank 0) must be in range: its events carry the identities.
+    kv_event_shard = 0
+    kv_event_shard_count = 1
+
+    def pending_kv_events(self) -> int:
+        """Count events queued for take_kv_events(); called each sync step."""
+        return 0
+
+    def take_kv_events(self) -> list:
+        """Hand over queued residency events, from the scheduler thread.
+
+        Only single-page BlockStored/BlockRemoved built from the
+        "kv_event_metadata" this backend received, with ownership set to the
+        backend's name (see BlockStored.ownership) and medium to its tier. A
+        page is published once every attention shard has stored it, and
+        removed once any shard has removed it.
+        """
+        return []
+
+    def get_kv_hint_source(self) -> Optional[dict]:
+        """Describe this rank's backend-owned router source, without starting IO.
+
+        Describes configured addresses, not socket readiness or residency.
+        Return None without one; only the owner rank of a shared source
+        reports it. Keys: "dp_rank" (int), "capabilities" (list of str, e.g.
+        "router_hint"), "source_control_endpoint" ("tcp://host:port"), and,
+        for a backend that publishes KV events, "cache_owner_id" (str, the
+        identity its events belong to; the event topic is derived from it).
+        """
+        return None
+
+    # Whether every host pool write this backend makes on a read (batch_get_v2,
+    # read_pages_into_host) goes through the host pool's
+    # set_from_flat_data_page, which on a shared host layout leases the layout
+    # and maps the logical page to its physical page itself. Then a prefetch
+    # needs no layout lease of its own around these calls. False (the default)
+    # means the backend may write host memory by physical address (e.g. from
+    # get_page_buffer_meta), which is valid only under the caller's lease.
+    host_writes_lease_per_page = False
+
+    # Whether reads (batch_get_v2, read_pages_into_host and the other get
+    # calls) may run on several threads at once, each with its own keys and
+    # host pages. SGLANG_HICACHE_PREFETCH_IO_CONCURRENCY > 1 and
+    # SGLANG_HICACHE_PREFETCH_STATE_OVERLAP issue them so and refuse to start
+    # with a backend that does not declare it.
+    supports_concurrent_reads = False
+
     # todo, the page size of storage backend does not have to be the same as the same as host memory pool
     def register_mem_pool_host(self, mem_pool_host: HostKVCache):
         self.mem_pool_host = mem_pool_host
@@ -562,6 +678,9 @@ class HiCacheStorage(ABC):
     def clear(self) -> None:
         pass
 
+    def close(self) -> None:
+        pass
+
     def get_stats(self):
         return None
 
@@ -638,6 +757,11 @@ class HiCacheStorageFailureInjector(HiCacheStorage):
         self._random_delay_limit = random_delay_limit
         self._failure_prob = failure_prob
 
+    @property
+    def supports_concurrent_reads(self) -> bool:
+        # The injection itself keeps per-thread state only.
+        return getattr(self._backend, "supports_concurrent_reads", False)
+
     def _thread_local_random(self) -> random.Random:
         # We cannot use random.uniform() or random.random() directly, because
         # TP/PP ranks have the same random seed at startup, so they would produce
@@ -662,6 +786,38 @@ class HiCacheStorageFailureInjector(HiCacheStorage):
                 logger.debug(f"Inject failure in {func_name}")
                 return True
         return False
+
+    def consumes_kv_hints(self) -> bool:
+        return self._backend.consumes_kv_hints()
+
+    @property
+    def requires_rank_local_backup(self) -> bool:
+        return self._backend.requires_rank_local_backup
+
+    @property
+    def rank_keyed_mha_drafts(self) -> bool:
+        return self._backend.rank_keyed_mha_drafts
+
+    @property
+    def publishes_kv_events(self) -> bool:
+        return self._backend.publishes_kv_events
+
+    @property
+    def kv_event_shard(self) -> int:
+        return self._backend.kv_event_shard
+
+    @property
+    def kv_event_shard_count(self) -> int:
+        return self._backend.kv_event_shard_count
+
+    def pending_kv_events(self) -> int:
+        return self._backend.pending_kv_events()
+
+    def take_kv_events(self) -> list:
+        return self._backend.take_kv_events()
+
+    def get_kv_hint_source(self) -> Optional[dict]:
+        return self._backend.get_kv_hint_source()
 
     def register_mem_pool_host(self, mem_pool_host: HostKVCache):
         self._backend.register_mem_pool_host(mem_pool_host)
@@ -812,7 +968,55 @@ class HiCacheStorageFailureInjector(HiCacheStorage):
         self._backend.close()
 
 
+class FileReadStats:
+    """Page files and bytes the file backend has read (successful reads
+    only), and for the reader process its calls, read time and the copy
+    time into the host pool (SGLANG_HICACHE_FILE_READ_LOG).
+
+    Counted per reading thread: a prefetch IO thread reads one operation at
+    a time, so a snapshot before and after it on that thread is that
+    operation's reads even when several operations read at once
+    (SGLANG_HICACHE_PREFETCH_IO_CONCURRENCY)."""
+
+    def __init__(self):
+        self._local = threading.local()
+
+    def _counts(self) -> list:
+        counts = getattr(self._local, "counts", None)
+        if counts is None:
+            # files, bytes, process calls, process read s, process copy s
+            counts = self._local.counts = [0, 0, 0, 0.0, 0.0]
+        return counts
+
+    def add(self, num_bytes: int) -> None:
+        counts = self._counts()
+        counts[0] += 1
+        counts[1] += num_bytes
+
+    def add_process_call(
+        self, files: int, num_bytes: int, read_s: float, copy_s: float
+    ) -> None:
+        counts = self._counts()
+        counts[0] += files
+        counts[1] += num_bytes
+        counts[2] += 1
+        counts[3] += read_s
+        counts[4] += copy_s
+
+    def snapshot(self) -> tuple:
+        """(files, bytes, process calls, process read s, process copy s)
+        read on this thread."""
+        return tuple(self._counts())
+
+
 class HiCacheFile(HiCacheStorage):
+    # Reads write the host pool through set_from_flat_data_page, or through a
+    # linear view only for a pool without a shared layout (_host_page).
+    host_writes_lease_per_page = True
+    # Each read opens its own files and stages its own pages; the reader
+    # process gives each concurrent call its own helper (FileReadProcessPool).
+    supports_concurrent_reads = True
+
     def _init_config_suffix(self, storage_config: HiCacheStorageConfig) -> None:
         """Derive the per-deployment key suffix from the storage config."""
         self._unified_suffixes = None
@@ -910,7 +1114,7 @@ class HiCacheFile(HiCacheStorage):
         attn_cp_rank = storage_config.attn_cp_rank
 
         if not os.path.exists(self.file_path) and tp_rank == 0 and attn_cp_rank == 0:
-            os.makedirs(self.file_path)
+            os.makedirs(self.file_path, exist_ok=True)
             logger.info(f"Created HiCacheFile storage directory at {self.file_path}")
 
         # Metadata cache positive lookup toggle & TTL
@@ -957,10 +1161,51 @@ class HiCacheFile(HiCacheStorage):
             self.file_path,
             owned_suffixes=owned_suffixes,
             tp_rank=tp_rank,
+            allow_eviction=not storage_config.kv_sharded_store,
             extra_config=storage_config.extra_config,
             on_evict=(
                 self.metadata_cache.remove if self.metadata_cache is not None else None
             ),
+        )
+
+        # SGLANG_HICACHE_FILE_READ_PROCESS: page-file reads in a reader
+        # process per rank (storage/file/read_process.py).
+        self._read_process = None
+        self._host_page_info: dict = {}
+        if envs.SGLANG_HICACHE_FILE_READ_PROCESS.get():
+            if self._unified_suffixes is not None:
+                logger.warning(
+                    "SGLANG_HICACHE_FILE_READ_PROCESS does not cover unified "
+                    "file storage keys; reading in process."
+                )
+            else:
+                from sglang.srt.mem_cache.storage.file.read_process import (
+                    FileReadProcess,
+                    FileReadProcessPool,
+                )
+
+                options = dict(
+                    threads=max(0, envs.SGLANG_HICACHE_FILE_READ_WORKERS.get()) or 8,
+                    timeout_s=envs.SGLANG_HICACHE_FILE_READ_PROCESS_TIMEOUT.get(),
+                    name=f"tp{tp_rank}",
+                )
+                # One helper per storage call that can run at once: each
+                # concurrent prefetch reads its KV, and with the state overlap
+                # its state pools beside it. Any helper may serve any call, so
+                # each one's staging grows to the largest batch it has read:
+                # up to helpers x the largest KV batch of memfd per rank.
+                helpers = max(1, envs.SGLANG_HICACHE_PREFETCH_IO_CONCURRENCY.get()) * (
+                    2 if envs.SGLANG_HICACHE_PREFETCH_STATE_OVERLAP.get() else 1
+                )
+                if helpers > 1:
+                    process = FileReadProcessPool(helpers, **options)
+                else:
+                    process = FileReadProcess(**options)
+                if process.start():
+                    self._read_process = process
+        # SGLANG_HICACHE_FILE_READ_LOG: count what the reads read.
+        self.read_stats = (
+            FileReadStats() if envs.SGLANG_HICACHE_FILE_READ_LOG.get() else None
         )
 
     def _validate_unified_page_bytes(self, page_bytes: int) -> None:
@@ -1063,6 +1308,9 @@ class HiCacheFile(HiCacheStorage):
                 buf = memoryview(target_location.view(torch.uint8).contiguous().numpy())
                 if f.readinto(buf) != expected:
                     raise IOError(f"Short read for {suffixed}")
+            read_stats = getattr(self, "read_stats", None)
+            if read_stats is not None:
+                read_stats.add(expected)
             self._evictor.touch(suffixed, tensor_path)
             if self.metadata_cache is not None:
                 self.metadata_cache.add(suffixed)
@@ -1079,12 +1327,295 @@ class HiCacheFile(HiCacheStorage):
         target_locations: List[torch.Tensor],
         target_sizes: Optional[Any] = None,
     ) -> List[torch.Tensor | None]:
+        targets = target_locations or [None] * len(keys)
+        if self._process_usable() and self._distinct_targets(targets):
+            out = self._batch_get_process(keys, targets)
+            if out is not None:
+                return out
         return [
             self.get(key, target_location)
-            for key, target_location in zip(
-                keys, target_locations or [None] * len(keys)
-            )
+            for key, target_location in zip(keys, targets)
         ]
+
+    # ---- SGLANG_HICACHE_FILE_READ_PROCESS ----
+
+    def _process_usable(self) -> bool:
+        process = getattr(self, "_read_process", None)
+        return process is not None and not process.broken
+
+    @staticmethod
+    def _distinct_targets(targets: list) -> bool:
+        """True when no two targets share memory, so the process path's
+        copies cannot overlap; otherwise batch_get reads them one by one,
+        which leaves the last read in a shared target, as before."""
+        if any(t is None for t in targets):
+            return False
+        ptrs = [t.data_ptr() for t in targets]
+        return len(set(ptrs)) == len(ptrs)
+
+    def close(self) -> None:
+        process = getattr(self, "_read_process", None)
+        if process is not None:
+            process.close()
+            self._read_process = None
+
+    def _process_read(self, storage_keys: List[str], sizes: List[int], consume):
+        """Read the keys' page files in the reader process, do the
+        bookkeeping _get_file does per page (evictor touch, metadata cache,
+        the failed-fetch warning), then return (consume(result),). consume
+        copies out of the shared staging buffer and runs under the reader's
+        lock, so no other read can overwrite staging meanwhile. None when the
+        process is unusable (the caller then reads in process). A missing
+        file, a file of another size, a short read or another OS error counts
+        as a missing page, as in _get_file."""
+        process = self._read_process
+        if process is None or process.broken:
+            return None
+        suffixed = [self._get_suffixed_key(key) for key in storage_keys]
+        paths = [os.path.join(self.file_path, f"{name}.bin") for name in suffixed]
+
+        def bookkeep_and_consume(result):
+            self._process_bookkeeping(sizes, suffixed, paths, result)
+            t0 = time.perf_counter()
+            out = consume(result)
+            if self.read_stats is not None:
+                self.read_stats.add_process_call(
+                    result.read_files,
+                    result.read_bytes,
+                    result.read_s,
+                    time.perf_counter() - t0,
+                )
+            return out
+
+        return process.read(list(zip(paths, sizes)), bookkeep_and_consume)
+
+    def _process_bookkeeping(self, sizes, suffixed, paths, result) -> None:
+        from sglang.srt.mem_cache.storage.file.read_process import STATUS_READ
+
+        evict_on = getattr(self._evictor, "_eviction_enabled", True)
+        read_files = read_bytes = 0
+        for i, status in enumerate(result.status):
+            if status == STATUS_READ:
+                read_files += 1
+                read_bytes += sizes[i]
+                if evict_on:
+                    self._evictor.touch(suffixed[i], paths[i])
+                if self.metadata_cache is not None:
+                    self.metadata_cache.add(suffixed[i])
+                continue
+            if self.metadata_cache is not None:
+                self.metadata_cache.remove(suffixed[i])
+            error = result.errors.get(i)
+            if error is None:
+                logger.warning(
+                    f"Failed to fetch {suffixed[i]} from HiCacheFile storage."
+                )
+            else:
+                logger.warning(
+                    "Failed to fetch %s from HiCacheFile storage (reader process: %s).",
+                    suffixed[i],
+                    error,
+                )
+        result.read_files = read_files
+        result.read_bytes = read_bytes
+
+    def _host_page(self, host_pool):
+        """(host_pool, page bytes, page dtype, linear view or None), cached.
+        The linear view is a (slots, page bytes) uint8 tensor over the pool's
+        memory such that the page at host index k * page_size is row k; it
+        exists when get_data_page(flat=True) is a contiguous view of one
+        storage with pages one page apart. The file bytes of a page are
+        get_data_page(flat=True)'s bytes (that is what _write_page stores),
+        so copying them into the page's row is exactly
+        set_from_flat_data_page. Other layouts copy page by page.
+
+        A pool with a shared host layout (shared_allocation_domain, or the
+        _shared_backing it comes from; pool_host/unified.py) gets no linear
+        view: its host indices are logical pages that compaction moves
+        between physical pages, so a row of one moment is another page's
+        memory later and a mapping probed once cannot be cached. Its writes
+        go through set_from_flat_data_page, which leases the layout and maps
+        each page itself (HiCacheStorage.host_writes_lease_per_page)."""
+        info = self._host_page_info.get(id(host_pool))
+        if info is not None and info[0] is host_pool:
+            return info
+        dummy = host_pool.get_dummy_flat_data_page()
+        page_bytes = dummy.numel() * dummy.element_size()
+        view = None
+        if not self._shared_host_layout(host_pool):
+            view = self._linear_host_view(host_pool, page_bytes)
+        info = (host_pool, page_bytes, dummy.dtype, view)
+        self._host_page_info[id(host_pool)] = info
+        return info
+
+    @staticmethod
+    def _shared_host_layout(host_pool) -> bool:
+        """Whether the pool's host indices are logical pages of a shared host
+        layout, which compaction moves between physical pages."""
+        return (
+            getattr(host_pool, "shared_allocation_domain", None) is not None
+            or getattr(host_pool, "_shared_backing", None) is not None
+        )
+
+    @staticmethod
+    def _linear_host_view(host_pool, page_bytes: int):
+        """_host_page's linear view of a pool without a shared host layout,
+        or None when its pages are not one page apart in one storage."""
+        view = None
+        try:
+            ps = getattr(host_pool, "page_size", 1) or 1
+            p0 = host_pool.get_data_page(0, flat=True)
+            p1 = host_pool.get_data_page(ps, flat=True)
+            storage = p0.untyped_storage()
+            if (
+                p0.is_contiguous()
+                and p1.is_contiguous()
+                and p0.numel() * p0.element_size() == page_bytes
+                and p1.untyped_storage().data_ptr() == storage.data_ptr()
+                and p1.data_ptr() - p0.data_ptr() == page_bytes
+            ):
+                base = p0.data_ptr() - storage.data_ptr()
+                slots = (storage.nbytes() - base) // page_bytes
+                last = getattr(host_pool, "size", 0) // ps - 1
+                if last <= 0 or (
+                    last < slots
+                    and host_pool.get_data_page(last * ps, flat=True).data_ptr()
+                    == p0.data_ptr() + last * page_bytes
+                ):
+                    view = torch.empty(0, dtype=torch.uint8, device=p0.device).set_(
+                        storage, base, (slots, page_bytes), (page_bytes, 1)
+                    )
+        except Exception:
+            view = None
+        return view
+
+    def _copy_into_host(
+        self, host_pool, result, first_tokens: torch.Tensor, rows: List[int]
+    ) -> None:
+        """Copy the staged pages ``rows`` (indices into the read) into the host
+        pool at ``first_tokens[row]``: one index_copy_ for a linear pool."""
+        if not rows:
+            return
+        _, page_bytes, dtype, view = self._host_page(host_pool)
+        ps = getattr(host_pool, "page_size", 1) or 1
+        n = len(result.status)
+        staged = result.staging[: n * page_bytes].view(n, page_bytes)
+        if view is not None:
+            sel = torch.tensor(rows, dtype=torch.long)
+            firsts = first_tokens.index_select(0, sel).to(torch.long)
+            slots = firsts // ps
+            if bool((firsts % ps == 0).all()) and int(slots.max()) < view.shape[0]:
+                src = staged if len(rows) == n else staged.index_select(0, sel)
+                view.index_copy_(0, slots.to(view.device), src)
+                return
+        for row in rows:
+            host_pool.set_from_flat_data_page(
+                int(first_tokens[row]), staged[row].view(dtype)
+            )
+
+    def read_pages_into_host(
+        self,
+        keys: List[str],
+        host_pool,
+        host_indices: torch.Tensor,
+        is_terminated,
+        page_size: Optional[int] = None,
+    ) -> Optional[int]:
+        """KV pages through the reader process, copied straight into the host
+        pool at host_indices[i * page_size]. Returns how many leading pages
+        were copied (as the controller's page loop does: up to the first
+        missing page, none once terminated), or None when the reader process
+        is off or unusable."""
+        from sglang.srt.mem_cache.storage.file.read_process import STATUS_READ
+
+        if not keys or not self._process_usable():
+            return None
+        _, page_bytes, _, _ = self._host_page(host_pool)
+        span = page_size or l3_page_span(host_pool)
+
+        def copy(result) -> int:
+            lead = next(
+                (i for i, status in enumerate(result.status) if status != STATUS_READ),
+                len(keys),
+            )
+            if is_terminated():
+                lead = 0
+            first_tokens = host_indices.reshape(-1, span)[:, 0]
+            self._copy_into_host(host_pool, result, first_tokens, list(range(lead)))
+            return lead
+
+        out = self._process_read(keys, [page_bytes] * len(keys), copy)
+        return out[0] if out is not None else None
+
+    def _batch_get_process(self, keys, targets) -> Optional[list]:
+        """batch_get through the reader process into the given targets."""
+        from sglang.srt.mem_cache.storage.file.read_process import STATUS_READ
+
+        sizes = [t.numel() * t.element_size() for t in targets]
+
+        def copy(result) -> list:
+            pages = []
+            for i, target in enumerate(targets):
+                if result.status[i] != STATUS_READ:
+                    pages.append(None)
+                    continue
+                offset = result.offsets[i]
+                target.view(torch.uint8).reshape(-1).copy_(
+                    result.staging[offset : offset + sizes[i]]
+                )
+                pages.append(target)
+            return pages
+
+        out = self._process_read(keys, sizes, copy)
+        return out[0] if out is not None else None
+
+    def _batch_read_v2_process(
+        self, transfers: List[PoolTransfer]
+    ) -> dict[str, List[bool]]:
+        """batch_get_v2 through the reader process. Same per-page results as
+        _batch_io_v2 with _read_page: every key is read, each page read is
+        copied to its host offset, a missing page is False (and the rest are
+        still copied)."""
+        from sglang.srt.mem_cache.storage.file.read_process import STATUS_READ
+
+        results: dict[str, List[bool]] = {}
+        for transfer in transfers:
+            host_pool = self.registered_pools[transfer.name]
+            keys = transfer.keys or []
+            span = l3_page_span(host_pool)
+            host_indices = transfer.host_indices
+            if host_indices is None or host_indices.numel() != len(keys) * span:
+                logger.error(
+                    "%s indices length mismatch for %s: expected %s, got %s",
+                    "_read_page",
+                    transfer.name,
+                    len(keys) * span,
+                    host_indices.numel() if host_indices is not None else 0,
+                )
+                results[transfer.name] = [False] * len(keys)
+                continue
+            if not keys:
+                results[transfer.name] = []
+                continue
+            _, page_bytes, _, _ = self._host_page(host_pool)
+            storage_keys = [self._log_key(transfer.name, key) for key in keys]
+
+            def copy(result, host_pool=host_pool, host_indices=host_indices, span=span):
+                ok = [status == STATUS_READ for status in result.status]
+                self._copy_into_host(
+                    host_pool,
+                    result,
+                    host_indices.reshape(-1, span)[:, 0],
+                    [i for i, read in enumerate(ok) if read],
+                )
+                return ok
+
+            out = self._process_read(storage_keys, [page_bytes] * len(keys), copy)
+            if out is None:  # process unusable: this pool in process
+                results.update(self._batch_io_v2([transfer], self._read_page))
+                continue
+            results[transfer.name] = out[0]
+        return results
 
     def set(
         self,
@@ -1329,6 +1860,8 @@ class HiCacheFile(HiCacheStorage):
         transfers: List[PoolTransfer],
         extra_info: Optional[HiCacheStorageExtraInfo] = None,
     ) -> dict[str, List[bool]]:
+        if self._process_usable():
+            return self._batch_read_v2_process(transfers)
         return self._batch_io_v2(transfers, self._read_page)
 
     def batch_set_v2(
@@ -1352,3 +1885,30 @@ class HiCacheFile(HiCacheStorage):
         except Exception as e:
             logger.error(f"Failed to clear HiCacheFile storage: {e}")
             return False
+
+
+class HiCacheEngramStorage(ABC):
+    """Storage for one immutable Engram byte-row table.
+
+    This is independent of the KV page/key interface. Models own row IDs,
+    dtypes, scales and collectives; the backend owns the table and its transfers.
+    Initialize after weight loading and warm up lookup before graph capture.
+    """
+
+    @abstractmethod
+    def initialize(self, rows: torch.Tensor) -> None:
+        """Copy a CPU uint8 [num_rows, row_bytes] matrix into owned storage."""
+
+    @abstractmethod
+    def lookup(self, ids: torch.Tensor) -> torch.Tensor:
+        """Return uint8 [*ids.shape, row_bytes] on the IDs' device.
+
+        IDs are int32/int64 table-local rows; -1 produces a zero row. CPU lookup
+        is synchronous; CUDA lookup is ordered on the caller's current stream
+        and supports graph replay after warmup. The caller orders cross-stream
+        consumers and keeps the table alive until GPU work and graphs finish.
+        """
+
+    @abstractmethod
+    def close(self) -> None:
+        """Release storage after all lookups and captured graphs have finished."""

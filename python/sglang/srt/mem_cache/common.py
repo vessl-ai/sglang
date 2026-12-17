@@ -7,16 +7,13 @@ from typing import TYPE_CHECKING, Any, NamedTuple, Optional, cast
 import numpy as np
 import torch
 
-from sglang.kernels.ops.memory.common import (
-    _get_last_loc_safe_kernel as _get_last_loc_safe_kernel,
-)
-from sglang.kernels.ops.memory.common import get_last_loc_kernel as get_last_loc_kernel
 from sglang.srt.environ import envs
 from sglang.srt.layers.cp.base import is_cp_sharded_padded
 from sglang.srt.layers.cp.utils import (
     get_cp_sharded_padded,
     get_cp_sharded_padded_cache_indices,
 )
+from sglang.srt.managers.mm_cache_proof import is_mm_page_proof_namespace
 from sglang.srt.mem_cache.allocator.page_interleave import page_interleave_shard_size
 from sglang.srt.mem_cache.base_prefix_cache import (
     BasePrefixCache,
@@ -34,7 +31,7 @@ from sglang.srt.runtime_context import get_serving, get_spec
 from sglang.srt.utils.common import ceil_align
 
 if TYPE_CHECKING:
-    from sglang.srt.managers.schedule_batch import Req
+    from sglang.srt.managers.req import Req
     from sglang.srt.mem_cache.allocator import BaseTokenToKVPoolAllocator
     from sglang.srt.mem_cache.unified_radix_cache import UnifiedRadixCache
 
@@ -147,11 +144,16 @@ def _req_radix_key(
         key_limit = (
             max_prefix_len if key_limit is None else min(key_limit, max_prefix_len)
         )
+    # Avoid a factory call and keyword dispatch on each prefix probe.
+    if is_mm_page_proof_namespace(req.cache_salt):
+        token_ids = req.cache_key_token_ids(token_ids)
     return RadixKey(
-        token_ids=token_ids,
-        extra_key=req.extra_key,
-        limit=key_limit,
-        cache_salt=req.cache_salt,
+        token_ids,
+        req.extra_key,
+        False,  # is_bigram
+        key_limit,
+        req.cache_salt,
+        req._user_cache_salt,
     )
 
 
@@ -175,10 +177,31 @@ def storage_prefetch_end(
     return len(_req_radix_key(tree_cache, req, token_ids, max_prefix_len))
 
 
+def prefill_load_tokens(
+    seqlen: int, matched: int, storage_span: Optional[tuple[int, int]]
+) -> int:
+    """Prefill tokens a waiting request adds to the load: its sequence less the
+    matched prefix and the storage hit its prefetch has confirmed, in flight or
+    staged. Ranking counts a storage hit only once it is staged; the load counts
+    it from confirmation, and a revoked or failed prefetch drops its span, so
+    the next reading charges the full work."""
+    uncached = max(0, seqlen - matched)
+    if storage_span is not None:
+        start, end = storage_span
+        uncached -= max(0, min(end, seqlen) - max(start, matched))
+    return uncached
+
+
+def request_token_ids(req: Req) -> array:
+    """origin_input_ids + output_ids, without the copy while the request has no
+    output. The result may be origin_input_ids itself: read it, do not extend it."""
+    if not req.output_ids:
+        return req.origin_input_ids
+    return req.origin_input_ids + req.output_ids
+
+
 def touch_waiting_prefix(req: Req, tree_cache: BasePrefixCache) -> None:
-    tree_cache.touch_prefix(
-        _req_radix_key(tree_cache, req, req.origin_input_ids + req.output_ids)
-    )
+    tree_cache.touch_prefix(_req_radix_key(tree_cache, req, request_token_ids(req)))
 
 
 def match_kv_cache(
@@ -192,7 +215,7 @@ def match_kv_cache(
 ) -> MatchResult:
     """Match token_ids against tree_cache and adopt the hit as req's prefix."""
     if token_ids is None:
-        token_ids = req.origin_input_ids + req.output_ids
+        token_ids = request_token_ids(req)
 
     match_result = tree_cache.match_prefix(
         MatchPrefixParams(

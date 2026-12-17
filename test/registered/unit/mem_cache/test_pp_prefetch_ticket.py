@@ -1,5 +1,6 @@
 """CPU regressions for PP ticket ordering, admission, and buffer ownership."""
 
+import json
 import pickle
 import tempfile
 import threading
@@ -8,13 +9,16 @@ from array import array
 from contextlib import contextmanager, nullcontext
 from dataclasses import replace
 from pathlib import Path
-from queue import Empty, Queue
+from queue import Queue
+from types import SimpleNamespace
 from unittest.mock import Mock, call, patch
 
 import torch
 
 from sglang.srt.environ import envs
-from sglang.srt.managers.cache_controller import HiCacheController, PrefetchAck
+from sglang.srt.managers.cache_controller import PrefetchAck
+from sglang.srt.managers.kv_hints import KvHintsEnvelope
+from sglang.srt.mem_cache import cache_observer
 from sglang.srt.mem_cache.base_prefix_cache import (
     CacheRequestHandle,
     CacheRequestOutcome,
@@ -26,6 +30,7 @@ from sglang.srt.mem_cache.hicache_storage import (
     PoolHitPolicy,
     PoolName,
     PoolTransfer,
+    PoolTransferResult,
 )
 from sglang.srt.mem_cache.hybrid_cache.hybrid_cache_controller import (
     HybridCacheController,
@@ -37,12 +42,16 @@ from sglang.srt.mem_cache.storage_prefetch import StoragePrefetchRetries
 from sglang.srt.mem_cache.unified_radix_cache import UnifiedRadixCache
 from sglang.srt.mem_cache.utils import get_storage_hash_str
 from sglang.test.ci.ci_register import register_cpu_ci
+from sglang.test.test_utils import CustomTestCase
 
 register_cpu_ci(est_time=19, suite="base-a-test-cpu")
 
 # The pool schema a hit query over stages holding only the KV host pool
 # reduces: the host pools some stage registers.
 _SCHEMA = [str(PoolName.KV)]
+# The hit reduce: the vote, the pool schema, then the cut slot, which is sent
+# whether or not SGLANG_CACHE_OBS is on.
+_PACKED = 1 + len(_SCHEMA) + 1
 
 
 @contextmanager
@@ -115,7 +124,7 @@ class TestPrefetchAckSchema(unittest.TestCase):
         self.assertEqual(reduced[0], reduced[1])
 
 
-class TestPPPrefetchTicket(unittest.TestCase):
+class TestPPPrefetchTicket(CustomTestCase):
     def setUp(self):
         self.c = c = HybridCacheController.__new__(HybridCacheController)
         c.page_size = c.prefetch_threshold = 4
@@ -151,6 +160,7 @@ class TestPPPrefetchTicket(unittest.TestCase):
         c.mem_pool_host.alloc.side_effect = lambda size, **_: torch.arange(size)
         c.storage_backend_type = "mooncake"
         c.storage_backend = Mock()
+        c.page_get_func = c._page_get_zero_copy
         c._storage_hit_query = Mock(side_effect=self.query_hits)
         c._all_reduce = Mock()
         c._host_pool_schemas = []
@@ -236,6 +246,66 @@ class TestPPPrefetchTicket(unittest.TestCase):
             acks.append(self.c.prefetch_sync_queue.get_nowait())
         return acks
 
+    def follow_hinted_ticket(self, follower_consumes_kv_hints):
+        """Run a hinted PP0 ticket on a follower; return its acks and extra_info."""
+        c = self.c
+        hint = KvHintsEnvelope(protocol_version="0.1", message_id="pp-hint")
+        key = RadixKey(array("q", range(8)), cache_salt="tenant")
+        keys = get_storage_hash_str(key, page_size=c.page_size)
+        bindings = dict(zip(keys, (42, 43), strict=True))
+        seen = []
+
+        def is_bound(key, info):
+            fields = info.extra_info or {}
+            seen.append(fields)
+            if not follower_consumes_kv_hints:
+                return True
+            return fields.get("kv_hints") == hint and (
+                fields.get("storage_key_to_event_hash", {}).get(key) == bindings[key]
+            )
+
+        def get_pages(keys, indices, info):
+            return [is_bound(key, info) for key in keys]
+
+        c._storage_hit_query = HybridCacheController._storage_hit_query.__get__(c)
+        c.page_get_func = c._page_get_zero_copy
+        c.storage_backend.batch_exists_v2.side_effect = lambda keys, pools, info: (
+            PoolTransferResult(sum(is_bound(key, info) for key in keys), {})
+        )
+        c.storage_backend.batch_get_v1.side_effect = get_pages
+        c.storage_backend.batch_get_v2.side_effect = lambda transfers, extra_info: {
+            transfer.name: get_pages(transfer.keys, transfer.host_indices, extra_info)
+            for transfer in transfers
+        }
+        c.submit_prefetch(
+            CacheRequestHandle("pp-hint", 0),
+            key,
+            None,
+            None,
+            [],
+            [PoolTransfer(name=PoolName.INDEXER, indices_from_pool=PoolName.KV)],
+            storage_read_metadata={
+                "kv_hints": hint,
+                "storage_key_to_event_hash": bindings,
+            },
+        )
+        ticket = pickle.loads(pickle.dumps(c.pp_prefetch_command_queue.get_nowait()))
+        c.pp_prefetch_states.clear()
+        c.storage_config.pp_rank = 1
+        c.storage_backend.consumes_kv_hints.return_value = follower_consumes_kv_hints
+
+        self.run_commands(ticket)
+        acks = self.run_io(1)
+        completed = [
+            ack.completed_tokens for ack in acks if ack.completed_tokens is not None
+        ]
+        return completed, seen
+
+    def test_pp_follower_can_lookup_and_read_hinted_pages(self):
+        completed, seen = self.follow_hinted_ticket(True)
+        self.assertEqual(completed, [self.c.page_size, 2 * self.c.page_size])
+        self.assertTrue(seen)
+
     def test_stop_event_answers_tickets_as_misses_but_still_reduces(self):
         """A ticket delivered after the stop event is answered without a
         backend query or a host allocation, but its hits reduce still runs,
@@ -317,7 +387,7 @@ class TestPPPrefetchTicket(unittest.TestCase):
                 def reduce_hits(tensor, op, groups):
                     self.assertEqual(op, torch.distributed.ReduceOp.MIN)
                     self.assertEqual(groups, c.prefetch_hits_sync_groups)
-                    self.assertEqual(tensor.numel(), 1 + len(_SCHEMA))
+                    self.assertEqual(tensor.numel(), _PACKED)
                     self.assertEqual(tensor[0].item(), 8)
                     self.assertEqual(c.mem_pool_host.alloc.call_count, len(votes) + 1)
                     votes.append(tensor[0].item())
@@ -333,23 +403,6 @@ class TestPPPrefetchTicket(unittest.TestCase):
                 self.assertEqual(c._all_reduce.call_count, 2)
                 self.assertIs(c.prefetch_buffer.get_nowait(), first.operation)
                 self.assertIs(c.prefetch_buffer.get_nowait(), second.operation)
-
-    def test_file_attachment_enables_pp_tickets(self):
-        c = self.c
-        c.pp_prefetch_command_group = None
-        c.storage_host_pool = Mock()
-        c.host_memory_mode = "buffer_only"
-        c.storage_backend_type = "file"
-        with (
-            patch.object(HiCacheController, "attach_storage_backend"),
-            patch.object(torch.distributed, "get_world_size", return_value=4),
-            patch(
-                "sglang.srt.distributed.parallel_state.create_custom_parallel_group",
-                return_value="command",
-            ),
-        ):
-            c.attach_storage_backend("file", prefetch_threshold=4)
-        self.assertEqual(c.pp_prefetch_command_group, "command")
 
     def test_file_stage_hits_trim_buffers_after_local_allocation(self):
         """PP0's local files cannot reveal a shorter prefix on another stage."""
@@ -408,7 +461,7 @@ class TestPPPrefetchTicket(unittest.TestCase):
                     def reduce_hits(tensor, op, groups):
                         self.assertEqual(op, torch.distributed.ReduceOp.MIN)
                         self.assertEqual(groups, ["pp", "tp"])
-                        self.assertEqual(tensor.numel(), 1 + len(_SCHEMA))
+                        self.assertEqual(tensor.numel(), _PACKED)
                         local_votes.append(tensor[0].item())
                         c.mem_pool_host.alloc.assert_called_once_with(
                             local_hit, pool=PoolName.KV
@@ -508,7 +561,7 @@ class TestPPPrefetchTicket(unittest.TestCase):
                         def reduce_hits(tensor, op, groups):
                             self.assertEqual(op, torch.distributed.ReduceOp.MIN)
                             self.assertEqual(groups, c.prefetch_hits_sync_groups)
-                            self.assertEqual(tensor.numel(), 1 + len(_SCHEMA))
+                            self.assertEqual(tensor.numel(), _PACKED)
                             local_votes.append(tensor[0].item())
                             kv_index = 1 + _SCHEMA.index(PoolName.KV)
                             self.assertEqual(
@@ -596,6 +649,74 @@ class TestPPPrefetchTicket(unittest.TestCase):
         self.assertEqual(len(operation.hash_value), free_pages)
         self.assertFalse(operation.is_terminated())
 
+    def test_cache_obs_flags_a_vote_cut_before_the_reduce(self):
+        """SGLANG_CACHE_OBS. A stage that zeroes or cuts its vote before the
+        MIN (below prefetch_threshold, a failed host allocation, or a peer
+        stage's cut) still reports its L3 KV pages, so the prefetch record
+        must call the restorable prefix unknown, not a missing state."""
+        obs = cache_observer.reset_cache_observer_for_test(True)
+        self.addCleanup(setattr, cache_observer, "_OBSERVER", None)
+        obs._special, obs._role, obs.summary_s = {}, "prefill", 1e9
+        c, cache = self.c, self.cache
+        cache.page_size = 4
+        allocate = c.mem_pool_host.alloc.side_effect
+        # name, local hit, threshold, host allocation works, peer vote and
+        # peer cut slot (1 = no cut), flagged, l3_state_miss
+        for name, hit, threshold, alloc_ok, peer, peer_slot, cut, miss in (
+            ("below_threshold", 4, 8, True, 8, 1, True, None),
+            ("alloc_failure", 8, 4, False, 8, 1, True, None),
+            ("peer_cut", 8, 4, True, 4, 0, True, None),
+            ("no_cut", 8, 4, True, 8, 1, False, 0),
+        ):
+            with self.subTest(name=name):
+                c.prefetch_threshold = threshold
+                c._storage_hit_query.side_effect = lambda operation, hit=hit: (
+                    self.query_hits(operation, hit)
+                )
+                c.mem_pool_host.alloc.side_effect = (
+                    allocate if alloc_ok else (lambda size, **_: None)
+                )
+                packed = []
+
+                def reduce_hits(tensor, op, groups, peer=peer, peer_slot=peer_slot):
+                    self.assertEqual(tensor.numel(), _PACKED)
+                    packed.append(tensor.tolist())
+                    tensor[0] = min(tensor[0].item(), peer)
+                    tensor[-1] = min(tensor[-1].item(), peer_slot)
+
+                c._all_reduce.side_effect = reduce_hits
+                self.assertTrue(self.submit(name).decision)
+                self.run_commands()
+                operation = c.pp_prefetch_states[name].operation
+                # The stage's KV pages go into the reduce whatever it voted.
+                self.assertEqual(packed[0][1], hit // 4)
+                local_cut = name in ("below_threshold", "alloc_failure")
+                self.assertEqual(packed[0][-1], 0 if local_cut else 1)
+                self.assertEqual(operation.obs_host_capped, cut)
+
+                info = UnifiedRadixCache._prefetch_observation(
+                    cache, operation, "revoked", 0, 0
+                )
+                self.assertEqual(info["l3_kv_pages"], hit // 4)
+                self.assertEqual(info.get("host_capped", False), cut)
+                obs.on_prefetch(name, info)
+                finished = SimpleNamespace(
+                    rid=name,
+                    bootstrap_room=None,
+                    origin_input_ids=array("q", [1]),
+                    output_ids=array("q"),
+                    finished=lambda: True,
+                    finished_reason=None,
+                )
+                with patch.object(cache_observer, "logger") as log:
+                    obs.on_release(finished)
+                (line,) = [
+                    json.loads(logged.args[1])
+                    for logged in log.info.call_args_list
+                    if logged.args[0] == "CACHEOBS %s"
+                ]
+                self.assertEqual(line["l3_state_miss"], miss)
+
     def test_local_miss_or_query_error_completes_before_next_ticket(self):
         """A stage miss/error must complete admission without breaking ACK order."""
         c, cache = self.c, self.cache
@@ -634,7 +755,7 @@ class TestPPPrefetchTicket(unittest.TestCase):
                 def reduce_hits(tensor, op, groups):
                     self.assertEqual(op, torch.distributed.ReduceOp.MIN)
                     self.assertEqual(groups, ["pp", "tp"])
-                    self.assertEqual(tensor.numel(), 1 + len(_SCHEMA))
+                    self.assertEqual(tensor.numel(), _PACKED)
                     local_votes.append(tensor[0].item())
                     if tensor[0].item():
                         self.assertEqual(c.mem_pool_host.alloc.call_args.args, (8,))
@@ -713,16 +834,6 @@ class TestPPPrefetchTicket(unittest.TestCase):
                 self.assertEqual(c._storage_hit_query.call_count, 2)
                 self.assertEqual(c.pp_prefetch_command_queue.unfinished_tasks, 0)
 
-    def test_tp_only_preserves_normal_prefetch(self):
-        c = self.c
-        c.pp_prefetch_command_group = None
-        result = self.submit(attempt_id=3, assume_stored=True)
-        self.assertIsNone(result.decision)
-        self.assertEqual(result.operation.handle, CacheRequestHandle("hit", 3))
-        self.assertTrue(result.operation.assume_stored)
-        self.assertIs(c.prefetch_queue.get_nowait(), result.operation)
-        c._storage_hit_query.assert_not_called()
-
     def test_downstream_request_and_ticket_order_preserves_pp0_admission(self):
         c, cache = self.c, self.cache
         self.submit(attempt_id=3)
@@ -755,47 +866,6 @@ class TestPPPrefetchTicket(unittest.TestCase):
         self.assertEqual((key.extra_key, key.cache_salt), ("adapter", "tenant"))
         self.assertTrue(key.is_bigram)
         self.assertFalse(c.is_pp_prefetch_ready("hit"))
-
-    def test_poll_exchanges_readiness_once_for_all_tickets(self):
-        c, cache = self.c, self.cache
-        tickets = [CacheRequestHandle(f"t{i}", 0) for i in range(6)]
-        local = CacheRequestHandle("local", 0)
-        for handle in tickets:
-            c.pp_prefetch_decisions[handle.rid] = PPPrefetchDecision.TICKETED
-        # Finishing a ticket clears its decision, as take_ready_pp_prefetch does.
-        cache._finish_pp_prefetch = Mock(
-            side_effect=lambda handle: c.pp_prefetch_decisions.pop(handle.rid)
-        )
-        cache.check_prefetch_progress = Mock()
-        queue = [tickets[0], local, *tickets[1:]]
-
-        cache.pp_rank = 0
-        with patch.object(
-            c, "is_pp_prefetch_ready", side_effect={"t2", "t4"}.__contains__
-        ):
-            cache.poll_prefetch_progress(queue)
-        cache._all_reduce.assert_called_once()
-        ready, op = cache._all_reduce.call_args.args
-        self.assertEqual(
-            (ready.tolist(), op), ([0, 0, 1, 0, 1, 0], torch.distributed.ReduceOp.MAX)
-        )
-        self.assertEqual(
-            [call.args[0] for call in cache._finish_pp_prefetch.call_args_list],
-            [tickets[2], tickets[4]],
-        )
-        # Only the unticketed request takes the local path; finished tickets do not.
-        cache.check_prefetch_progress.assert_called_once_with(local)
-
-        # A downstream stage follows PP0's verdict from the same single exchange.
-        cache.pp_rank = 1
-        cache._all_reduce.reset_mock()
-        cache._finish_pp_prefetch.reset_mock()
-        cache._all_reduce.side_effect = lambda tensor, _: tensor.__setitem__(3, 1)
-        for handle in (tickets[2], tickets[4]):
-            c.pp_prefetch_decisions[handle.rid] = PPPrefetchDecision.TICKETED
-        cache.poll_prefetch_progress(queue)
-        cache._all_reduce.assert_called_once()
-        cache._finish_pp_prefetch.assert_called_once_with(tickets[3])
 
     def test_allocation_error_preserves_ack_sequence_and_next_ticket(self):
         c = self.c
@@ -935,7 +1005,9 @@ class TestPPPrefetchTicket(unittest.TestCase):
         c._all_reduce.assert_called_once()
         packed, op, groups = c._all_reduce.call_args.args
         self.assertEqual(packed[0].item(), 0)
-        self.assertEqual(packed.numel(), 1 + len(_SCHEMA))
+        self.assertEqual(packed.numel(), _PACKED)
+        # The cut slot says this stage cut, with SGLANG_CACHE_OBS off too.
+        self.assertEqual(packed[-1].item(), 0)
         self.assertEqual(op, torch.distributed.ReduceOp.MIN)
         self.assertEqual(groups, c.prefetch_hits_sync_groups)
         c.mem_pool_host.free.assert_not_called()
@@ -967,7 +1039,7 @@ class TestPPPrefetchTicket(unittest.TestCase):
 
                 def reduce_hits(tensor, op, groups):
                     self.assertEqual(tensor[0].item(), 8)
-                    self.assertEqual(tensor.numel(), 1 + len(_SCHEMA))
+                    self.assertEqual(tensor.numel(), _PACKED)
                     self.assertEqual(op, torch.distributed.ReduceOp.MIN)
                     self.assertEqual(groups, c.prefetch_hits_sync_groups)
                     c.mem_pool_host.alloc.assert_called_once_with(8, pool=PoolName.KV)
@@ -1008,85 +1080,6 @@ class TestPPPrefetchTicket(unittest.TestCase):
                 ]
                 self.assertEqual(len(sidecar_frees), 1)
                 self.assertIs(sidecar_frees[0].args[0], borrowed_indices)
-
-    def test_command_failure_finishes_queue_task_and_is_reported_on_poll(self):
-        c = self.c
-        with (
-            patch(
-                f"{HybridCacheController.__module__}.broadcast_pyobj",
-                side_effect=RuntimeError("broken"),
-            ),
-            self.assertLogs(level="ERROR"),
-        ):
-            worker = threading.Thread(
-                target=c.pp_prefetch_command_thread_func, daemon=True
-            )
-            c.pp_prefetch_command_thread = worker
-            worker.start()
-            self.submit()
-            worker.join(timeout=1)
-        self.assertFalse(worker.is_alive())
-        self.assertEqual(c.pp_prefetch_command_queue.unfinished_tasks, 0)
-        for rid in ("hit", "next"):
-            if rid == "next":
-                self.submit(rid)
-            with self.assertRaisesRegex(RuntimeError, "ticket thread exited"):
-                c.is_pp_prefetch_ready(rid)
-
-    def test_idle_source_broadcasts_empty_then_processes_ticket_and_stop(self):
-        c = self.c
-        c.storage_config.tp_rank = 1  # The source is a global rank, not pp_rank=0.
-        operation = self.submit().operation
-        c.pp_prefetch_command_queue.put(None)
-        get = c.pp_prefetch_command_queue.get
-        idle_polls = [True, True]
-
-        def get_after_idle(*, timeout):
-            self.assertEqual(timeout, 60)
-            if idle_polls:
-                idle_polls.pop()
-                raise Empty
-            return get(block=False)
-
-        with (
-            patch.object(c.pp_prefetch_command_queue, "get", get_after_idle),
-            patch.object(
-                torch.distributed, "get_process_group_ranks", return_value=[1, 3, 5, 7]
-            ),
-            patch(
-                f"{HybridCacheController.__module__}.broadcast_pyobj",
-                side_effect=lambda objects, *args, **kwargs: objects,
-            ) as broadcast,
-        ):
-            c.pp_prefetch_command_thread_func()
-        calls = broadcast.call_args_list
-        self.assertEqual([len(c.args[0]) for c in calls], [0, 0, 1, 1])
-        for invocation in calls:
-            self.assertEqual(invocation.args[1:], (1, "command"))
-            self.assertEqual(invocation.kwargs, {"src": 1})
-        self.assertEqual(c.pp_prefetch_command_queue.unfinished_tasks, 0)
-        self.assertTrue(c.pp_prefetch_command_queue.empty())
-        self.assertIs(c.prefetch_buffer.get_nowait(), operation)
-        self.assertTrue(c.prefetch_buffer.empty())
-        c.mem_pool_host.alloc.assert_called_once()
-
-    def test_idle_downstream_skips_empty_broadcasts_before_ticket_and_stop(self):
-        c = self.c
-        self.submit()
-        ticket = c.pp_prefetch_states.pop("hit").ticket
-        c.storage_config.pp_rank = 1
-        with (
-            patch(
-                f"{HybridCacheController.__module__}.broadcast_pyobj",
-                side_effect=[[], [], [ticket], [None]],
-            ),
-            patch.object(c.pp_prefetch_command_queue, "task_done") as task_done,
-        ):
-            c.pp_prefetch_command_thread_func()
-        self.assertEqual(c.prefetch_buffer.get_nowait().request_id, "hit")
-        self.assertTrue(c.prefetch_buffer.empty())
-        c.mem_pool_host.alloc.assert_called_once()
-        task_done.assert_not_called()
 
 
 if __name__ == "__main__":

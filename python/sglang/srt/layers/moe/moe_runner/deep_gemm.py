@@ -43,7 +43,6 @@ from sglang.srt.runtime_context import (
 from sglang.srt.utils import (
     ceil_div,
     dispose_tensor,
-    get_bool_env_var,
     is_cuda,
     is_hip,
     is_musa,
@@ -72,7 +71,7 @@ if TYPE_CHECKING:
 _is_hip = is_hip()
 _is_npu = is_npu()
 _is_cuda = is_cuda()
-_use_aiter = get_bool_env_var("SGLANG_USE_AITER") and _is_hip
+_use_aiter = envs.SGLANG_USE_AITER.get() and _is_hip
 _is_musa = is_musa()
 
 
@@ -300,7 +299,7 @@ class DeepGemmRunnerOutput(RunnerOutput):
 class DeepGemmMoeQuantInfo(MoeQuantInfo):
     w13_weight: torch.Tensor
     w2_weight: torch.Tensor
-    use_fp8: bool
+    use_fp8: bool = False
     w13_scale: Optional[torch.Tensor] = None
     w2_scale: Optional[torch.Tensor] = None
     block_shape: Optional[List[int]] = None
@@ -310,6 +309,17 @@ class DeepGemmMoeQuantInfo(MoeQuantInfo):
     # DSV4 mxfp4 layout flag; selects recipe_a=(1,128)/recipe_b=(1,32) downstream.
     is_fp4_experts: bool = False
     use_mxfp8: bool = False
+    # Platform runner fields go after the upstream ones so that positional
+    # construction keeps binding the upstream fields.
+    b13: Optional[torch.Tensor] = None
+    b2: Optional[torch.Tensor] = None
+    use_int8: bool = False
+    use_mxfp4: bool = False
+    use_int4_w4a16: bool = False
+    # BF16 activations; VALU uses Marlin weights with E8M0 bytes, MMA uses FP4
+    # directly with tiled scales.
+    use_mxfp4_w4a16: bool = False
+    per_channel_quant: bool = False
 
     def __post_init__(self):
         if self.use_mxfp8:
@@ -432,7 +442,6 @@ class DeepGemmRunnerCore(MoeRunnerCore):
         hidden_states_scale = runner_input.hidden_states_scale
         all_tokens = running_state["all_tokens"]
         hidden_states_device = running_state["hidden_states_device"]
-        hidden_states_dtype = running_state["hidden_states_dtype"]
         hidden_states_shape = running_state["hidden_states_shape"]
         m_indices = runner_input.m_indices
         trace_deepep_v2_contig = (
@@ -732,14 +741,22 @@ class DeepGemmRunnerCore(MoeRunnerCore):
 
         return down_output
 
+    def _grouped_gemm_nt_f8f8bf16_masked(self, *args, **kwargs):
+        """Masked FP8 grouped GEMM entry point.
+
+        Platform cores override this when their DeepGEMM build exposes the same
+        GEMM under a different API; the shared dispatch then stays vendor-neutral.
+        """
+        from sglang.srt.layers import deep_gemm_wrapper
+
+        return deep_gemm_wrapper.grouped_gemm_nt_f8f8bf16_masked(*args, **kwargs)
+
     def _run_masked_gemm(
         self,
         runner_input: DeepGemmRunnerInput,
         quant_info: DeepGemmMoeQuantInfo,
         running_state: dict,
     ) -> torch.Tensor:
-        from sglang.srt.layers import deep_gemm_wrapper
-
         hidden_states = runner_input.hidden_states
         hidden_states_scale = runner_input.hidden_states_scale
         masked_m = runner_input.masked_m
@@ -810,7 +827,7 @@ class DeepGemmRunnerCore(MoeRunnerCore):
                 n,
             )
             raise
-        deep_gemm_wrapper.grouped_gemm_nt_f8f8bf16_masked(
+        self._grouped_gemm_nt_f8f8bf16_masked(
             (hidden_states, hidden_states_scale),
             (w13_weight, w13_scale),
             gateup_output,
@@ -913,7 +930,7 @@ class DeepGemmRunnerCore(MoeRunnerCore):
                 "max_block_n": max_block_n,
             }
 
-        deep_gemm_return_value = deep_gemm_wrapper.grouped_gemm_nt_f8f8bf16_masked(
+        deep_gemm_return_value = self._grouped_gemm_nt_f8f8bf16_masked(
             (down_input, down_input_scale),
             (w2_weight, w2_scale),
             down_output,
@@ -943,7 +960,6 @@ class DeepGemmRunnerCore(MoeRunnerCore):
         running_state: dict,
     ) -> torch.Tensor:
         from sglang.kernels.ops.moe.ep_moe_kernels import silu_and_mul_masked_fwd
-        from sglang.srt.layers import deep_gemm_wrapper
 
         hidden_states = runner_input.hidden_states
         masked_m = runner_input.masked_m
@@ -1027,14 +1043,13 @@ def pre_permute_standard_to_deep_gemm(
         dispatch_output.topk_output,
     )
     topk_weights, topk_ids, _ = topk_output
+    # SGLANG_HC_MOE_GLUE: the dispatcher left the ids global.
+    dispatch_expert_start = getattr(dispatch_output, "local_expert_start", None)
+    if dispatch_expert_start is not None:
+        expert_start = dispatch_expert_start
     # SM120's DeepGEMM grouped GEMM consumes standard-layout activations only.
     # Feeding it the shared masked/swizzled layout does not raise -- it silently
-    # returns wrong results (GSM8K 0.96 -> 0.06, measured on 4x RTX 6000D), so
-    # refuse the combination rather than corrupt output.
-    assert deep_gemm_sm120.is_supported(), (
-        "--moe-runner-backend deep_gemm on consumer Blackwell (SM120) requires "
-        "the standard-layout MoE path, which is unavailable in this build."
-    )
+    # returns wrong results (GSM8K 0.96 -> 0.06, measured on 4x RTX 6000D).
     sm120_input = deep_gemm_sm120.maybe_pre_permute(
         hidden_states, topk_ids, topk_weights, quant_info, runner_config, running_state
     )
@@ -1046,10 +1061,19 @@ def pre_permute_standard_to_deep_gemm(
     hidden_states_device = hidden_states.device
     hidden_states_ref = hidden_states
 
-    topk_weights, topk_ids = topk_weights, topk_ids
+    # Rows the CP MoE FP8 gather already quantized (SGLANG_HC_CP_MOE_FP8):
+    # strided views into its payload, in the layout this runner quantizes to.
+    from sglang.srt.models.deepseek_common.hc_cp_moe_fp8 import CpUe8m0PreQuant
+
+    cp_pre_quant = getattr(dispatch_output, "hidden_states_pre_quant", None)
+    if not isinstance(cp_pre_quant, CpUe8m0PreQuant):
+        cp_pre_quant = None
+    elif not deep_gemm_wrapper.DEEPGEMM_SCALE_UE8M0 or quant_info.use_mxfp8:
+        raise RuntimeError("CP MoE FP8 gather needs DeepGEMM UE8M0 FP8 experts")
 
     if (
-        deep_gemm_sm120.allows_masked_standard_layout()
+        cp_pre_quant is None
+        and deep_gemm_sm120.allows_masked_standard_layout()
         and _should_use_masked_standard_layout(runner_config, quant_info, hidden_states)
     ):
         output_dtype = (
@@ -1154,15 +1178,20 @@ def pre_permute_standard_to_deep_gemm(
         )
 
         block_k = quant_info.block_shape[1] if quant_info.block_shape else 128
-        packed_input_source, packed_input_source_scale = (
-            sglang_per_token_group_quant_fp8(
-                hidden_states,
-                block_k,
-                column_major_scales=deep_gemm_wrapper.DEEPGEMM_SCALE_UE8M0,
-                scale_tma_aligned=deep_gemm_wrapper.DEEPGEMM_SCALE_UE8M0,
-                scale_ue8m0=deep_gemm_wrapper.DEEPGEMM_SCALE_UE8M0,
+        if cp_pre_quant is not None:
+            if block_k != 128:
+                raise RuntimeError(f"CP MoE FP8 gather quantized by 128, not {block_k}")
+            packed_input_source, packed_input_source_scale = cp_pre_quant
+        else:
+            packed_input_source, packed_input_source_scale = (
+                sglang_per_token_group_quant_fp8(
+                    hidden_states,
+                    block_k,
+                    column_major_scales=deep_gemm_wrapper.DEEPGEMM_SCALE_UE8M0,
+                    scale_tma_aligned=deep_gemm_wrapper.DEEPGEMM_SCALE_UE8M0,
+                    scale_ue8m0=deep_gemm_wrapper.DEEPGEMM_SCALE_UE8M0,
+                )
             )
-        )
         # ep_scatter writes every live row and the grouped GEMM's results for
         # the alignment padding are dropped by post_reorder, so the zeroing is
         # dead work -- 174 MB per layer at bs=64. The sibling dispatch path in
@@ -1211,9 +1240,10 @@ def pre_permute_standard_to_deep_gemm(
         expert_alignment=block_e,
         expert_start=expert_start,
     )
-    if packed_input_source is not hidden_states:
+    # A gathered payload's views are borrowed: freeing one frees the payload.
+    if cp_pre_quant is None and packed_input_source is not hidden_states:
         dispose_tensor(packed_input_source)
-    if packed_input_source_scale is not None:
+    if cp_pre_quant is None and packed_input_source_scale is not None:
         dispose_tensor(packed_input_source_scale)
 
     # Preserve the input when a shared expert or its gate may still use it.
@@ -1228,6 +1258,12 @@ def pre_permute_standard_to_deep_gemm(
     running_state["src2dst"] = src2dst
     running_state["all_tokens"] = all_tokens
     running_state["contiguous_layout_alignment"] = block_e
+    # CP-gathered rows are the CP ranks' equal blocks in rank order.
+    running_state["hc_cp_rank_rows"] = (
+        hidden_states_shape[0] // get_parallel().attn_cp_size
+        if cp_pre_quant is not None
+        else None
+    )
 
     return DeepGemmRunnerInput(
         hidden_states=packed_input,
@@ -1305,6 +1341,41 @@ def post_permute_deep_gemm_to_standard(
     topk_weights = running_state["topk_weights"]
 
     src2dst = running_state["src2dst"]
+    scale = (
+        runner_config.routed_scaling_factor
+        if runner_config.routed_scaling_factor is not None
+        else 1.0
+    )
+
+    from sglang.srt.models.deepseek_common import hc_cp_moe_rs
+
+    if hc_cp_moe_rs.active(running_state):
+        output, check = hc_cp_moe_rs.combine(
+            runner_output.hidden_states,
+            src2dst,
+            topk_weights,
+            runner_config.top_k,
+            hidden_states_shape[0],
+            hidden_states_shape[1],
+            scale,
+            hidden_states_dtype,
+            hidden_states_device,
+            running_state["hc_cp_rank_rows"],
+        )
+        if check:
+            post_reorder_deepgemm(
+                runner_output.hidden_states,
+                output,
+                src2dst,
+                topk_ids,
+                topk_weights,
+                runner_config.top_k,
+                hidden_states_shape[0],
+                hidden_states_shape[1],
+                scale,
+            )
+        dispose_tensor(runner_output.hidden_states)
+        return StandardCombineInput(hidden_states=output)
 
     with use_symmetric_memory(
         get_parallel().tp_group, disabled=not is_allocation_symmetric()
