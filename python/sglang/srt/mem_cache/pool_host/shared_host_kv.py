@@ -253,10 +253,11 @@ def validate_shared_host_kv_server_args(
     """Refuse to start when the flag is on and a static condition fails.
 
     ``is_mla_model`` says whether the model uses MLA attention (None when the
-    model config is not available at argument resolution). The pool-level
-    conditions (MLA KV, no DCP or attention CP, no layer or page sharding,
-    attention-TP width) are checked again when the host pools are built
-    (``check_shared_host_kv_pool``).
+    model config is not available at argument resolution). When the host
+    pools are built, ``check_shared_host_kv_pool`` checks the platform, the
+    parallel layout, MLA KV, page sharding and the HiCache settings again from
+    the runtime values, and also what only the built pools show (a
+    layer-sharded device KV pool).
     """
     if not shared_host_kv_enabled():
         return
@@ -648,9 +649,10 @@ def rendezvous_memfd(
 
     Every rank of ``group`` must call this at the same point with the same
     ``nbytes``, ``fingerprint`` and ``placement``. It issues one all-gather,
-    one broadcast and one all-reduce on the group's gloo group (``ranks``
-    adds a second all-reduce after the per-rank prefault), so a failure on
-    any rank fails all of them.
+    one broadcast and one all-reduce on the group's gloo group, so a failure
+    on any rank fails all of them. With ``ranks`` the all-reduce is also the
+    barrier after the per-rank prefault, and a second all-reduce follows once
+    every rank has mapped the whole buffer.
     """
     group = group or sharing_group()
     label = pool_label or name
