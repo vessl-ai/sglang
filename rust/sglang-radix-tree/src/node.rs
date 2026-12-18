@@ -274,6 +274,9 @@ pub struct Node<K: ChildKeyType> {
     pub tlru_history_len: usize,
     /// Eviction priority; the root uses `i64::MIN` and is never a leaf.
     pub priority: i64,
+    /// Reuse statistics for the cache placement policy; written only while
+    /// the statistics are enabled.
+    pub policy: crate::cache_policy::PolicyStats,
     /// This node's external handle; minted once, never recycled.
     pub id: NodeId,
 }
@@ -529,6 +532,7 @@ impl<K: ChildKeyType> Node<K> {
             tlru_cached_prefix_len: 0,
             tlru_history_len: 0,
             priority: i64::MIN,
+            policy: Default::default(),
             id,
             idx: NodeIdx_(id),
         }
@@ -559,6 +563,7 @@ impl<K: ChildKeyType> Node<K> {
             tlru_cached_prefix_len: 0,
             tlru_history_len: 0,
             priority,
+            policy: Default::default(),
             id,
             idx: NodeIdx_(id),
         }

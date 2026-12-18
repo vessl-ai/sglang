@@ -49,6 +49,24 @@ Per request (``kind=req``):
   tail            prompt tail: role of the last message (observation = a
                   tool result, user, ...) and whether the assistant message
                   before it called a tool
+  fork            requests with a branch only: at the last match before
+                  admission, whether the node the KV walk ended on (anchor)
+                  held a GPU state (dev) or a DRAM-only state (host), and
+                  whether that node ends at the branch depth (at_branch)
+  branch_tracked  the branch depth an extend tracked instead of its own
+                  checkpoint (`branch_checkpoint`), if any
+  fork_pub        a request that tracked its branch: the node its insert put
+                  the branch state on, its depth, and whether that state has
+                  a GPU copy (dev) and a DRAM copy (host) right after the
+                  insert; dev without host means the insert skipped the
+                  incremental backup (the node's write-through was pending)
+                  and the state will not reach L3 unless
+                  SGLANG_MAMBA_KEEP_FORK_STATES backs it up at the ack
+Summary counters of the fork-state backup (SGLANG_MAMBA_KEEP_FORK_STATES) and
+the L3-loaded span guard (SGLANG_HICACHE_GUARD_LOADED_SPAN): late_state_backup
+(fork states backed up at a write-through ack), loaded_span_requery (L3-loaded
+spans looked up again after their host nodes were evicted), loaded_span_lost
+(the same, past the re-issue cap, so recomputed).
 On decode the line carries finish (stop/length/abort), output length and
 whether the output holds the tool-call token; join with prefill by ``room``.
 tail and tool_call read GLM chat tokens (<|user|>, <|observation|>,
@@ -59,6 +77,12 @@ Summary (``kind=summary``): counters and histograms are cumulative since
 startup, not per interval. A summary is written from a hook (a request
 finishing or host KV being freed) once SGLANG_CACHE_OBS_SUMMARY_S has passed,
 so an idle server writes none.
+
+With SGLANG_CACHE_POLICY_STATS=1 (stage 1) the prefill req line has
+a ``reuse`` block (the admission's credit: anchor node, its depth, nodes
+credited, whether the prompt continued past it, fan-out, admission count,
+decayed count, and the gap since an earlier release stamped it) and the
+summary has ``nodestats`` and ``policy`` blocks; see mem_cache/cache_policy.py.
 
 Host eviction (summary ``evict``): for every node whose host KV is freed,
 size (tokens), age (s since its pages reached DRAM), idle (s since their last
@@ -91,6 +115,29 @@ _PROMPT_INDEX_CAP = 200_000
 _PREFIX_BLOCK = 64
 _ROLE_TOKENS = ("<|system|>", "<|user|>", "<|assistant|>", "<|observation|>")
 _TOOL_CALL_TOKENS = ("<tool_call>",)
+
+
+def read_special_ids() -> dict[str, int]:
+    """The role and tool-call token ids in the served model's tokenizer.json
+    (``--tokenizer-path``, else ``--model-path``). Raises when the file cannot
+    be read; `CacheObserver.special_ids` is the observer's best-effort form,
+    and the cache policy calls this one, since a rule it needs must not turn
+    off quietly (`cache_policy.glm_role_tokens`)."""
+    from sglang.srt.runtime_context import get_server_args
+
+    args = get_server_args()
+    path = os.path.join(args.tokenizer_path or args.model_path, "tokenizer.json")
+    try:
+        with open(path) as f:
+            added = json.load(f).get("added_tokens", [])
+        wanted = set(_ROLE_TOKENS) | set(_TOOL_CALL_TOKENS)
+        return {
+            tok["content"]: int(tok["id"])
+            for tok in added
+            if tok.get("content") in wanted
+        }
+    except Exception as e:
+        raise RuntimeError(f"cannot read {path}: {type(e).__name__}: {e}") from e
 
 
 def _never_raises(fn):
@@ -170,6 +217,9 @@ class CacheObserver:
         # rid -> its L3 prefetch outcome, until the request is released.
         self._pending_pf: OrderedDict[str, dict] = OrderedDict()
         self.prefetch_stats_fn = None
+        # Callables returning extra summary blocks (the cache policy's
+        # nodestats/policy blocks).
+        self.summary_hooks: list = []
 
     # ---- setup ----
 
@@ -207,7 +257,9 @@ class CacheObserver:
     def prepare(self) -> None:
         """At startup (tree cache construction): resolve this rank's role
         and, on the writing rank, the chat tokens, so that no hook reads
-        tokenizer.json while serving."""
+        tokenizer.json while serving. (With the cache policy on, every rank
+        reads them at the policy's startup, `CachePolicyRuntime._prepare`,
+        for the prompt-tail class each rank stamps.)"""
         if not self.enabled or not self.writer():
             return
         self.role()
@@ -223,26 +275,20 @@ class CacheObserver:
         self._last_use = np.zeros(pages, dtype=np.float64)
         self._uses = np.zeros(pages, dtype=np.int32)
 
-    def special_ids(self) -> dict[str, int]:
+    def special_ids(self, quiet: bool = False) -> dict[str, int]:
+        """The GLM chat token ids, read once and kept. Warns when some are
+        missing, unless ``quiet`` (a rank that does not write the
+        observer's lines, so the warning appears once per server)."""
         if self._special is not None:
             return self._special
         ids: dict[str, int] = {}
         why = None
         try:
-            from sglang.srt.runtime_context import get_server_args
-
-            args = get_server_args()
-            path = args.tokenizer_path or args.model_path
-            with open(os.path.join(path, "tokenizer.json")) as f:
-                added = json.load(f).get("added_tokens", [])
-            wanted = set(_ROLE_TOKENS) | set(_TOOL_CALL_TOKENS)
-            for tok in added:
-                if tok.get("content") in wanted:
-                    ids[tok["content"]] = int(tok["id"])
+            ids = read_special_ids()
         except Exception as e:  # observation only: never fail the engine
             why = repr(e)
         missing = [t for t in _ROLE_TOKENS + _TOOL_CALL_TOKENS if t not in ids]
-        if missing:
+        if missing and not quiet:
             logger.warning(
                 "CACHEOBS prompt tail and tool_call read GLM chat tokens; "
                 "missing %s%s, so they are null or partial for this model",
@@ -319,13 +365,67 @@ class CacheObserver:
     # ---- request hooks ----
 
     @_never_raises
-    def on_match(self, req, match_result) -> None:
+    def count(self, name: str, n: int = 1) -> None:
+        if not self.enabled:
+            return
+        self.counters[name] += n
+
+    @_never_raises
+    def on_match(self, req, match_result, tree_cache=None) -> None:
         if not self.enabled:
             return
         req.obs_kv_tree = int(match_result.full_kv_hit_length)
         req.obs_validated = int(
             match_result.device_prefix_len + match_result.host_hit_length
         )
+        branch = match_result.mamba_branching_seqlen
+        anchor = match_result.last_visited_node_id
+        if branch is None or anchor is None or tree_cache is None:
+            req.obs_fork = None
+            return
+        from sglang.srt.mem_cache.unified_cache.component_type import ComponentType
+
+        tree_core = tree_cache.tree_core
+        mamba = ComponentType.MAMBA
+        req.obs_fork = {
+            "dev": tree_core.get_component_device_value(anchor, mamba) is not None,
+            "host": bool(tree_core.component_has_host_value_only(anchor, mamba)),
+            "at_branch": int(match_result.full_kv_hit_length) == int(branch),
+        }
+
+    @_never_raises
+    def on_branch_track(self, req, branch: int) -> None:
+        if not self.enabled:
+            return
+        req.obs_branch_tracked = int(branch)
+
+    @_never_raises
+    def on_fork_publish(self, req, tree_cache, node_id, depth: int) -> None:
+        """After a branch-tracking request's insert: where its branch state
+        went and whether it has a DRAM copy."""
+        if not self.enabled or getattr(req, "obs_branch_tracked", None) is None:
+            return
+        from sglang.srt.mem_cache.unified_cache.component_type import ComponentType
+
+        tree_core = tree_cache.tree_core
+        mamba = ComponentType.MAMBA
+        dev = tree_core.get_component_device_value(node_id, mamba) is not None
+        if dev:
+            # The backup spec carries a Mamba transfer only while the state has
+            # no host copy.
+            _, comp_xfers = tree_core.build_backup_spec(node_id)
+            host = mamba not in comp_xfers
+        else:
+            host = bool(tree_core.component_has_host_value_only(node_id, mamba))
+        req.obs_fork_pub = {
+            "node": node_id,
+            "depth": int(depth),
+            "dev": dev,
+            "host": host,
+        }
+        self.counters["fork_pub"] += 1
+        if dev and not host:
+            self.counters["fork_pub_without_host"] += 1
 
     @_never_raises
     def on_admit(self, req) -> None:
@@ -354,6 +454,7 @@ class CacheObserver:
             "branch": req.mamba_branching_seqlen,
             "prompt_key": keys[-1] if keys else None,
             "pf": self._pending_pf.get(req.rid),
+            "fork": getattr(req, "obs_fork", None),
             "prev": (
                 None
                 if prev is None
@@ -419,6 +520,8 @@ class CacheObserver:
         # while queued): its only attempt.
         pf = adm["pf"] if adm is not None else last_pf
         tail = self.classify_tail(req.origin_input_ids)
+        # The cache policy's release hook reads it instead of classifying again.
+        req.obs_tail = tail
         if adm is not None:
             reused = adm["reused"]
             rec.update(
@@ -438,6 +541,14 @@ class CacheObserver:
                     "readmitted": bool(getattr(req, "retracted_stain", False)),
                 }
             )
+            if adm.get("fork") is not None:
+                rec["fork"] = adm["fork"]
+            tracked = getattr(req, "obs_branch_tracked", None)
+            if tracked is not None:
+                rec["branch_tracked"] = tracked
+            fork_pub = getattr(req, "obs_fork_pub", None)
+            if fork_pub is not None:
+                rec["fork_pub"] = fork_pub
             self.counters["input_tokens"] += adm["input"]
             self.counters["state_miss_tokens"] += rec["state_miss"]
             self.counters["loadback_miss_tokens"] += rec["loadback_miss"]
@@ -456,6 +567,11 @@ class CacheObserver:
                         * self.page_size,
                     )
                     self.counters["l3_state_miss_tokens"] += rec["l3_state_miss"]
+        reuse = getattr(req, "policy_admission", None)
+        if reuse is not None:
+            from sglang.srt.mem_cache.cache_policy import CachePolicyRuntime
+
+            rec["reuse"] = CachePolicyRuntime.req_block(req)
         rec["tail"] = tail
         key = adm["prompt_key"] if adm is not None else None
         if key is not None:
@@ -563,6 +679,13 @@ class CacheObserver:
                 rec["prefetch"] = dict(self.prefetch_stats_fn())
             except Exception:
                 pass
+        for hook in self.summary_hooks:
+            try:
+                rec.update(hook())
+            except Exception:
+                self.counters["obs_errors"] += 1
+                if self.counters["obs_errors"] == 1:
+                    logger.exception("CACHEOBS summary hook failed")
         self.emit(rec)
 
 

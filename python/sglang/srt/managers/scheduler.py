@@ -370,6 +370,8 @@ from sglang.srt.managers.utils import (
 )
 from sglang.srt.mem_cache import kv_cache_builder
 from sglang.srt.mem_cache.allocator.page_interleave import page_interleave_shard_size
+from sglang.srt.mem_cache.cache_observer import get_cache_observer
+from sglang.srt.mem_cache.cache_policy import get_cache_policy
 from sglang.srt.mem_cache.capacity import shares_memory
 from sglang.srt.mem_cache.common import checkpoint_kv_cache, storage_prefetch_end
 from sglang.srt.mem_cache.events import KvEventLoraNames
@@ -526,6 +528,28 @@ def _accumulate_decode_moment(
 
 _is_npu = is_npu()
 _is_hip = is_hip()
+
+
+def guard_loaded_span(req: Req, loaded_tokens: int, loaded_start: int) -> None:
+    """SGLANG_HICACHE_GUARD_LOADED_SPAN: make the admission shrink check
+    (`_prefetch_after_device_hit_loss`) compare with the end of the L3-loaded
+    span, not with the match length before the L3 read, so a loaded span whose
+    host nodes are evicted before admission is looked up in L3 again instead
+    of being recomputed. Both values are rank-agreed."""
+    if loaded_tokens <= 0 or not envs.SGLANG_HICACHE_GUARD_LOADED_SPAN.get():
+        return
+    loaded_end = loaded_start + loaded_tokens
+    if loaded_end > (req.storage_prefetch_last_match_len or 0):
+        req.storage_prefetch_last_match_len = loaded_end
+        req.storage_prefetch_guarded_end = loaded_end
+
+
+def is_ep_recover_joiner() -> bool:
+    """Whether this rank is an elastic-EP recover joiner: it rejoins a server
+    whose other ranks are already serving (a scale joiner starts with its own
+    launch cohort instead)."""
+    moe = get_exec().moe
+    return bool(moe.is_ep_joiner and not moe.is_ep_scale_joiner)
 
 
 class Scheduler(
@@ -746,6 +770,17 @@ class Scheduler(
 
         # Init chunked prefill
         self.init_chunked_prefill()
+        # Cache policy: node reuse statistics and the cache-policy rules; every
+        # TP and PP rank must agree on the policy's decision config. After
+        # init_chunked_prefill: S2/S4 need chunked prefill. A PD decode
+        # server runs none of the rules and turns them all off.
+        get_cache_policy().attach(
+            self.tree_cache,
+            self.cache_policy_agreement_groups(),
+            pd_decode=get_disagg().disaggregation_mode == "decode",
+            chunked_prefill=self.chunked_prefill_size is not None,
+            recover_joiner=is_ep_recover_joiner(),
+        )
         self.maybe_init_dynamic_chunk_sizer()
 
         # Init diffusion LLM
@@ -3612,6 +3647,9 @@ class Scheduler(
         # request, session request, or session-not-found abort all read
         # sampling_params off this same recv_req).
         apply_repetition_detection_gate(recv_req.sampling_params)
+        # Advance the cache-policy clock from the rank-0 stamp (same order on
+        # every rank).
+        get_cache_policy().on_intake(recv_req)
 
         # Route: normal request / session request / session-not-found
         session_id = (
@@ -4168,15 +4206,23 @@ class Scheduler(
         ):
             return False
         current_match_len = req.prefix_len + req.host_hit_length
+        guarded_end = req.storage_prefetch_guarded_end
+        req.storage_prefetch_guarded_end = None
         if current_match_len >= previous_match_len:
             return False
+        # The lost part of an L3-loaded span (SGLANG_HICACHE_GUARD_LOADED_SPAN).
+        lost_loaded = guarded_end == previous_match_len
         if (
             req.storage_prefetch_retry_attempts
             >= get_memory().hicache_storage_prefetch_retry_max_attempts
         ):
             # Past the re-issue cap the shorter live match is admitted as is.
             req.storage_prefetch_last_match_len = current_match_len
+            if lost_loaded:
+                get_cache_observer().count("loaded_span_lost")
             return False
+        if lost_loaded:
+            get_cache_observer().count("loaded_span_requery")
         logger.warning(
             "HiCache device prefix shrank before admission req=%s "
             "lookup_match=%d current_match=%d; reissuing storage lookup",
@@ -4616,12 +4662,54 @@ class Scheduler(
             if self.enable_hicache_storage and should_retry_storage_prefetch:
                 self._process_storage_prefetch_retries()
 
+    def cache_policy_agreement_groups(self) -> Optional[tuple]:
+        """The CPU groups whose ranks must hold the same cache-policy
+        decision config (`CachePolicyRuntime.attach`): the TP group
+        and the PP group. Together they connect every rank of this server's
+        TP x PP world, every rank that makes cache decisions: attention-DP and
+        attention-CP ranks are inside the TP group, and DP replicas without
+        DP attention are separate worlds that decide independently. Every
+        rank of these groups runs this startup. They are wider on purpose
+        than the groups of `init_rank_consensus_checker` (attention CP and
+        attention TP, plus PP): those stay inside one attention-DP group,
+        while the TP group also spans the attention-DP ranks, which must agree
+        on the config too. Do not narrow these to match that checker. None
+        (no check) for an elastic-EP recover
+        joiner: it rejoins TP and PP groups whose other ranks are already
+        serving and take part in no startup collective, so a collective here
+        would block or pair with theirs; `attach` stops such a joiner when a
+        rule is requested instead. A scale joiner's TP and PP groups are its
+        own launch cohort, which runs this startup with it."""
+        if is_ep_recover_joiner():
+            return None
+        groups = [getattr(self, "tp_cpu_group", None)]
+        pp_group = getattr(self, "pp_group", None)
+        if pp_group is not None:
+            groups.append(pp_group.cpu_group)
+        return tuple(g for g in groups if g is not None)
+
+    def _tick_cache_policy(self) -> None:
+        """Cache policy stage 2: the periodic S1 pin recompute (only with
+        SGLANG_CACHE_POLICY_STATE_PIN=1). Every loop's batch selection calls
+        it once per step, after the HiCache events and before any rank-local
+        decision: normal and overlap (`get_next_batch_to_run`), PD prefill
+        (`get_next_disagg_prefill_batch_to_run` and the PP PD prefill loop)
+        and PD decode (`get_next_disagg_decode_batch_to_run`; a PD decode
+        server never has S1 on, so there it returns at once). Every rank of
+        a loop reaches it at the same step, so the pins agree across ranks.
+        Not from `_process_hicache_events`: the PD prefill loop also pumps
+        those while it waits for a batch result, which is rank-local."""
+        policy = get_cache_policy()
+        if policy.enabled and policy.state_pin:
+            policy.tick(self.tree_cache)
+
     @scheduler_stage_method(SCHEDULER_STAGE_GET_NEXT_BATCH)
     def get_next_batch_to_run(
         self, running_batch: ScheduleBatch, last_batch: Optional[ScheduleBatch]
     ) -> NextBatchPlan:
         self.process_pending_chunked_abort()
         self._process_hicache_events()
+        self._tick_cache_policy()
 
         staged = []
         if self.dllm_config is not None:
@@ -5043,6 +5131,7 @@ class Scheduler(
                 self.page_size,
                 processed_tokens=self.processed_tokens_counter,
             )
+            adder.continuation_align_size = self.truncation_align_size
             if adder.add_chunked_req(resumed_req) is None:
                 # Its last chunk is in this batch.
                 move([resumed_req], self.prefill_launched_reqs)
@@ -5166,6 +5255,7 @@ class Scheduler(
                 loaded_tokens, loaded_start = self.tree_cache.pop_prefetch_loaded_span(
                     req.cache_request_handle
                 )
+                guard_loaded_span(req, loaded_tokens, loaded_start)
                 if loaded_tokens > 0:
                     req.storage_hit_length = loaded_tokens
                     req.storage_hit_start = loaded_start

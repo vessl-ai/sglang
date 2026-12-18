@@ -694,6 +694,8 @@ pub struct UnifiedTreeCore<K: ChildKeyType> {
     pub(crate) joint_lru: Option<JointLRU>,
     /// The running joint eviction walk, if any.
     pub(crate) joint_walk: Option<JointEvictionWalk>,
+    /// Placement-policy statistics settings and the cache clock.
+    pub(crate) policy: crate::cache_policy::PolicyCore,
 }
 
 impl<K: ChildKeyType> UnifiedTreeCore<K> {
@@ -1074,6 +1076,7 @@ impl<K: ChildKeyType> UnifiedTreeCore<K> {
             ongoing_insert_walk_state: None,
             joint_lru: params.joint_lru.then(JointLRU::default),
             joint_walk: None,
+            policy: Default::default(),
         };
         for component in components {
             tree_core.register_component_(component);
@@ -1104,6 +1107,9 @@ impl<K: ChildKeyType> UnifiedTreeCore<K> {
         self.ongoing_insert_walk_state = None;
         // Like the component walks above, a suspended joint walk ends here.
         self.joint_walk = None;
+        // Settings and the clock survive a reset; exported rows do not.
+        self.policy.evicted.clear();
+        self.policy.evicted_dropped = 0;
     }
 
     /// Create a keyed, parented node not yet in its parent's child map;
@@ -1160,6 +1166,7 @@ impl<K: ChildKeyType> UnifiedTreeCore<K> {
         if let Some(creation_counter) = creation_counter {
             new_node.creation_counter = creation_counter;
         }
+        self.policy_on_new_node_(new_node_id);
         new_node_id
     }
 
@@ -1755,6 +1762,11 @@ impl<K: ChildKeyType> UnifiedTreeCore<K> {
         for (i, id) in path.iter().enumerate() {
             self.arena.node_mut(*id).last_access_counter = newest_tick - i as i64;
         }
+        // Probes stamp the KV path (the walk's end), never a reuse count.
+        let probe_end = last_visited_node_id
+            .and_then(|id| self.arena.resolve(id).ok())
+            .unwrap_or(best_match_node_id);
+        self.policy_on_match_(probe_end);
 
         // last_host_node will be used as the starting node for the subsequent
         // `prefetch_from_storage` flow. We directly use best_match_node here,
@@ -2515,6 +2527,9 @@ impl<K: ChildKeyType> UnifiedTreeCore<K> {
             crate::node::split_node_hash_value(child.hash_value.take(), split_len, self.page_size);
         child.hash_value = child_hash;
         self.arena.node_mut(new_node_id).hash_value = new_node_hash;
+        // After the child took the suffix key: its first page is the prefix's
+        // one continuation.
+        self.policy_on_split_(new_node_id, child_id);
         let child_handle = self.arena.node(child_id).id;
         if let Some(mut parent_event_hashes) = self.namespaced_event_hashes.remove(&child_handle) {
             let child_event_hashes = parent_event_hashes.split_off(split_len / self.page_size);
@@ -3718,6 +3733,7 @@ impl<K: ChildKeyType> UnifiedTreeCore<K> {
         {
             *unbacked_tokens += device_freed;
         }
+        self.policy_on_evict_(node_id, component_type, device_freed, host_freed);
 
         // Detach from the targeted LRU list(s).
         if target.contains(EvictLayer::Device) {
