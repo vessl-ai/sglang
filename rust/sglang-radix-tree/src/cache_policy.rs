@@ -1028,11 +1028,11 @@ impl<K: ChildKeyType> UnifiedTreeCore<K> {
     }
 
     /// S1: recompute the pin set. Candidates hold a state on either tier,
-    /// were reused within `x_s`, and have a decayed count >= `y_on` or
-    /// >= `f_on` distinct continuations (`y_off`/`f_off` for a state pinned
-    /// now). The best `state_pin_slots` by (decayed count x span tokens,
-    /// node id) are pinned. Rank-identical: tree, clock and params only, in
-    /// slot order, sorted; no map iteration.
+    /// were reused within `x_s`, and have a decayed count of at least `y_on`
+    /// or at least `f_on` distinct continuations (`y_off`/`f_off` for a state
+    /// pinned now). The best `state_pin_slots` by (decayed count x span
+    /// tokens, node id) are pinned. Rank-identical: tree, clock and params
+    /// only, in slot order, sorted; no map iteration.
     pub fn policy_recompute_state_pins(&mut self) -> PinRecompute {
         let mut out = PinRecompute::default();
         if !self.policy.enabled || !self.policy.rules.state_pin {
