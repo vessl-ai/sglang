@@ -70,7 +70,9 @@ C = P + list(range(300, 308))
 A2 = A + list(range(400, 408))
 PROBE = P + [77, 77, 77, 77]
 
-_INSPECTOR_MODULE = "sglang.test.kits.unified_radix_cache.rust_unified_tree_core_inspector"
+_INSPECTOR_MODULE = (
+    "sglang.test.kits.unified_radix_cache.rust_unified_tree_core_inspector"
+)
 
 
 def _production_rust_module():
@@ -141,6 +143,8 @@ def _assert_parity(test, out):
         test.skipTest(RUST_MISSING)
     test.assertEqual(sorted(out), ["python", "rust"], "a core gave no result")
     test.assertEqual(out["python"], out["rust"])
+
+
 _RID = iter(range(1_000_000))
 
 
@@ -176,7 +180,10 @@ def _admit(cache, rt, prompt, req=None):
         adder,
         req,
         _PrefillAdmission(
-            prefix_len=0, extend_len=len(prompt), max_new_tokens=1, is_chunked=False,
+            prefix_len=0,
+            extend_len=len(prompt),
+            max_new_tokens=1,
+            is_chunked=False,
             replay_len=0,
         ),
         0,
@@ -197,7 +204,9 @@ def _finish(cache, allocator, pool, prompt, rt=None):
     req.kv.kv_allocated_len = len(prompt)
     req.kv.cache_protected_len = 0
     req.kv.mamba_last_track_seqlen = len(prompt)
-    pool.write((req.kv.req_pool_idx, slice(0, len(prompt))), allocator.alloc(len(prompt)))
+    pool.write(
+        (req.kv.req_pool_idx, slice(0, len(prompt))), allocator.alloc(len(prompt))
+    )
     req.last_node = cache.root_node_handle()
     req.lock = None
     req.extend_end = len(prompt)
@@ -333,7 +342,10 @@ class TestNodeStatistics(CustomTestCase):
                 self.assertTrue(math.isnan(p[9]))
                 self.assertEqual(p[10], 6.0)  # probe stamp
                 s = _stats(cache, a.last_node)
-                self.assertEqual((s[0], s[1], s[5], s[7]), (len(A), len(A) - len(P), 1, CLASS_PROMPT_END))
+                self.assertEqual(
+                    (s[0], s[1], s[5], s[7]),
+                    (len(A), len(A) - len(P), 1, CLASS_PROMPT_END),
+                )
 
     def test_fan_out_counts_continuations_at_admission(self):
         for backend in BACKENDS:
@@ -433,13 +445,31 @@ class TestNodeStatistics(CustomTestCase):
                 self.assertEqual(dropped, 0)
                 full = [r for r in rows if r[1] == FULL]
                 self.assertEqual(len(full), 1)
-                node, ct, dev, host, depth, length, count, value, gap, idle, fanout, klass = full[0]
-                self.assertEqual((node, dev, host, depth, length, count, fanout), (a.last_node, len(A), 0, len(A), len(A), 1, 1))
+                (
+                    node,
+                    ct,
+                    dev,
+                    host,
+                    depth,
+                    length,
+                    count,
+                    value,
+                    gap,
+                    idle,
+                    fanout,
+                    klass,
+                ) = full[0]
+                self.assertEqual(
+                    (node, dev, host, depth, length, count, fanout),
+                    (a.last_node, len(A), 0, len(A), len(A), 1, 1),
+                )
                 self.assertAlmostEqual(value, 2 ** (-10 / 600.0), places=12)
                 self.assertEqual(idle, 10.0)
                 self.assertTrue(math.isnan(gap))
                 # Its state left with it.
-                self.assertTrue(any(r[1] == MAMBA and r[0] == a.last_node for r in rows))
+                self.assertTrue(
+                    any(r[1] == MAMBA and r[0] == a.last_node for r in rows)
+                )
                 self.assertEqual(cache.tree_core.take_policy_evicted_stats(), ([], 0))
 
 
@@ -455,8 +485,13 @@ class TestDistinctContinuations(CustomTestCase):
         out = []
         # The same continuation (never inserted) three times, then a new
         # first page, then the same first page with other later tokens.
-        for tail in ([1, 1, 1, 1], [1, 1, 1, 1], [1, 1, 1, 1], [2, 2, 2, 2],
-                     [2, 2, 2, 2, 5, 5, 5, 5]):
+        for tail in (
+            [1, 1, 1, 1],
+            [1, 1, 1, 1],
+            [1, 1, 1, 1],
+            [2, 2, 2, 2],
+            [2, 2, 2, 2, 5, 5, 5, 5],
+        ):
             req = _admit(cache, rt, A + tail)
             out.append((req.policy_admission[3], req.policy_admission[10]))
         s = _stats(cache, a.last_node)
@@ -486,7 +521,13 @@ class TestDistinctContinuations(CustomTestCase):
                 out, stats, prefix_fanout, probe_new, counters = self._run(backend)
                 self.assertEqual(
                     out,
-                    [(True, True), (True, False), (True, False), (True, True), (True, False)],
+                    [
+                        (True, True),
+                        (True, False),
+                        (True, False),
+                        (True, True),
+                        (True, False),
+                    ],
                 )
                 # 5 admissions, fan-out 2, class "shared boundary".
                 self.assertEqual(stats, (5, 2, CLASS_SHARED_BOUNDARY))
@@ -514,7 +555,9 @@ class TestParityAndOff(CustomTestCase):
             reset_cache_observer_for_test(True)
             cache, rt, reqs, _, _ = _script(backend, True, dryrun=True, obs=True)
             admissions = [
-                None if reqs[k].policy_admission is None else reqs[k].policy_admission[1:]
+                None
+                if reqs[k].policy_admission is None
+                else reqs[k].policy_admission[1:]
                 for k in ("a_adm", "b_adm", "c_adm", "a2_adm")
             ]
             summary = self._summary(cache)
@@ -524,7 +567,9 @@ class TestParityAndOff(CustomTestCase):
             evicted = sorted((int(r[1]), *r[2:]) for r in rows)
             out[backend] = (admissions, summary, dry, evicted, self._summary(cache))
         py, rs = out["python"], out["rust"]
-        for name, a, b in zip(("admissions", "snapshot", "dryrun", "evicted", "after"), py, rs):
+        for name, a, b in zip(
+            ("admissions", "snapshot", "dryrun", "evicted", "after"), py, rs
+        ):
             with self.subTest(part=name):
                 self.assertTrue(_close(a, b), f"{name}:\npython {a}\nrust   {b}")
         # The dry run saw the hot fork at P without a state there (S2).
@@ -610,7 +655,9 @@ class TestClockAndRuntime(CustomTestCase):
             load_cache_policy_params('{"no_such_key": 1}')
         with self.assertRaises(ValueError):
             load_cache_policy_params('{"half_life_s": 0}')
-        self.assertEqual(p.digest(), load_cache_policy_params(p.canonical_json()).digest())
+        self.assertEqual(
+            p.digest(), load_cache_policy_params(p.canonical_json()).digest()
+        )
 
     def test_observer_lines_carry_the_policy_blocks(self):
         for backend in BACKENDS:

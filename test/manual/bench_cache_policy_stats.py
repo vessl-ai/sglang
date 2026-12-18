@@ -98,29 +98,82 @@ def bench_backend(backend):
         key = chain[: nodes * PAGE]
         m = match(cache, key + [999999])
         anchor = m.last_visited_node_id
-        us = timed(lambda: tc.record_policy_admission(anchor, anchor, len(key) + 4), 2000)
-        print(json.dumps({"backend": backend, "op": "record_policy_admission", "path_nodes": nodes, "us": round(us, 3)}))
+        us = timed(
+            lambda: tc.record_policy_admission(anchor, anchor, len(key) + 4), 2000
+        )
+        print(
+            json.dumps(
+                {
+                    "backend": backend,
+                    "op": "record_policy_admission",
+                    "path_nodes": nodes,
+                    "us": round(us, 3),
+                }
+            )
+        )
     # The runtime hooks as the scheduler calls them (32-node path).
     key = chain[: 32 * PAGE]
     m = match(cache, key + [999999])
 
     def admit():
-        req = SimpleNamespace(policy_admitted=False, policy_match=m.last_visited_node_id, policy_match_len=m.full_kv_hit_length,
-                              last_node=m.last_visited_node_id, origin_input_ids=key + [1, 2, 3, 4])
+        req = SimpleNamespace(
+            policy_admitted=False,
+            policy_match=m.last_visited_node_id,
+            policy_match_len=m.full_kv_hit_length,
+            last_node=m.last_visited_node_id,
+            origin_input_ids=key + [1, 2, 3, 4],
+        )
         rt.on_admit(req)
 
-    print(json.dumps({"backend": backend, "op": "on_admit", "path_nodes": 32, "us": round(timed(admit, 2000), 3)}))
-    req = SimpleNamespace(finished=lambda: True, last_node=m.last_visited_node_id,
-                          obs_tail={"last": "user", "prev_tool_call": False}, origin_input_ids=key)
-    print(json.dumps({"backend": backend, "op": "on_release", "us": round(timed(lambda: rt.on_release(req), 2000), 3)}))
+    print(
+        json.dumps(
+            {
+                "backend": backend,
+                "op": "on_admit",
+                "path_nodes": 32,
+                "us": round(timed(admit, 2000), 3),
+            }
+        )
+    )
+    req = SimpleNamespace(
+        finished=lambda: True,
+        last_node=m.last_visited_node_id,
+        obs_tail={"last": "user", "prev_tool_call": False},
+        origin_input_ids=key,
+    )
+    print(
+        json.dumps(
+            {
+                "backend": backend,
+                "op": "on_release",
+                "us": round(timed(lambda: rt.on_release(req), 2000), 3),
+            }
+        )
+    )
     ts = [2.0]
 
     def intake():
         ts[0] += 0.001
         rt.on_intake(SimpleNamespace(cache_ts=ts[0]))
 
-    print(json.dumps({"backend": backend, "op": "on_intake_advance", "us": round(timed(intake, 2000), 3)}))
-    print(json.dumps({"backend": backend, "op": "match_probe_32", "us": round(timed(lambda: match(cache, key + [999999]), 500), 3)}))
+    print(
+        json.dumps(
+            {
+                "backend": backend,
+                "op": "on_intake_advance",
+                "us": round(timed(intake, 2000), 3),
+            }
+        )
+    )
+    print(
+        json.dumps(
+            {
+                "backend": backend,
+                "op": "match_probe_32",
+                "us": round(timed(lambda: match(cache, key + [999999]), 500), 3),
+            }
+        )
+    )
     # Observer side over wide trees.
     for leaves in (10_000, 50_000):
         cache, allocator = build(backend, kv_size=(leaves + 10) * PAGE * 2)
@@ -132,11 +185,33 @@ def bench_backend(backend):
             insert(cache, allocator, [i + 10, 1, 2, 3, 7, 7, 7, 7])
         for i in range(0, leaves, 7):
             m = match(cache, [i + 10, 1, 2, 3, 7, 7, 7, 7, 9])
-            tc.record_policy_admission(m.last_visited_node_id, m.last_visited_node_id, 12)
+            tc.record_policy_admission(
+                m.last_visited_node_id, m.last_visited_node_id, 12
+            )
         snap_us = timed(lambda: tc.policy_stats_snapshot(16), 5)
-        dry_us = timed(lambda: tc.policy_dryrun(4.0, 2, 256, 2_000_000, 8_000_000, 2), 5)
-        print(json.dumps({"backend": backend, "op": "snapshot_top16", "nodes": leaves, "us": round(snap_us, 1)}))
-        print(json.dumps({"backend": backend, "op": "dryrun", "nodes": leaves, "us": round(dry_us, 1)}))
+        dry_us = timed(
+            lambda: tc.policy_dryrun(4.0, 2, 256, 2_000_000, 8_000_000, 2), 5
+        )
+        print(
+            json.dumps(
+                {
+                    "backend": backend,
+                    "op": "snapshot_top16",
+                    "nodes": leaves,
+                    "us": round(snap_us, 1),
+                }
+            )
+        )
+        print(
+            json.dumps(
+                {
+                    "backend": backend,
+                    "op": "dryrun",
+                    "nodes": leaves,
+                    "us": round(dry_us, 1),
+                }
+            )
+        )
         if backend == "python":
             break
 

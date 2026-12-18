@@ -7,7 +7,6 @@ from typing import TYPE_CHECKING, Callable, Optional, Sequence
 
 import torch
 
-from sglang.srt.mem_cache.cache_policy import get_cache_policy
 from sglang.srt.mem_cache.base_prefix_cache import (
     DecLockRefParams,
     EvictParams,
@@ -17,6 +16,7 @@ from sglang.srt.mem_cache.base_prefix_cache import (
     MatchPrefixParams,
     MatchResult,
 )
+from sglang.srt.mem_cache.cache_policy import get_cache_policy
 from sglang.srt.mem_cache.evict_policy import StateCostStrategy
 from sglang.srt.mem_cache.hicache_storage import (
     PoolHitPolicy,
@@ -612,9 +612,11 @@ class MambaComponent(TreeComponent):
             x, policy.walk_pass2 = policy.next_pinned(
                 self.tree_core._node_arena,
                 policy.walk_pass2,
-                lambda n: lru.in_list(n)
-                and n.component_data[ct].value is not None
-                and n.component_data[ct].lock_ref == 0,
+                lambda n: (
+                    lru.in_list(n)
+                    and n.component_data[ct].value is not None
+                    and n.component_data[ct].lock_ref == 0
+                ),
             )
             if x is None:
                 return None
@@ -1629,9 +1631,11 @@ class MambaComponent(TreeComponent):
                 x, pass2 = policy.next_pinned(
                     self.tree_core._node_arena,
                     pass2,
-                    lambda n: host_lru.in_list(n)
-                    and n.component_data[ct].host_value is not None
-                    and n.component_data[ct].host_lock_ref == 0,
+                    lambda n: (
+                        host_lru.in_list(n)
+                        and n.component_data[ct].host_value is not None
+                        and n.component_data[ct].host_lock_ref == 0
+                    ),
                 )
                 if x is None:
                     break

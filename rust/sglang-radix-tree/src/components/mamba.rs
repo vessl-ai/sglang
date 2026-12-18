@@ -703,7 +703,14 @@ impl<K: ChildKeyType> TreeComponent<K> for MambaComponent {
             if tree_core.evictable_device_leaves.contains(x) {
                 return Some(x);
             }
-            self.evict_internal_state_(tree_core, x, tracker, device_frees, host_frees, cache_actions);
+            self.evict_internal_state_(
+                tree_core,
+                x,
+                tracker,
+                device_frees,
+                host_frees,
+                cache_actions,
+            );
             return None;
         }
         let skip_pinned = tree_core.policy.rules.state_pin;

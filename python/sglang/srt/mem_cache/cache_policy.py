@@ -172,8 +172,7 @@ class CachePolicyParams:
                 )
             if not ok:
                 raise ValueError(
-                    f"{field.name} must be {want}, got {type(value).__name__} "
-                    f"{value!r}"
+                    f"{field.name} must be {want}, got {type(value).__name__} {value!r}"
                 )
             if want == "a number":
                 try:
@@ -218,10 +217,14 @@ class CachePolicyParams:
                 "cost order"
             )
         if self.s4_interval <= 0 or self.s4_states_per_s < 0 or self.s4_burst < 1:
-            raise ValueError("need s4_interval > 0, s4_states_per_s >= 0, s4_burst >= 1")
+            raise ValueError(
+                "need s4_interval > 0, s4_states_per_s >= 0, s4_burst >= 1"
+            )
 
     def canonical_json(self) -> str:
-        return json.dumps(dataclasses.asdict(self), sort_keys=True, separators=(",", ":"))
+        return json.dumps(
+            dataclasses.asdict(self), sort_keys=True, separators=(",", ":")
+        )
 
     def digest(self) -> str:
         return hashlib.sha256(self.canonical_json().encode()).hexdigest()[:16]
@@ -326,9 +329,7 @@ def env_decision_switches() -> dict[str, bool]:
     (admission issues an L3 lookup again, a collective)."""
     return {
         "mamba_keep_fork_states": bool(envs.SGLANG_MAMBA_KEEP_FORK_STATES.get()),
-        "hicache_guard_loaded_span": bool(
-            envs.SGLANG_HICACHE_GUARD_LOADED_SPAN.get()
-        ),
+        "hicache_guard_loaded_span": bool(envs.SGLANG_HICACHE_GUARD_LOADED_SPAN.get()),
     }
 
 
@@ -843,8 +844,12 @@ class CachePolicyRuntime:
         self.gap_by_tail: dict[str, _Hist] = defaultdict(_Hist)
         self.evict_idle: dict[str, _Hist] = defaultdict(_Hist)
         self.evict_value: dict[str, _Hist] = defaultdict(_Hist)
-        self.evict_fanout: dict[str, dict[int, int]] = defaultdict(lambda: defaultdict(int))
-        self.evict_class: dict[str, dict[int, int]] = defaultdict(lambda: defaultdict(int))
+        self.evict_fanout: dict[str, dict[int, int]] = defaultdict(
+            lambda: defaultdict(int)
+        )
+        self.evict_class: dict[str, dict[int, int]] = defaultdict(
+            lambda: defaultdict(int)
+        )
         self.evict_never_reused_tokens: dict[str, int] = defaultdict(int)
         self._started = time.monotonic()
 
@@ -1162,7 +1167,9 @@ class CachePolicyRuntime:
         out = []
         for readers, keys in unread.items():
             needs = " or ".join(_READER_SWITCHES[r] for r in readers)
-            unset = "which is not set" if len(readers) == 1 else "neither of which is set"
+            unset = (
+                "which is not set" if len(readers) == 1 else "neither of which is set"
+            )
             out.append(
                 f"SGLANG_CACHE_POLICY sets {', '.join(keys)}, read only with "
                 f"{needs}, {unset}"
@@ -1368,7 +1375,9 @@ class CachePolicyRuntime:
             )
         no_copy = []
         if getattr(tree_cache, "buffer_pipeline", None) is not None:
-            no_copy.append("HiCache buffer mode (--hicache-host-memory-mode buffer_only)")
+            no_copy.append(
+                "HiCache buffer mode (--hicache-host-memory-mode buffer_only)"
+            )
         if getattr(tree_cache, "linker", None) is not None:
             no_copy.append("the external cache linker")
         if no_copy:
@@ -1450,9 +1459,7 @@ class CachePolicyRuntime:
         if req.policy_match is not None and pos is not None and pos < len(ids):
             # The first page past the KV hit, plus one token for a bigram key.
             continuation = (pos, list(ids[pos : pos + self.page_size + 1]))
-        rec = self._record_admission(
-            req.policy_match, fallback, len(ids), continuation
-        )
+        rec = self._record_admission(req.policy_match, fallback, len(ids), continuation)
         self.ns["admit"] += time.perf_counter_ns() - t0
         self.counters["admissions"] += 1
         if rec is None:
@@ -1620,7 +1627,8 @@ class CachePolicyRuntime:
             self._s4_clock, self._s4_tokens = self.clock, p.s4_burst
         elif self.clock > self._s4_clock:
             self._s4_tokens = min(
-                p.s4_burst, self._s4_tokens + (self.clock - self._s4_clock) * p.s4_states_per_s
+                p.s4_burst,
+                self._s4_tokens + (self.clock - self._s4_clock) * p.s4_states_per_s,
             )
             self._s4_clock = self.clock
         return self._s4_tokens >= 1.0
@@ -1969,7 +1977,9 @@ class CachePolicyRuntime:
             "reused": with_reuse,
             "fanout": dict(zip(("0", "1", "2", "3-4", "5-8", "9+"), fanout_hist)),
             # "prompt_end" = a release stamped the node (CLASS_PROMPT_END).
-            "class": dict(zip(("unknown", "shared", "prompt_end", "other"), class_hist)),
+            "class": dict(
+                zip(("unknown", "shared", "prompt_end", "other"), class_hist)
+            ),
             "decayed_log2": {str(b): n for b, n in decayed},
             "top": [
                 {
@@ -1998,13 +2008,19 @@ class CachePolicyRuntime:
             "us": {k: round(v / 1000.0, 1) for k, v in self.ns.items()},
             "snapshot_us": round(snap_ns / 1000.0, 1),
             "wall_s": round(time.monotonic() - self._started, 1),
-            "gap_by_tail_s": {k: h.dump(False) for k, h in sorted(self.gap_by_tail.items())},
+            "gap_by_tail_s": {
+                k: h.dump(False) for k, h in sorted(self.gap_by_tail.items())
+            },
             "evict": {
                 key: {
                     "idle_s": self.evict_idle[key].dump(),
                     "value": self.evict_value[key].dump(),
-                    "fanout_tokens": {str(k): v for k, v in sorted(self.evict_fanout[key].items())},
-                    "class_tokens": {str(k): v for k, v in sorted(self.evict_class[key].items())},
+                    "fanout_tokens": {
+                        str(k): v for k, v in sorted(self.evict_fanout[key].items())
+                    },
+                    "class_tokens": {
+                        str(k): v for k, v in sorted(self.evict_class[key].items())
+                    },
                     "never_reused_tokens": self.evict_never_reused_tokens[key],
                 }
                 for key in sorted(self.evict_idle)

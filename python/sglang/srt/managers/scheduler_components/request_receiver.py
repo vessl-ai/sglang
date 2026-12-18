@@ -31,7 +31,6 @@ from sglang.srt.managers.io_struct import (
     TokenizedGenerateReqInput,
     sock_recv,
 )
-from sglang.srt.mem_cache.cache_policy import stamp_cache_ts
 from sglang.srt.managers.mm_utils import (
     discard_shm_features,
     has_shm_features,
@@ -42,6 +41,7 @@ from sglang.srt.managers.scheduler_components.shm_tag_exchange import (
     ShmTagExchange,
     get_shm_exchange,
 )
+from sglang.srt.mem_cache.cache_policy import stamp_cache_ts
 from sglang.srt.multimodal.mm_input_validation import MultimodalInputValidator
 from sglang.srt.observability.scheduler_stage_metrics import (
     SCHEDULER_STAGE_RECV_REQUESTS,

@@ -1235,7 +1235,9 @@ class UnifiedTreeCore(UnifiedTreeCoreInterface):
                 if last_visited_node_id is not None
                 else None
             )
-            self.policy.on_match(probe_end if probe_end is not None else best_match_node)
+            self.policy.on_match(
+                probe_end if probe_end is not None else best_match_node
+            )
 
         # last_host_node will be used as the starting node for the subsequent
         # `prefetch_from_storage` flow. We directly use best_match_node here,

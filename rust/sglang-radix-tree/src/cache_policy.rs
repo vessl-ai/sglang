@@ -390,7 +390,14 @@ pub type SnapshotRow = (NodeId, u32, usize, f64, u32, f64, u16, u8, u8, f64, u8)
 /// `policy_stats_snapshot`: node count, nodes ever reused, fan-out histogram
 /// (0, 1, 2, 3-4, 5-8, 9+), class histogram, log2 histogram of the decayed
 /// count (reused nodes), and the top-k rows by (value desc, node id).
-pub type Snapshot = (u64, u64, Vec<u64>, Vec<u64>, Vec<(i32, u64)>, Vec<SnapshotRow>);
+pub type Snapshot = (
+    u64,
+    u64,
+    Vec<u64>,
+    Vec<u64>,
+    Vec<(i32, u64)>,
+    Vec<SnapshotRow>,
+);
 
 /// FNV-1a over the little-endian bytes of each word; structure-based inputs
 /// (depth, length) so both tree cores and every rank agree.
@@ -433,7 +440,10 @@ impl<K: ChildKeyType> UnifiedTreeCore<K> {
         evicted_cap: usize,
     ) {
         assert!(half_life_s > 0.0, "half_life_s must be positive");
-        assert!((0.0..=1.0).contains(&gap_alpha), "gap_alpha must be in [0, 1]");
+        assert!(
+            (0.0..=1.0).contains(&gap_alpha),
+            "gap_alpha must be in [0, 1]"
+        );
         self.policy.enabled = enabled;
         self.policy.export_evictions = enabled && export_evictions;
         self.policy.half_life_s = half_life_s;
@@ -479,7 +489,9 @@ impl<K: ChildKeyType> UnifiedTreeCore<K> {
         if atoms.len() < self.page_size {
             return None;
         }
-        Some(continuation_hash(&K::raw_token_ids(&atoms[..self.page_size])))
+        Some(continuation_hash(&K::raw_token_ids(
+            &atoms[..self.page_size],
+        )))
     }
 
     /// A split: the new prefix node inherits the suffix's reuse history (every
@@ -723,7 +735,14 @@ impl<K: ChildKeyType> UnifiedTreeCore<K> {
                 )
             })
             .collect();
-        (nodes, with_reuse, fanout_hist, class_hist, decayed_bins, top)
+        (
+            nodes,
+            with_reuse,
+            fanout_hist,
+            class_hist,
+            decayed_bins,
+            top,
+        )
     }
 
     /// Evicted (node, component) rows since the last call, and how many were
@@ -880,7 +899,6 @@ impl<K: ChildKeyType> UnifiedTreeCore<K> {
         ]
     }
 }
-
 
 /// Stage 2: S1 state pins as an eviction class. Never a lock: the
 /// Mamba walks skip pinned states in a first pass and take them, lowest

@@ -74,8 +74,11 @@ def build(backend, kv_size, states=0):
         max_num_reqs=8,
         max_context_len=4096,
         **(
-            dict(enable_mamba_extra_buffer=True, mamba_cache_size=states + 16,
-                 hybrid_cache_checkpoints_level=2)
+            dict(
+                enable_mamba_extra_buffer=True,
+                mamba_cache_size=states + 16,
+                hybrid_cache_checkpoints_level=2,
+            )
             if states
             else {}
         ),
@@ -134,19 +137,44 @@ def bench_admission(backend):
     m = match(cache, key)
     anchor, hit = m.last_visited_node_id, m.full_kv_hit_length
     cont = (hit, list(key[hit : hit + PAGE + 1]))
-    emit(backend=backend, op="record_admission_no_continuation", path_nodes=32,
-         us=round(timed(lambda: tc.record_policy_admission(anchor, anchor, len(key)), 2000), 3))
-    emit(backend=backend, op="record_admission_with_continuation", path_nodes=32,
-         us=round(timed(lambda: tc.record_policy_admission(anchor, anchor, len(key), cont), 2000), 3))
+    emit(
+        backend=backend,
+        op="record_admission_no_continuation",
+        path_nodes=32,
+        us=round(
+            timed(lambda: tc.record_policy_admission(anchor, anchor, len(key)), 2000), 3
+        ),
+    )
+    emit(
+        backend=backend,
+        op="record_admission_with_continuation",
+        path_nodes=32,
+        us=round(
+            timed(
+                lambda: tc.record_policy_admission(anchor, anchor, len(key), cont), 2000
+            ),
+            3,
+        ),
+    )
     # The runtime hook with a 100k-token prompt (the slice is one page).
     long_ids = array("q", key + list(range(100_000)))
 
     def admit():
-        req = SimpleNamespace(policy_admitted=False, policy_match=anchor, policy_match_len=hit,
-                              last_node=anchor, origin_input_ids=long_ids)
+        req = SimpleNamespace(
+            policy_admitted=False,
+            policy_match=anchor,
+            policy_match_len=hit,
+            last_node=anchor,
+            origin_input_ids=long_ids,
+        )
         rt.on_admit(req)
 
-    emit(backend=backend, op="on_admit_with_continuation", path_nodes=32, us=round(timed(admit, 2000), 3))
+    emit(
+        backend=backend,
+        op="on_admit_with_continuation",
+        path_nodes=32,
+        us=round(timed(admit, 2000), 3),
+    )
     return True
 
 
@@ -154,9 +182,13 @@ def bench_pins(backend):
     for leaves in (10_000, 50_000):
         states = 2000
         rt = reset_cache_policy_for_test(
-            True, raw_params='{"y_on": 1.0, "y_off": 0.5, "state_pin_slots": 256}', state_pin=True
+            True,
+            raw_params='{"y_on": 1.0, "y_off": 0.5, "state_pin_slots": 256}',
+            state_pin=True,
         )
-        cache, _ = build(backend, kv_size=(leaves + 16) * PAGE * 2 + 1024, states=states)
+        cache, _ = build(
+            backend, kv_size=(leaves + 16) * PAGE * 2 + 1024, states=states
+        )
         assert rt.attach(cache)
         tc = cache.tree_core
         rt.on_intake(SimpleNamespace(cache_ts=1.0))
@@ -165,11 +197,20 @@ def bench_pins(backend):
             insert(cache, [i + 10, 1, 2, 3, 7, 7, 7, 7], with_state=i % step == 0)
         for i in range(0, leaves, 3):
             m = match(cache, [i + 10, 1, 2, 3, 7, 7, 7, 7, 9])
-            tc.record_policy_admission(m.last_visited_node_id, m.last_visited_node_id, 12)
+            tc.record_policy_admission(
+                m.last_visited_node_id, m.last_visited_node_id, 12
+            )
         us = timed(lambda: tc.policy_recompute_state_pins(), 5)
         r = tc.policy_recompute_state_pins()
-        emit(backend=backend, op="recompute_state_pins", nodes=leaves, states=states,
-             candidates=r[0], pinned=r[1], us=round(us, 1))
+        emit(
+            backend=backend,
+            op="recompute_state_pins",
+            nodes=leaves,
+            states=states,
+            candidates=r[0],
+            pinned=r[1],
+            us=round(us, 1),
+        )
         if backend == "python":
             break
 
@@ -181,7 +222,9 @@ def bench_walk(backend):
         rt = reset_cache_policy_for_test(
             True,
             raw_params=(
-                '{"y_on": 1.0, "y_off": 0.5, "state_pin_slots": 256}' if pinned else None
+                '{"y_on": 1.0, "y_off": 0.5, "state_pin_slots": 256}'
+                if pinned
+                else None
             ),
             state_pin=pinned > 0,
         )
@@ -199,7 +242,9 @@ def bench_walk(backend):
         # other state so the pinned ones sit at the LRU head.
         for k in keys[:pinned]:
             m = match(cache, k + [9, 9, 9, 9])
-            tc.record_policy_admission(m.last_visited_node_id, m.last_visited_node_id, 8)
+            tc.record_policy_admission(
+                m.last_visited_node_id, m.last_visited_node_id, 8
+            )
         if pinned:
             rt.tick(cache)
         for k in keys[pinned:]:
@@ -209,25 +254,53 @@ def bench_walk(backend):
         for _ in range(n):
             cache.evict(EvictParams(mamba_num=1))
         us = (time.perf_counter_ns() - t0) / n / 1000.0
-        emit(backend=backend, op="mamba_evict_one", pinned_at_lru_head=pinned, states=states, us=round(us, 2))
+        emit(
+            backend=backend,
+            op="mamba_evict_one",
+            pinned_at_lru_head=pinned,
+            states=states,
+            us=round(us, 2),
+        )
 
 
 def bench_s2():
     user = 9002
     prompt = array("q", [1] * 20_000 + [user] + [5] * 80_000)
-    for label, kinds, mid in (("h", {"h"}, 0), ("h_m", {"h", "m"}, 0), ("h_m_s4_32k", {"h", "m"}, 32768)):
-        us = timed(lambda: structural_boundaries(prompt, (user, 9004), 64, kinds, mid), 200)
+    for label, kinds, mid in (
+        ("h", {"h"}, 0),
+        ("h_m", {"h", "m"}, 0),
+        ("h_m_s4_32k", {"h", "m"}, 32768),
+    ):
+        us = timed(
+            lambda: structural_boundaries(prompt, (user, 9004), 64, kinds, mid), 200
+        )
         emit(op="boundary_scan_100k", kinds=label, us=round(us, 2))
     rt = reset_cache_policy_for_test(
         True, boundary_kinds=frozenset("cmh"), role_tokens=(user, 9004), mid_states=True
     )
     rt.enabled = True
     rt.s2_grid = 64
-    req = SimpleNamespace(rid="x", policy_bounds=((19_968, "h"), (32_768, "s"), (65_536, "s")),
-                          mamba_branching_seqlen=12_800)
-    emit(op="truncate_extend_decision", us=round(timed(lambda: rt.truncate_extend(req, 0, 30_000, (None, 64, 64), False), 20000), 3))
-    emit(op="boundary_in_extend", us=round(timed(lambda: rt.boundary_in_extend(req, 0, 70_000, 64), 20000), 3))
-    emit(op="is_boundary", us=round(timed(lambda: rt.is_boundary(req, 19_968), 20000), 3))
+    req = SimpleNamespace(
+        rid="x",
+        policy_bounds=((19_968, "h"), (32_768, "s"), (65_536, "s")),
+        mamba_branching_seqlen=12_800,
+    )
+    emit(
+        op="truncate_extend_decision",
+        us=round(
+            timed(
+                lambda: rt.truncate_extend(req, 0, 30_000, (None, 64, 64), False), 20000
+            ),
+            3,
+        ),
+    )
+    emit(
+        op="boundary_in_extend",
+        us=round(timed(lambda: rt.boundary_in_extend(req, 0, 70_000, 64), 20000), 3),
+    )
+    emit(
+        op="is_boundary", us=round(timed(lambda: rt.is_boundary(req, 19_968), 20000), 3)
+    )
 
 
 if __name__ == "__main__":

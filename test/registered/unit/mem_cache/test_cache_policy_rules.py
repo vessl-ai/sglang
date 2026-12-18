@@ -65,13 +65,13 @@ from sglang.srt.managers.schedule_policy import (
     PrefillAdder,
     _PrefillAdmission,
 )
+from sglang.srt.mem_cache import cache_policy as cache_policy_module
 from sglang.srt.mem_cache.base_prefix_cache import EvictParams, MatchPrefixParams
 from sglang.srt.mem_cache.buffer_mode.pipeline import (
     BufferModePipeline,
     _UnifiedBackupIntent,
 )
 from sglang.srt.mem_cache.cache_observer import reset_cache_observer_for_test
-from sglang.srt.mem_cache import cache_policy as cache_policy_module
 from sglang.srt.mem_cache.cache_policy import (
     CORE_METHODS_DRYRUN,
     CORE_METHODS_STATS,
@@ -128,7 +128,9 @@ C = P + list(range(200, 208))
 D2 = D + list(range(400, 404))
 PROBE = P + [77, 77, 77, 77]
 
-_INSPECTOR_MODULE = "sglang.test.kits.unified_radix_cache.rust_unified_tree_core_inspector"
+_INSPECTOR_MODULE = (
+    "sglang.test.kits.unified_radix_cache.rust_unified_tree_core_inspector"
+)
 
 
 def _production_rust_module():
@@ -256,6 +258,8 @@ BACKENDS = _Backends()
 
 def setUpModule():
     BACKENDS._get()
+
+
 RUST_MISSING = "Rust tree core module not built: the cross-core parity is unchecked"
 
 
@@ -266,6 +270,8 @@ def _assert_parity(test, out):
         test.skipTest(RUST_MISSING)
     test.assertEqual(sorted(out), ["python", "rust"], "a core gave no result")
     test.assertEqual(out["python"], out["rust"])
+
+
 _RID = iter(range(1_000_000))
 
 
@@ -300,8 +306,11 @@ def _admit(cache, rt, prompt):
         adder,
         req,
         _PrefillAdmission(
-            prefix_len=0, extend_len=len(prompt), max_new_tokens=1,
-            is_chunked=False, replay_len=0,
+            prefix_len=0,
+            extend_len=len(prompt),
+            max_new_tokens=1,
+            is_chunked=False,
+            replay_len=0,
         ),
         0,
     )
@@ -322,7 +331,9 @@ def _finish(cache, allocator, pool, prompt, tracked_len=None):
     req.kv.kv_allocated_len = len(prompt)
     req.kv.cache_protected_len = 0
     req.kv.mamba_last_track_seqlen = tracked_len
-    pool.write((req.kv.req_pool_idx, slice(0, len(prompt))), allocator.alloc(len(prompt)))
+    pool.write(
+        (req.kv.req_pool_idx, slice(0, len(prompt))), allocator.alloc(len(prompt))
+    )
     req.last_node = cache.root_node_handle()
     req.lock = None
     req.extend_end = len(prompt)
@@ -458,7 +469,9 @@ def _attach_worker(rank, rendezvous, on_by_rank, out):
             on, env = on
             os.environ.update(env)
         rt = reset_cache_policy_for_test(on)
-        tree_cache = SimpleNamespace(tree_core=_fake_core(STAGE1_METHODS), page_size=PAGE)
+        tree_cache = SimpleNamespace(
+            tree_core=_fake_core(STAGE1_METHODS), page_size=PAGE
+        )
         try:
             on = rt.attach(tree_cache, torch.distributed.group.WORLD)
             out.put((rank, "on" if on else "off"))
@@ -528,7 +541,9 @@ def _startup_worker(rank, rendezvous, arg_by_rank, out):
         tmp = os.path.dirname(rendezvous)
         with open(os.path.join(tmp, f"params-{rank}.json"), "w") as f:
             f.write('{"half_life_s": 300}')
-        os.rename(os.path.join(tmp, f"params-{rank}.json"), os.path.join(tmp, "params.json"))
+        os.rename(
+            os.path.join(tmp, f"params-{rank}.json"), os.path.join(tmp, "params.json")
+        )
         _policy_env({k: v.format(dir=tmp) for k, v in env.items()})
         cache_policy_module._RUNTIME = None
         core = _fake_core(POLICY_METHODS)
@@ -539,9 +554,16 @@ def _startup_worker(rank, rendezvous, arg_by_rank, out):
 
             core.set_policy_params = set_policy_params
         tree_cache = _fake_tree_cache(core)
-        out.put((rank, _outcome(
-            lambda: get_cache_policy().attach(tree_cache, torch.distributed.group.WORLD)
-        )))
+        out.put(
+            (
+                rank,
+                _outcome(
+                    lambda: get_cache_policy().attach(
+                        tree_cache, torch.distributed.group.WORLD
+                    )
+                ),
+            )
+        )
     finally:
         torch.distributed.destroy_process_group()
 
@@ -634,9 +656,14 @@ def _role_token_worker(rank, rendezvous, tokenizer_by_rank, out):
         with _served_model(model):
             rt = reset_cache_policy_for_test(True, boundary_kinds=frozenset("mh"))
             tree_cache = _fake_tree_cache(_fake_core(POLICY_METHODS))
-            out.put((rank, _outcome(
-                lambda: rt.attach(tree_cache, torch.distributed.group.WORLD)
-            )))
+            out.put(
+                (
+                    rank,
+                    _outcome(
+                        lambda: rt.attach(tree_cache, torch.distributed.group.WORLD)
+                    ),
+                )
+            )
     finally:
         torch.distributed.destroy_process_group()
 
@@ -659,7 +686,9 @@ def _grid_worker(rank, rendezvous, raw_by_rank, out):
         pp_groups = [torch.distributed.new_group(r) for r in ([0, 2], [1, 3])]
         groups = (tp_groups[rank // 2], pp_groups[rank % 2])
         rt = reset_cache_policy_for_test(True, raw_params=raw_by_rank[rank])
-        tree_cache = SimpleNamespace(tree_core=_fake_core(STAGE1_METHODS), page_size=PAGE)
+        tree_cache = SimpleNamespace(
+            tree_core=_fake_core(STAGE1_METHODS), page_size=PAGE
+        )
         try:
             on = rt.attach(tree_cache, groups)
             out.put((rank, "on" if on else "off"))
@@ -688,7 +717,9 @@ def _core_identity_worker(rank, rendezvous, arg_by_rank, out):
         rt = reset_cache_policy_for_test(True, state_pin=True)
         tree_cache = _fake_tree_cache(core)
         try:
-            outcome = "on" if rt.attach(tree_cache, torch.distributed.group.WORLD) else "off"
+            outcome = (
+                "on" if rt.attach(tree_cache, torch.distributed.group.WORLD) else "off"
+            )
             names_core = None
         except RuntimeError as e:
             msg = str(e)
@@ -893,9 +924,7 @@ def _run_two_ranks(arg_by_rank, worker=_agree_worker):
 
 class TestParamsAgreement(CustomTestCase):
     def test_same_config_passes_and_different_config_stops_every_rank(self):
-        self.assertEqual(
-            _run_two_ranks(["y_on:3", "y_on:3"]), {0: "ok", 1: "ok"}
-        )
+        self.assertEqual(_run_two_ranks(["y_on:3", "y_on:3"]), {0: "ok", 1: "ok"})
         self.assertEqual(
             _run_two_ranks(["y_on:3", "y_on:4"]), {0: "mismatch", 1: "mismatch"}
         )
@@ -925,7 +954,9 @@ class TestParamsAgreement(CustomTestCase):
         self.assertEqual(compact, as_json)
         self.assertEqual(compact.digest(), as_json.digest())
         # The compact form fits a launcher's env value pattern.
-        self.assertRegex("y_on:3.5,f_on:3,state_pin_slots:64", r"^[A-Za-z0-9._,:-]{0,64}$")
+        self.assertRegex(
+            "y_on:3.5,f_on:3,state_pin_slots:64", r"^[A-Za-z0-9._,:-]{0,64}$"
+        )
         with self.assertRaises(ValueError):
             load_cache_policy_params("y_on")
         with self.assertRaises(ValueError):
@@ -949,8 +980,11 @@ class TestParamsAgreement(CustomTestCase):
             '{"y_on": "4"}',
             '{"half_life_s": null}',
         ):
-            with self.subTest(raw=raw), self.assertRaisesRegex(
-                ValueError, r"must be (an integer|a number), got "
+            with (
+                self.subTest(raw=raw),
+                self.assertRaisesRegex(
+                    ValueError, r"must be (an integer|a number), got "
+                ),
             ):
                 load_cache_policy_params(raw)
         p = load_cache_policy_params('{"s4_interval": 16384, "y_on": 3, "x_s": 1.5}')
@@ -978,8 +1012,11 @@ class TestParamsAgreement(CustomTestCase):
                 f'{{"{name}": 1e400}}',
                 f'{{"{name}": 1{"0" * 400}}}',
             ):
-                with self.subTest(raw=raw[:40]), self.assertRaisesRegex(
-                    ValueError, rf"^{name} must be finite, got "
+                with (
+                    self.subTest(raw=raw[:40]),
+                    self.assertRaisesRegex(
+                        ValueError, rf"^{name} must be finite, got "
+                    ),
                 ):
                     load_cache_policy_params(raw)
         p = load_cache_policy_params("x_s:1e18,s4_burst:1e18,s4_states_per_s:1e18")
@@ -998,7 +1035,11 @@ class TestParamsAgreement(CustomTestCase):
         self.assertEqual(math.ulp(below), 2.0**-13)
         self.assertEqual(math.ulp(2.0**40), 2.0**-12)
         self.assertLess(CachePolicyParams().pin_cost_bonus, 2.0**40)
-        for raw in ("pin_cost_bonus:1e12", f'{{"pin_cost_bonus": {below!r}}}', "pin_cost_bonus:0"):
+        for raw in (
+            "pin_cost_bonus:1e12",
+            f'{{"pin_cost_bonus": {below!r}}}',
+            "pin_cost_bonus:0",
+        ):
             with self.subTest(raw=raw):
                 load_cache_policy_params(raw)
         for raw in (
@@ -1007,20 +1048,32 @@ class TestParamsAgreement(CustomTestCase):
             "pin_cost_bonus:1e18",
             '{"pin_cost_bonus": 1e300}',
         ):
-            with self.subTest(raw=raw), self.assertRaisesRegex(
-                ValueError, r"^pin_cost_bonus must be < 2\*\*40 "
+            with (
+                self.subTest(raw=raw),
+                self.assertRaisesRegex(
+                    ValueError, r"^pin_cost_bonus must be < 2\*\*40 "
+                ),
             ):
                 load_cache_policy_params(raw)
-        self.assertNotIn("1e18", CachePolicyParams.__doc__.split("Not ``pin_cost_bonus``")[1])
+        self.assertNotIn(
+            "1e18", CachePolicyParams.__doc__.split("Not ``pin_cost_bonus``")[1]
+        )
         # Through the startup check, as every config error.
         saved = cache_policy_module._RUNTIME
         self.addCleanup(setattr, cache_policy_module, "_RUNTIME", saved)
         with patch.dict(os.environ, {}):
-            _policy_env({"SGLANG_CACHE_POLICY_STATE_PIN": "1", "SGLANG_CACHE_POLICY": "pin_cost_bonus:1e18"})
+            _policy_env(
+                {
+                    "SGLANG_CACHE_POLICY_STATE_PIN": "1",
+                    "SGLANG_CACHE_POLICY": "pin_cost_bonus:1e18",
+                }
+            )
             cache_policy_module._RUNTIME = None
             rt = get_cache_policy()
             self.assertEqual(
-                _outcome(lambda: rt.attach(_fake_tree_cache(_fake_core(POLICY_METHODS)))),
+                _outcome(
+                    lambda: rt.attach(_fake_tree_cache(_fake_core(POLICY_METHODS)))
+                ),
                 ("fail", "config", True),
             )
 
@@ -1030,7 +1083,9 @@ class TestParamsAgreement(CustomTestCase):
         stopped with "decision config differs". A float field now stores a
         float. A field of a type __post_init__ does not check is refused."""
         as_int = load_cache_policy_params("x_s:900,y_on:4,s4_burst:16")
-        as_float = load_cache_policy_params('{"x_s": 900.0, "y_on": 4.0, "s4_burst": 16.0}')
+        as_float = load_cache_policy_params(
+            '{"x_s": 900.0, "y_on": 4.0, "s4_burst": 16.0}'
+        )
         self.assertEqual(as_int.canonical_json(), as_float.canonical_json())
         self.assertEqual(as_int.digest(), CachePolicyParams().digest())
         for f in dataclasses.fields(CachePolicyParams):
@@ -1038,7 +1093,9 @@ class TestParamsAgreement(CustomTestCase):
                 self.assertIs(type(getattr(as_int, f.name)), float, f.name)
         self.assertEqual(
             reset_cache_policy_for_test(True, raw_params="x_s:900").decision_digest(),
-            reset_cache_policy_for_test(True, raw_params='{"x_s": 900.0}').decision_digest(),
+            reset_cache_policy_for_test(
+                True, raw_params='{"x_s": 900.0}'
+            ).decision_digest(),
         )
         self.assertEqual(
             _run_two_ranks(["x_s:900", '{"x_s": 900.0}']), {0: "ok", 1: "ok"}
@@ -1077,7 +1134,9 @@ class TestParamsAgreement(CustomTestCase):
         for name in names:
             with self.subTest(name=name), patch.dict(os.environ, {**unset, name: "1"}):
                 rt = reset_cache_policy_for_test(True)
-                self.assertTrue(rt.decision_config()["rules"][name[len("SGLANG_"):].lower()])
+                self.assertTrue(
+                    rt.decision_config()["rules"][name[len("SGLANG_") :].lower()]
+                )
                 seen_on.add(rt.decision_digest())
                 seen_off.add(off_digest())
         self.assertEqual(len(seen_on), 3)
@@ -1185,7 +1244,9 @@ class TestParamsAgreement(CustomTestCase):
                 with self.assertRaises(RuntimeError) as ctx:
                     rt.attach(_fake_tree_cache(_fake_core(STAGE1_METHODS)))
                 self.assertIn("lacks methods the requested", str(ctx.exception))
-                self.assertIn(f"SimpleNamespace lacks {lacking[name]}.", str(ctx.exception))
+                self.assertIn(
+                    f"SimpleNamespace lacks {lacking[name]}.", str(ctx.exception)
+                )
                 self.assertFalse(rt.enabled)
                 rt = _reset_rt(True, role_tokens=ROLES, **rules)
                 with self.assertRaises(RuntimeError):
@@ -1196,10 +1257,14 @@ class TestParamsAgreement(CustomTestCase):
                 # rule (test_a_rule_that_cannot_act_stops_at_startup); a PD
                 # decode server turns the rules off and asks for no method.
                 rt = _reset_rt(True, role_tokens=ROLES, **rules)
-                self.assertFalse(rt.attach(SimpleNamespace(page_size=PAGE), pd_decode=True))
+                self.assertFalse(
+                    rt.attach(SimpleNamespace(page_size=PAGE), pd_decode=True)
+                )
                 rt = _reset_rt(True, role_tokens=ROLES, **rules)
                 self.assertTrue(
-                    rt.attach(_fake_tree_cache(_fake_core(CORE_METHODS_STATS)), pd_decode=True)
+                    rt.attach(
+                        _fake_tree_cache(_fake_core(CORE_METHODS_STATS)), pd_decode=True
+                    )
                 )
         # Stats only: a stage-1 module is enough; one without the statistics
         # (or with the dry run asked for and missing) stays off.
@@ -1252,7 +1317,10 @@ class TestParamsAgreement(CustomTestCase):
         rt = reset_cache_policy_for_test(True, boundary_kinds=frozenset("p"))
         with self.assertRaises(RuntimeError) as ctx:
             rt.attach(no_mamba)
-        self.assertIn("This rank: SGLANG_CACHE_POLICY_BOUNDARY_STATES=p requested, but kind p", str(ctx.exception))
+        self.assertIn(
+            "This rank: SGLANG_CACHE_POLICY_BOUNDARY_STATES=p requested, but kind p",
+            str(ctx.exception),
+        )
 
         glm = {"<|user|>": USER, "<|observation|>": OBS}
         with tempfile.TemporaryDirectory() as tmp:
@@ -1280,9 +1348,13 @@ class TestParamsAgreement(CustomTestCase):
                     self.assertFalse(on)
                     self.assertFalse(rt.enabled)
                     msg = str(err)
-                    self.assertTrue(msg.startswith("Cache policy startup failed on a rank"), msg)
+                    self.assertTrue(
+                        msg.startswith("Cache policy startup failed on a rank"), msg
+                    )
                     self.assertIn("could not read its SGLANG_CACHE_POLICY", msg)
-                    self.assertIn("This rank: boundary kinds m and h need role tokens", msg)
+                    self.assertIn(
+                        "This rank: boundary kinds m and h need role tokens", msg
+                    )
                     self.assertIn("set SGLANG_CACHE_POLICY_ROLE_TOKENS", msg)
                     if cause is None:
                         self.assertIn("tokenizer.json has no <|user|> token", msg)
@@ -1290,9 +1362,7 @@ class TestParamsAgreement(CustomTestCase):
                         tokenizer_json = os.path.join(model, "tokenizer.json")
                         self.assertIn(f"cannot read {tokenizer_json}: {cause}", msg)
                         # The read error is chained to the startup error.
-                        self.assertEqual(
-                            type(err.__cause__.__cause__).__name__, cause
-                        )
+                        self.assertEqual(type(err.__cause__.__cause__).__name__, cause)
             # Resolved from tokenizer.json, given in the env, or not needed.
             rt, _, on, err = attach_mh(glm)
             self.assertEqual((on, err, rt.role_tokens), (True, None, ROLES))
@@ -1343,7 +1413,11 @@ class TestParamsAgreement(CustomTestCase):
             "h": {"boundary_kinds": frozenset("h")},
             "p": {"boundary_kinds": frozenset("p"), "mid_states": True},
             "S4": {"mid_states": True},
-            "all": {"state_pin": True, "boundary_kinds": frozenset("cmhp"), "mid_states": True},
+            "all": {
+                "state_pin": True,
+                "boundary_kinds": frozenset("cmhp"),
+                "mid_states": True,
+            },
         }
         causes = {
             "none": "SimpleNamespace keeps no tree core, which every rule acts on",
@@ -1359,7 +1433,9 @@ class TestParamsAgreement(CustomTestCase):
                         rt = _reset_rt(True, role_tokens=ROLES, **rules)
                         rt.attach(_cache_of(kind))
                     msg = str(ctx.exception)
-                    self.assertIn(f"This rank: {rt.requested_rules()} requested, but {cause}", msg)
+                    self.assertIn(
+                        f"This rank: {rt.requested_rules()} requested, but {cause}", msg
+                    )
                     self.assertFalse(rt.enabled)
         # Stats only: off without a tree core, on over a disabled tree, as before.
         rt = reset_cache_policy_for_test(True)
@@ -1367,7 +1443,10 @@ class TestParamsAgreement(CustomTestCase):
         rt = reset_cache_policy_for_test(True)
         self.assertTrue(rt.attach(_cache_of("disabled")))
         # S1 needs a Mamba state, alone or with other rules.
-        for rules in ({"state_pin": True}, {"state_pin": True, "boundary_kinds": frozenset("mp")}):
+        for rules in (
+            {"state_pin": True},
+            {"state_pin": True, "boundary_kinds": frozenset("mp")},
+        ):
             with self.subTest(rules=rules):
                 rt = reset_cache_policy_for_test(True, **rules)
                 with self.assertRaises(RuntimeError) as ctx:
@@ -1390,7 +1469,9 @@ class TestParamsAgreement(CustomTestCase):
                 cache, _, _ = _build(backend, hicache=False)
                 cache.disable = True
                 rt = reset_cache_policy_for_test(True, state_pin=True)
-                self.assertEqual(_outcome(lambda: rt.attach(cache)), ("fail", "config", True))
+                self.assertEqual(
+                    _outcome(lambda: rt.attach(cache)), ("fail", "config", True)
+                )
 
     def test_s2_s4_without_chunked_prefill_stop_a_server_that_extends(self):
         """With chunked prefill off every extend is final, so
@@ -1506,7 +1587,11 @@ class TestParamsAgreement(CustomTestCase):
             "c": {"boundary_kinds": frozenset("c")},
             "c,m": {"boundary_kinds": frozenset("cm")},
             "c+S4": {"boundary_kinds": frozenset("c"), "mid_states": True},
-            "all": {"state_pin": True, "boundary_kinds": frozenset("cmhp"), "mid_states": True},
+            "all": {
+                "state_pin": True,
+                "boundary_kinds": frozenset("cmhp"),
+                "mid_states": True,
+            },
         }.items():
             with self.subTest(rules=name):
                 rt = _reset_rt(
@@ -1521,7 +1606,9 @@ class TestParamsAgreement(CustomTestCase):
                     "publishes its state only by cutting",
                     msg,
                 )
-                self.assertIn("SGLANG_CACHE_POLICY_BOUNDARY_TRUNCATE=0 forbids the cut", msg)
+                self.assertIn(
+                    "SGLANG_CACHE_POLICY_BOUNDARY_TRUNCATE=0 forbids the cut", msg
+                )
                 self.assertFalse(rt.enabled)
                 # With the cut allowed the same rules start.
                 rt = _reset_rt(True, role_tokens=ROLES, **rules)
@@ -1540,14 +1627,18 @@ class TestParamsAgreement(CustomTestCase):
                 self.assertFalse(rt.boundary_truncate)
         # Read from the env as the server does (`get_cache_policy`), on two
         # ranks: both stop; with the cut allowed both start.
-        no_cut = {"SGLANG_CACHE_POLICY_BOUNDARY_STATES": "c", "SGLANG_CACHE_POLICY_BOUNDARY_TRUNCATE": "0"}
+        no_cut = {
+            "SGLANG_CACHE_POLICY_BOUNDARY_STATES": "c",
+            "SGLANG_CACHE_POLICY_BOUNDARY_TRUNCATE": "0",
+        }
         cut = {**no_cut, "SGLANG_CACHE_POLICY_BOUNDARY_TRUNCATE": "1"}
         self.assertEqual(
             _run_two_ranks([(no_cut, False), (no_cut, False)], _startup_worker),
             {0: ("fail", "config", True), 1: ("fail", "config", True)},
         )
         self.assertEqual(
-            _run_two_ranks([(cut, False), (cut, False)], _startup_worker), {0: "on", 1: "on"}
+            _run_two_ranks([(cut, False), (cut, False)], _startup_worker),
+            {0: "on", 1: "on"},
         )
 
     def test_a_pd_decode_server_turns_off_rules_it_never_runs(self):
@@ -1570,7 +1661,11 @@ class TestParamsAgreement(CustomTestCase):
         inactive config). They now stop every decode rank too, before the
         downgrade, with no "off on this PD decode server" line."""
         self.addCleanup(reset_cache_policy_for_test, False)
-        everything = {"state_pin": True, "boundary_kinds": frozenset("cmhp"), "mid_states": True}
+        everything = {
+            "state_pin": True,
+            "boundary_kinds": frozenset("cmhp"),
+            "mid_states": True,
+        }
         logger_name = cache_policy_module.logger.name
         rule_sets = {
             "all": everything,
@@ -1586,12 +1681,20 @@ class TestParamsAgreement(CustomTestCase):
             ),
         }
         # Whether a stats-only run is on over each cache (as on any server).
-        stats_only_on = {"none": False, "disabled": True, "tree": True, "no_mamba": True, "session": True}
+        stats_only_on = {
+            "none": False,
+            "disabled": True,
+            "tree": True,
+            "no_mamba": True,
+            "session": True,
+        }
         for name, (rules, cause) in contradictions.items():
             for kind in stats_only_on:
                 for chunked in (True, False):
                     for stats in (True, False):
-                        with self.subTest(stops=name, cache=kind, chunked=chunked, stats=stats):
+                        with self.subTest(
+                            stops=name, cache=kind, chunked=chunked, stats=stats
+                        ):
                             applied = []
                             rt = _reset_rt(
                                 stats, dryrun_on=True, role_tokens=ROLES, **rules
@@ -1602,29 +1705,42 @@ class TestParamsAgreement(CustomTestCase):
                                 cache_policy_module.logger.debug("attach")
                                 with self.assertRaises(RuntimeError) as ctx:
                                     rt.attach(
-                                        _cache_of(kind, applied), pd_decode=True, chunked_prefill=chunked
+                                        _cache_of(kind, applied),
+                                        pd_decode=True,
+                                        chunked_prefill=chunked,
                                     )
                             msg = str(ctx.exception)
                             self.assertIn("could not read its SGLANG_CACHE_POLICY", msg)
-                            self.assertIn(f"This rank: {rt.requested_rules()} requested, but {cause}", msg)
+                            self.assertIn(
+                                f"This rank: {rt.requested_rules()} requested, but {cause}",
+                                msg,
+                            )
                             self.assertFalse(rt.enabled)
                             self.assertEqual(applied, [])
                             self.assertFalse(
-                                [line for line in logs.output if "off on this PD decode server" in line],
+                                [
+                                    line
+                                    for line in logs.output
+                                    if "off on this PD decode server" in line
+                                ],
                                 logs.output,
                             )
         for name, rules in rule_sets.items():
             for kind, stats_on in stats_only_on.items():
                 for chunked in (True, False):
                     for stats in (True, False):
-                        with self.subTest(rules=name, cache=kind, chunked=chunked, stats=stats):
+                        with self.subTest(
+                            rules=name, cache=kind, chunked=chunked, stats=stats
+                        ):
                             applied = []
                             rt = _reset_rt(
                                 stats, dryrun_on=True, role_tokens=ROLES, **rules
                             )
                             with self.assertLogs(logger_name, level="WARNING") as logs:
                                 got = rt.attach(
-                                    _cache_of(kind, applied), pd_decode=True, chunked_prefill=chunked
+                                    _cache_of(kind, applied),
+                                    pd_decode=True,
+                                    chunked_prefill=chunked,
                                 )
                             on = stats and stats_on
                             self.assertEqual(got, on)
@@ -1636,20 +1752,36 @@ class TestParamsAgreement(CustomTestCase):
                             self.assertFalse(rt.rules_requested)
                             self.assertFalse(rt.boundary_states or rt.boundary_truncate)
                             # The statistics the rules turned on go with them.
-                            self.assertEqual((rt.stats_on, rt.dryrun_on), (stats, stats))
+                            self.assertEqual(
+                                (rt.stats_on, rt.dryrun_on), (stats, stats)
+                            )
                             self.assertEqual(cache_policy_module._STAMP_ON, stats)
                             off_lines = [
-                                line for line in logs.output if "off on this PD decode server" in line
+                                line
+                                for line in logs.output
+                                if "off on this PD decode server" in line
                             ]
                             self.assertEqual(len(off_lines), 1, logs.output)
                             line = off_lines[0]
-                            self.assertIn("admits no request through the prefill adder", line)
-                            self.assertIn("statistics " + ("stay on" if stats else "off"), line)
-                            self.assertEqual("SGLANG_CACHE_POLICY_STATE_PIN (S1)" in line, rules.get("state_pin", False))
+                            self.assertIn(
+                                "admits no request through the prefill adder", line
+                            )
+                            self.assertIn(
+                                "statistics " + ("stay on" if stats else "off"), line
+                            )
+                            self.assertEqual(
+                                "SGLANG_CACHE_POLICY_STATE_PIN (S1)" in line,
+                                rules.get("state_pin", False),
+                            )
                             if rules.get("boundary_kinds"):
                                 kinds = ",".join(sorted(rules["boundary_kinds"]))
-                                self.assertIn(f"SGLANG_CACHE_POLICY_BOUNDARY_STATES={kinds}", line)
-                            self.assertEqual("SGLANG_CACHE_POLICY_MID_STATES (S4)" in line, rules.get("mid_states", False))
+                                self.assertIn(
+                                    f"SGLANG_CACHE_POLICY_BOUNDARY_STATES={kinds}", line
+                                )
+                            self.assertEqual(
+                                "SGLANG_CACHE_POLICY_MID_STATES (S4)" in line,
+                                rules.get("mid_states", False),
+                            )
                             # S1 is never handed to the core.
                             self.assertEqual(applied, [])
         # A stats-only decode server is unchanged: no warning, on over a tree.
@@ -1658,7 +1790,10 @@ class TestParamsAgreement(CustomTestCase):
         # The same rules on a server that extends still act or stop.
         rt = _reset_rt(True, role_tokens=ROLES, **everything)
         self.assertTrue(rt.attach(_cache_of("tree")))
-        self.assertEqual((rt.state_pin, rt.mid_states, rt.boundary_kinds), (True, True, frozenset("cmhp")))
+        self.assertEqual(
+            (rt.state_pin, rt.mid_states, rt.boundary_kinds),
+            (True, True, frozenset("cmhp")),
+        )
         # Two decode ranks over the default disabled cache and over a decode
         # radix cache: both on with SGLANG_CACHE_POLICY_STATS, both off
         # without it, rules off on each.
@@ -1668,7 +1803,9 @@ class TestParamsAgreement(CustomTestCase):
                     arg = ({**everything, "_stats": stats}, kind, {"pd_decode": True})
                     res = _run_two_ranks([arg, arg], _cannot_act_worker)
                     outcome = "on" if stats else "off"
-                    self.assertEqual(res, {r: (outcome, [], (False, "", False)) for r in (0, 1)})
+                    self.assertEqual(
+                        res, {r: (outcome, [], (False, "", False)) for r in (0, 1)}
+                    )
         # Two decode ranks with a contradiction both stop, also one whose own
         # config would start (and turn its rules off).
         p_only = ({"boundary_kinds": frozenset("p")}, "disabled", {"pd_decode": True})
@@ -1704,7 +1841,9 @@ class TestParamsAgreement(CustomTestCase):
             msg,
         )
         self.assertFalse(rt.enabled)
-        rt = _reset_rt(True, role_tokens=ROLES, boundary_kinds=frozenset("cmhp"), mid_states=True)
+        rt = _reset_rt(
+            True, role_tokens=ROLES, boundary_kinds=frozenset("cmhp"), mid_states=True
+        )
         self.assertTrue(rt.attach(_cache_of("session")))
         rt = reset_cache_policy_for_test(True)
         self.assertTrue(rt.attach(_cache_of("session")))
@@ -1738,7 +1877,9 @@ class TestParamsAgreement(CustomTestCase):
             with self.subTest(backend=backend):
                 cache, _, _ = _build(backend, hicache=False)
                 self.assertEqual(cache._tree_core_backend, backend)
-                self.assertEqual(tree_core_policy_methods(cache.tree_core), frozenset(POLICY_METHODS))
+                self.assertEqual(
+                    tree_core_policy_methods(cache.tree_core), frozenset(POLICY_METHODS)
+                )
         stale = RustUnifiedTreeCore.__new__(RustUnifiedTreeCore)
         stale._binding = _fake_core(STAGE1_METHODS)
         self.assertEqual(tree_core_policy_methods(stale), frozenset(STAGE1_METHODS))
@@ -1765,7 +1906,10 @@ class TestParamsAgreement(CustomTestCase):
         SGLANG_CACHE_POLICY=@file) or whose setup raises offers a failure to
         the check instead of raising before it, so the other rank raises the
         same error instead of waiting in the collective until the timeout."""
-        good = {"SGLANG_CACHE_POLICY_STATS": "1", "SGLANG_CACHE_POLICY": "@{dir}/params.json"}
+        good = {
+            "SGLANG_CACHE_POLICY_STATS": "1",
+            "SGLANG_CACHE_POLICY": "@{dir}/params.json",
+        }
         missing = {**good, "SGLANG_CACHE_POLICY": "@{dir}/missing.json"}
         self.assertEqual(
             _run_two_ranks([(good, False), (missing, False)], _startup_worker),
@@ -1808,13 +1952,25 @@ class TestParamsAgreement(CustomTestCase):
             {"SGLANG_CACHE_POLICY": "nope:1"},
             {"SGLANG_CACHE_POLICY": "x_s:abc"},
             {"SGLANG_CACHE_POLICY": "{not json"},
-            {"SGLANG_CACHE_POLICY_STATS": "1", "SGLANG_CACHE_POLICY": "@/nonexistent/p.json"},
+            {
+                "SGLANG_CACHE_POLICY_STATS": "1",
+                "SGLANG_CACHE_POLICY": "@/nonexistent/p.json",
+            },
             {"SGLANG_CACHE_POLICY_STATS": "1", "SGLANG_CACHE_POLICY": "nope:1"},
             {"SGLANG_CACHE_POLICY_STATE_PIN": "maybe"},
             {"SGLANG_CACHE_POLICY_BOUNDARY_STATES": "x"},
-            {"SGLANG_CACHE_POLICY_MID_STATES": "1", "SGLANG_CACHE_POLICY": "s4_interval:32768.0"},
-            {"SGLANG_CACHE_POLICY_STATS": "1", "SGLANG_CACHE_POLICY": "s4_interval:true"},
-            {"SGLANG_CACHE_POLICY_MID_STATES": "1", "SGLANG_CACHE_POLICY": "s4_burst:nan"},
+            {
+                "SGLANG_CACHE_POLICY_MID_STATES": "1",
+                "SGLANG_CACHE_POLICY": "s4_interval:32768.0",
+            },
+            {
+                "SGLANG_CACHE_POLICY_STATS": "1",
+                "SGLANG_CACHE_POLICY": "s4_interval:true",
+            },
+            {
+                "SGLANG_CACHE_POLICY_MID_STATES": "1",
+                "SGLANG_CACHE_POLICY": "s4_burst:nan",
+            },
         )
         for env in cases:
             with self.subTest(env=env), patch.dict(os.environ, {}):
@@ -1824,7 +1980,9 @@ class TestParamsAgreement(CustomTestCase):
                 self.assertFalse(rt.enabled)
                 self.assertIsNotNone(rt.startup_failure)
                 self.assertEqual(
-                    _outcome(lambda: rt.attach(_fake_tree_cache(_fake_core(POLICY_METHODS)))),
+                    _outcome(
+                        lambda: rt.attach(_fake_tree_cache(_fake_core(POLICY_METHODS)))
+                    ),
                     ("fail", "config", True),
                 )
         # Every switch off: nothing to read, nothing fails, off as before.
@@ -1918,7 +2076,9 @@ class TestParamsAgreement(CustomTestCase):
                             _cache_of("tree"), None, pd_decode=True, recover_joiner=True
                         )
                     )
-                self.assertIn("recover joiner skips the startup", "\n".join(logs.output))
+                self.assertIn(
+                    "recover joiner skips the startup", "\n".join(logs.output)
+                )
 
         def joiner_lines(records):
             return [r for r in records if "recover joiner skips" in r.getMessage()]
@@ -1941,7 +2101,9 @@ class TestParamsAgreement(CustomTestCase):
                 lines = joiner_lines(logs.records)
                 self.assertEqual(len(lines), 1)
                 self.assertEqual(lines[0].levelno, logging.INFO)
-                self.assertIn(f"decision digest is {digest[:16]}", lines[0].getMessage())
+                self.assertIn(
+                    f"decision digest is {digest[:16]}", lines[0].getMessage()
+                )
                 self.assertFalse(
                     [r for r in logs.records if r.levelno >= logging.WARNING]
                 )
@@ -1951,7 +2113,9 @@ class TestParamsAgreement(CustomTestCase):
             rt = reset_cache_policy_for_test(False)
             self.assertEqual(off_digest(), OFF_DIGEST)
             with self.assertNoLogs(logger_name, level="DEBUG"):
-                self.assertFalse(rt.attach(_cache_of("tree"), None, recover_joiner=True))
+                self.assertFalse(
+                    rt.attach(_cache_of("tree"), None, recover_joiner=True)
+                )
 
     def test_a_switch_that_does_nothing_alone_stops_every_role(self):
         """A switch whose only reader is off stops the server at startup on
@@ -1967,17 +2131,29 @@ class TestParamsAgreement(CustomTestCase):
         inert = {
             "SGLANG_CACHE_POLICY_EXTRA_STATES_L3": (
                 {"SGLANG_CACHE_POLICY_EXTRA_STATES_L3": "1"},
-                {"SGLANG_CACHE_POLICY_EXTRA_STATES_L3": "1", "SGLANG_CACHE_POLICY_BOUNDARY_STATES": "c"},
-                {"SGLANG_CACHE_POLICY_EXTRA_STATES_L3": "1", "SGLANG_CACHE_POLICY_STATE_PIN": "1"},
+                {
+                    "SGLANG_CACHE_POLICY_EXTRA_STATES_L3": "1",
+                    "SGLANG_CACHE_POLICY_BOUNDARY_STATES": "c",
+                },
+                {
+                    "SGLANG_CACHE_POLICY_EXTRA_STATES_L3": "1",
+                    "SGLANG_CACHE_POLICY_STATE_PIN": "1",
+                },
             ),
             "SGLANG_CACHE_POLICY_ROLE_TOKENS": (
                 {"SGLANG_CACHE_POLICY_ROLE_TOKENS": "7,8"},
-                {"SGLANG_CACHE_POLICY_ROLE_TOKENS": "7,8", "SGLANG_CACHE_POLICY_MID_STATES": "1"},
+                {
+                    "SGLANG_CACHE_POLICY_ROLE_TOKENS": "7,8",
+                    "SGLANG_CACHE_POLICY_MID_STATES": "1",
+                },
             ),
             "SGLANG_CACHE_POLICY_DRYRUN": ({"SGLANG_CACHE_POLICY_DRYRUN": "1"},),
             "SGLANG_CACHE_POLICY_BOUNDARY_TRUNCATE": (
                 {"SGLANG_CACHE_POLICY_BOUNDARY_TRUNCATE": "0"},
-                {"SGLANG_CACHE_POLICY_BOUNDARY_TRUNCATE": "0", "SGLANG_CACHE_POLICY_STATE_PIN": "1"},
+                {
+                    "SGLANG_CACHE_POLICY_BOUNDARY_TRUNCATE": "0",
+                    "SGLANG_CACHE_POLICY_STATE_PIN": "1",
+                },
             ),
             # Set with the statistics off: nothing reads any key, also an
             # empty object.
@@ -1988,33 +2164,114 @@ class TestParamsAgreement(CustomTestCase):
             # S1 thresholds without S1 (the statistics on alone, or S4).
             "SGLANG_CACHE_POLICY sets pin_period_s, read only with SGLANG_CACHE_POLICY_STATE_PIN=1 (S1)": (
                 {**stats, "SGLANG_CACHE_POLICY": "pin_period_s:2"},
-                {"SGLANG_CACHE_POLICY_MID_STATES": "1", "SGLANG_CACHE_POLICY": "pin_period_s:2"},
+                {
+                    "SGLANG_CACHE_POLICY_MID_STATES": "1",
+                    "SGLANG_CACHE_POLICY": "pin_period_s:2",
+                },
             ),
             "SGLANG_CACHE_POLICY sets state_pin_slots, read only with SGLANG_CACHE_POLICY_STATE_PIN=1 (S1) or SGLANG_CACHE_POLICY_DRYRUN=1": (
                 {**stats, "SGLANG_CACHE_POLICY": "state_pin_slots:512"},
             ),
             "SGLANG_CACHE_POLICY sets kv_pin_tokens_host, read only with SGLANG_CACHE_POLICY_DRYRUN=1": (
-                {"SGLANG_CACHE_POLICY_STATE_PIN": "1", "SGLANG_CACHE_POLICY": "kv_pin_tokens_host:1"},
+                {
+                    "SGLANG_CACHE_POLICY_STATE_PIN": "1",
+                    "SGLANG_CACHE_POLICY": "kv_pin_tokens_host:1",
+                },
             ),
             "SGLANG_CACHE_POLICY sets s4_interval, read only with SGLANG_CACHE_POLICY_MID_STATES=1 (S4)": (
-                {"SGLANG_CACHE_POLICY_STATE_PIN": "1", "SGLANG_CACHE_POLICY": "s4_interval:16384"},
-                {"SGLANG_CACHE_POLICY_BOUNDARY_STATES": "c", "SGLANG_CACHE_POLICY": "s4_interval:16384"},
+                {
+                    "SGLANG_CACHE_POLICY_STATE_PIN": "1",
+                    "SGLANG_CACHE_POLICY": "s4_interval:16384",
+                },
+                {
+                    "SGLANG_CACHE_POLICY_BOUNDARY_STATES": "c",
+                    "SGLANG_CACHE_POLICY": "s4_interval:16384",
+                },
             ),
         }
         # (env, on: normal server, on: PD decode, which turns rules off and
         # keeps the statistics only with SGLANG_CACHE_POLICY_STATS=1).
         works = (
-            ({"SGLANG_CACHE_POLICY_EXTRA_STATES_L3": "1", "SGLANG_CACHE_POLICY_MID_STATES": "1"}, True, False),
-            ({"SGLANG_CACHE_POLICY_EXTRA_STATES_L3": "1", "SGLANG_CACHE_POLICY_BOUNDARY_STATES": "h", "SGLANG_CACHE_POLICY_ROLE_TOKENS": "7,8"}, True, False),
-            ({"SGLANG_CACHE_POLICY_ROLE_TOKENS": "7,8", "SGLANG_CACHE_POLICY_BOUNDARY_STATES": "m"}, True, False),
-            ({"SGLANG_CACHE_POLICY_DRYRUN": "1", "SGLANG_CACHE_POLICY_STATS": "1"}, True, True),
-            ({"SGLANG_CACHE_POLICY_DRYRUN": "1", "SGLANG_CACHE_POLICY_STATE_PIN": "1"}, True, False),
-            ({"SGLANG_CACHE_POLICY_BOUNDARY_TRUNCATE": "0", "SGLANG_CACHE_POLICY_MID_STATES": "1"}, True, False),
+            (
+                {
+                    "SGLANG_CACHE_POLICY_EXTRA_STATES_L3": "1",
+                    "SGLANG_CACHE_POLICY_MID_STATES": "1",
+                },
+                True,
+                False,
+            ),
+            (
+                {
+                    "SGLANG_CACHE_POLICY_EXTRA_STATES_L3": "1",
+                    "SGLANG_CACHE_POLICY_BOUNDARY_STATES": "h",
+                    "SGLANG_CACHE_POLICY_ROLE_TOKENS": "7,8",
+                },
+                True,
+                False,
+            ),
+            (
+                {
+                    "SGLANG_CACHE_POLICY_ROLE_TOKENS": "7,8",
+                    "SGLANG_CACHE_POLICY_BOUNDARY_STATES": "m",
+                },
+                True,
+                False,
+            ),
+            (
+                {"SGLANG_CACHE_POLICY_DRYRUN": "1", "SGLANG_CACHE_POLICY_STATS": "1"},
+                True,
+                True,
+            ),
+            (
+                {
+                    "SGLANG_CACHE_POLICY_DRYRUN": "1",
+                    "SGLANG_CACHE_POLICY_STATE_PIN": "1",
+                },
+                True,
+                False,
+            ),
+            (
+                {
+                    "SGLANG_CACHE_POLICY_BOUNDARY_TRUNCATE": "0",
+                    "SGLANG_CACHE_POLICY_MID_STATES": "1",
+                },
+                True,
+                False,
+            ),
             # Each SGLANG_CACHE_POLICY key with the switch that reads it.
-            ({**stats, "SGLANG_CACHE_POLICY": "half_life_s:30,gap_alpha:0.5,snapshot_top_k:8,evicted_cap:100"}, True, True),
-            ({"SGLANG_CACHE_POLICY_STATE_PIN": "1", "SGLANG_CACHE_POLICY": "x_s:100,y_on:3,y_off:1,f_on:3,f_off:2,state_pin_slots:64,pin_period_s:2,pin_cost_bonus:1e6"}, True, False),
-            ({**stats, "SGLANG_CACHE_POLICY_DRYRUN": "1", "SGLANG_CACHE_POLICY": "y_on:3,f_on:3,state_pin_slots:8,kv_pin_tokens_device:1,kv_pin_tokens_host:1,s2_min_fanout:3"}, True, True),
-            ({"SGLANG_CACHE_POLICY_MID_STATES": "1", "SGLANG_CACHE_POLICY": "s4_interval:16384,s4_states_per_s:1,s4_burst:4"}, True, False),
+            (
+                {
+                    **stats,
+                    "SGLANG_CACHE_POLICY": "half_life_s:30,gap_alpha:0.5,snapshot_top_k:8,evicted_cap:100",
+                },
+                True,
+                True,
+            ),
+            (
+                {
+                    "SGLANG_CACHE_POLICY_STATE_PIN": "1",
+                    "SGLANG_CACHE_POLICY": "x_s:100,y_on:3,y_off:1,f_on:3,f_off:2,state_pin_slots:64,pin_period_s:2,pin_cost_bonus:1e6",
+                },
+                True,
+                False,
+            ),
+            (
+                {
+                    **stats,
+                    "SGLANG_CACHE_POLICY_DRYRUN": "1",
+                    "SGLANG_CACHE_POLICY": "y_on:3,f_on:3,state_pin_slots:8,kv_pin_tokens_device:1,kv_pin_tokens_host:1,s2_min_fanout:3",
+                },
+                True,
+                True,
+            ),
+            (
+                {
+                    "SGLANG_CACHE_POLICY_MID_STATES": "1",
+                    "SGLANG_CACHE_POLICY": "s4_interval:16384,s4_states_per_s:1,s4_burst:4",
+                },
+                True,
+                False,
+            ),
             # The default value, and nothing set: off, as without the policy.
             ({"SGLANG_CACHE_POLICY_BOUNDARY_TRUNCATE": "1"}, False, False),
             ({"SGLANG_CACHE_POLICY": ""}, False, False),
@@ -2025,7 +2282,9 @@ class TestParamsAgreement(CustomTestCase):
             with patch.dict(os.environ):
                 _policy_env(env)
                 cache_policy_module._RUNTIME = None
-                return get_cache_policy().attach(_cache_of("tree"), None, pd_decode=decode)
+                return get_cache_policy().attach(
+                    _cache_of("tree"), None, pd_decode=decode
+                )
 
         for decode in (False, True):
             for switch, envs_ in inert.items():
@@ -2039,7 +2298,9 @@ class TestParamsAgreement(CustomTestCase):
                         self.assertFalse(get_cache_policy().enabled)
             for env, on_normal, on_decode in works:
                 with self.subTest(decode=decode, works=env):
-                    self.assertEqual(attach(env, decode), on_decode if decode else on_normal)
+                    self.assertEqual(
+                        attach(env, decode), on_decode if decode else on_normal
+                    )
         # One rank with an inert switch stops the other too.
         self.assertEqual(
             _run_two_ranks(
@@ -2058,7 +2319,9 @@ class TestParamsAgreement(CustomTestCase):
         for key, readers in PARAM_READERS.items():
             with self.subTest(key=key):
                 self.assertTrue(readers)
-                self.assertLessEqual(set(readers), {"stats", "dryrun", "state_pin", "mid_states"})
+                self.assertLessEqual(
+                    set(readers), {"stats", "dryrun", "state_pin", "mid_states"}
+                )
 
     def test_s1_with_buffer_mode_or_the_linker_stops_at_startup(self):
         """S1 promises a DRAM copy of each pinned GPU-only state, which HiCache
@@ -2066,7 +2329,10 @@ class TestParamsAgreement(CustomTestCase):
         either stops the server (PD decode turns S1 off instead). S2/S4
         with them still start."""
         self.addCleanup(reset_cache_policy_for_test, False)
-        for attr, text in (("buffer_pipeline", "HiCache buffer mode"), ("linker", "external cache linker")):
+        for attr, text in (
+            ("buffer_pipeline", "HiCache buffer mode"),
+            ("linker", "external cache linker"),
+        ):
             with self.subTest(setup=attr):
                 cache = _cache_of("tree")
                 setattr(cache, attr, object())
@@ -2156,10 +2422,14 @@ class TestRankPool(CustomTestCase):
         next case. One that ends during a case without reporting (a crash,
         the OOM killer) fails that case within seconds, naming the rank and
         its exit code, not after the full case timeout."""
-        self.assertEqual(_run_two_ranks({0: None, 1: None}, _exit_worker), {0: "ok", 1: "ok"})
+        self.assertEqual(
+            _run_two_ranks({0: None, 1: None}, _exit_worker), {0: "ok", 1: "ok"}
+        )
         _POOL.procs[1].terminate()
         _POOL.procs[1].join(timeout=10)
-        self.assertEqual(_run_two_ranks({0: None, 1: None}, _exit_worker), {0: "ok", 1: "ok"})
+        self.assertEqual(
+            _run_two_ranks({0: None, 1: None}, _exit_worker), {0: "ok", 1: "ok"}
+        )
         t0 = time.monotonic()
         with self.assertRaises(AssertionError) as ctx:
             _run_two_ranks({0: None, 1: 3}, _exit_worker)
@@ -2198,14 +2468,18 @@ class TestStatePins(CustomTestCase):
                     False, False, 900.0, 2.0, 1.0, 2, 2, 1, 1e12
                 )
                 cache.evict(EvictParams(mamba_num=1))
-                self.assertEqual((_state(cache, p)[0], _state(cache, a)[0]), (False, True))
+                self.assertEqual(
+                    (_state(cache, p)[0], _state(cache, a)[0]), (False, True)
+                )
                 # S1 on: P (value 5 x span 8) is pinned, A (2 x 8) is not.
                 rt, cache, p, a = self._two_states(backend, slots=1)
                 self.assertTrue(_pinned(cache, p))
                 self.assertFalse(_pinned(cache, a))
                 self.assertEqual(rt.last_pins[:4], (2, 1, 1, 0))
                 cache.evict(EvictParams(mamba_num=1))
-                self.assertEqual((_state(cache, p)[0], _state(cache, a)[0]), (True, False))
+                self.assertEqual(
+                    (_state(cache, p)[0], _state(cache, a)[0]), (True, False)
+                )
                 c = _counters(cache)
                 self.assertEqual(c["pin_forced_evictions"], 0)
                 self.assertEqual(c["pin_evicted_device"], 0)
@@ -2220,7 +2494,9 @@ class TestStatePins(CustomTestCase):
                 self.assertTrue(_pinned(cache, p) and _pinned(cache, a))
                 cache.evict(EvictParams(mamba_num=1))
                 # No assert, no deadlock: A (the lower value) went.
-                self.assertEqual((_state(cache, p)[0], _state(cache, a)[0]), (True, False))
+                self.assertEqual(
+                    (_state(cache, p)[0], _state(cache, a)[0]), (True, False)
+                )
                 c = _counters(cache)
                 self.assertEqual(c["pin_forced_evictions"], 1)
                 self.assertEqual(c["pin_evicted_device"], 1)
@@ -2241,11 +2517,15 @@ class TestStatePins(CustomTestCase):
             with self.subTest(backend=backend):
                 rt, cache, p, a = self._two_states(backend, slots=2)
                 self.assertTrue(_pinned(cache, p) and _pinned(cache, a))
-                self.assertEqual((_state(cache, p), _state(cache, a)), ((True, True), (True, True)))
+                self.assertEqual(
+                    (_state(cache, p), _state(cache, a)), ((True, True), (True, True))
+                )
                 lock = cache.inc_host_lock_ref(p)
                 cache.evict(EvictParams(mamba_num=1))  # A, the lower value
                 cache.evict(EvictParams(mamba_num=1))  # P: host-only, locked
-                self.assertEqual((_state(cache, p), _state(cache, a)), ((False, True), (False, True)))
+                self.assertEqual(
+                    (_state(cache, p), _state(cache, a)), ((False, True), (False, True))
+                )
                 host_frees = []
 
                 def drain(frees):
@@ -2262,7 +2542,9 @@ class TestStatePins(CustomTestCase):
                 cache.evict_host(1, MAMBA)
                 # Taken: its state, or the whole node as a host leaf.
                 if cache.tree_core.policy_pin_flags(p) is not None:
-                    self.assertEqual(_state(cache, p), (False, False), "unlocked: taken")
+                    self.assertEqual(
+                        _state(cache, p), (False, False), "unlocked: taken"
+                    )
                 self.assertEqual(_counters(cache)["pin_evicted_host"], 2)
                 out[backend] = (_counters(cache), host_frees)
         _assert_parity(self, out)
@@ -2339,7 +2621,9 @@ class TestStatePins(CustomTestCase):
                     rt.attach(cache)
                     _intake(rt, 10.0)
                     _finish(cache, allocator, pool, D)
-                    fork = _finish(cache, allocator, pool, C, tracked_len=len(P)).last_node
+                    fork = _finish(
+                        cache, allocator, pool, C, tracked_len=len(P)
+                    ).last_node
                     _ack_all(cache)
                     _admit(cache, rt, P + [7, 7, 7, 7])
                     _admit(cache, rt, P + [8, 8, 8, 8])
@@ -2394,7 +2678,9 @@ def _selection_scheduler(cache, calls):
     from sglang.srt.managers.schedule_batch import NextBatchPlan
     from sglang.srt.managers.scheduler import Scheduler
 
-    class _Selection(SchedulerDisaggregationPrefillMixin, SchedulerDisaggregationDecodeMixin):
+    class _Selection(
+        SchedulerDisaggregationPrefillMixin, SchedulerDisaggregationDecodeMixin
+    ):
         _tick_cache_policy = Scheduler._tick_cache_policy
 
     def seen(step):
@@ -2419,7 +2705,9 @@ def _selection_scheduler(cache, calls):
 
     sched.get_new_batch_prefill = get_new_batch_prefill
     sched.get_new_prebuilt_batch = get_new_prebuilt_batch
-    sched.dp_attn_adapter = SimpleNamespace(maybe_prepare_mlp_sync_batch=lambda batch: batch)
+    sched.dp_attn_adapter = SimpleNamespace(
+        maybe_prepare_mlp_sync_batch=lambda batch: batch
+    )
     return sched
 
 
@@ -2450,7 +2738,9 @@ class TestPinTickInEveryLoop(CustomTestCase):
                 sched = _selection_scheduler(cache, calls)
                 running = SimpleNamespace(batch_is_full=True)
                 sched.get_next_disagg_prefill_batch_to_run(running, None)
-                self.assertEqual(calls, [("hicache_events", 0), ("prefill_admission", 1)])
+                self.assertEqual(
+                    calls, [("hicache_events", 0), ("prefill_admission", 1)]
+                )
                 self.assertTrue(_pinned(cache, p))
                 # The next step, within pin_period_s: nothing again.
                 sched.get_next_disagg_prefill_batch_to_run(running, None)
@@ -2488,7 +2778,10 @@ class TestPinTickInEveryLoop(CustomTestCase):
         from sglang.srt.managers.scheduler import Scheduler
         from sglang.srt.managers.scheduler_pp_mixin import SchedulerPPMixin
 
-        for fn in (Scheduler.get_next_batch_to_run, SchedulerPPMixin.event_loop_pp_disagg_prefill):
+        for fn in (
+            Scheduler.get_next_batch_to_run,
+            SchedulerPPMixin.event_loop_pp_disagg_prefill,
+        ):
             with self.subTest(fn=fn.__name__):
                 src = inspect.getsource(fn)
                 events = src.index("self._process_hicache_events(")
@@ -2525,7 +2818,12 @@ def _pin_script(backend, mode):
 
     def matches():
         return [
-            (m.device_prefix_len, m.host_hit_length, m.full_kv_hit_length, m.mamba_branching_seqlen)
+            (
+                m.device_prefix_len,
+                m.host_hit_length,
+                m.full_kv_hit_length,
+                m.mamba_branching_seqlen,
+            )
             for m in (_match(cache, k) for k in probes)
         ]
 
@@ -2555,7 +2853,17 @@ ROLES = (USER, OBS)
 class TestBoundaryPositions(CustomTestCase):
     def test_role_token_and_mid_positions_on_a_glm_shaped_prompt(self):
         # [gMASK] <sop> <|system|> tools... <|user|> msg <|assistant|> ... <|observation|> ...
-        prompt = [1, 2, SYS] + [5] * 40 + [USER] + [6] * 20 + [ASSIST] + [7] * 9 + [OBS] + [8] * 30 + [ASSIST]
+        prompt = (
+            [1, 2, SYS]
+            + [5] * 40
+            + [USER]
+            + [6] * 20
+            + [ASSIST]
+            + [7] * 9
+            + [OBS]
+            + [8] * 30
+            + [ASSIST]
+        )
         first_user = prompt.index(USER)  # 43 -> 32
         last_obs = len(prompt) - 32  # the <|observation|> -> 64
         self.assertEqual(prompt[last_obs], OBS)
@@ -2581,8 +2889,12 @@ class TestBoundaryPositions(CustomTestCase):
             structural_boundaries(prompt, ROLES, 16, {"h", "m"}),
         )
         # No user token, or one inside the first grid unit: nothing.
-        self.assertEqual(structural_boundaries([1, 2, SYS] + [5] * 40, ROLES, 16, {"h", "m"}), ())
-        self.assertEqual(structural_boundaries([1, USER] + [5] * 40, ROLES, 16, {"h"}), ())
+        self.assertEqual(
+            structural_boundaries([1, 2, SYS] + [5] * 40, ROLES, 16, {"h", "m"}), ()
+        )
+        self.assertEqual(
+            structural_boundaries([1, USER] + [5] * 40, ROLES, 16, {"h"}), ()
+        )
         self.assertEqual(structural_boundaries([], ROLES, 16, {"h"}), ())
 
     def test_kinds_parse_strictly(self):
@@ -2611,12 +2923,20 @@ class TestBoundaryPositions(CustomTestCase):
         self.assertFalse(rt.is_boundary(req, 64))
         self.assertEqual(rt.counters["s2_tracked_m"], 1)
         rt.boundary_states = False
-        self.assertIsNone(rt.boundary_in_extend(SimpleNamespace(rid="y", policy_bounds=((32, "h"),)), 0, 200, 16))
-        self.assertFalse(rt.is_boundary(SimpleNamespace(rid="z", policy_bounds=((32, "h"),)), 32))
+        self.assertIsNone(
+            rt.boundary_in_extend(
+                SimpleNamespace(rid="y", policy_bounds=((32, "h"),)), 0, 200, 16
+            )
+        )
+        self.assertFalse(
+            rt.is_boundary(SimpleNamespace(rid="z", policy_bounds=((32, "h"),)), 32)
+        )
 
     def test_kind_c_cuts_at_the_branch_point_first(self):
         rt = self._rt("ch")
-        req = SimpleNamespace(rid="x", policy_bounds=((64, "h"),), mamba_branching_seqlen=48)
+        req = SimpleNamespace(
+            rid="x", policy_bounds=((64, "h"),), mamba_branching_seqlen=48
+        )
         cut = rt.truncate_extend(req, 16, 200, (None,), False)
         self.assertEqual(cut, S2Cut(32, 48, "c"))
         # A proposal records nothing; the commit picks and counts.
@@ -2626,15 +2946,22 @@ class TestBoundaryPositions(CustomTestCase):
         self.assertEqual(rt.counters["s2_truncations_c"], 1)
         self.assertEqual(req.policy_picked, {48: "c"})
         # The next extend starts at the branch point: h is next.
-        self.assertEqual(rt.truncate_extend(req, 48, 200, (None,), False), S2Cut(16, 64, "h"))
+        self.assertEqual(
+            rt.truncate_extend(req, 48, 200, (None,), False), S2Cut(16, 64, "h")
+        )
         # Without kind c the branch point is not a cut.
         rt2 = self._rt("h")
         req2 = SimpleNamespace(rid="y", policy_bounds=(), mamba_branching_seqlen=48)
         self.assertIsNone(rt2.truncate_extend(req2, 16, 200, (None,), False))
 
     def test_s4_positions_follow_the_state_budget(self):
-        rt = self._rt("", mid_states=True,
-                      raw_params=json.dumps({"s4_interval": 32, "s4_states_per_s": 0.5, "s4_burst": 1}))
+        rt = self._rt(
+            "",
+            mid_states=True,
+            raw_params=json.dumps(
+                {"s4_interval": 32, "s4_states_per_s": 0.5, "s4_burst": 1}
+            ),
+        )
         rt.clock = 10.0  # white box: no tree core behind this runtime
         rt._mark_boundary = lambda node_id: True
         req = SimpleNamespace(rid="x", policy_bounds=((32, "s"), (64, "s")))
@@ -2709,7 +3036,11 @@ class TestBoundaryPositions(CustomTestCase):
             MambaComponent,
         )
 
-        rt = self._rt("", mid_states=True, raw_params=json.dumps({"s4_interval": 32, "s4_burst": 1}))
+        rt = self._rt(
+            "",
+            mid_states=True,
+            raw_params=json.dumps({"s4_interval": 32, "s4_burst": 1}),
+        )
         rt.clock = 10.0
         cases = (
             # (exit, host-only, quantized, extra buffer)
@@ -2765,7 +3096,11 @@ class TestBoundaryPositions(CustomTestCase):
             MambaComponent,
         )
 
-        rt = self._rt("", mid_states=True, raw_params=json.dumps({"s4_interval": 32, "s4_burst": 1}))
+        rt = self._rt(
+            "",
+            mid_states=True,
+            raw_params=json.dumps({"s4_interval": 32, "s4_burst": 1}),
+        )
         rt.clock = 10.0
         cases = (
             # (case, checkpoint level, sliding window, branching seqlen, cut)
@@ -2953,7 +3288,9 @@ class TestBoundaryStates(CustomTestCase):
         cache, allocator, pool = _build(backend, hicache=hicache)
         self.assertTrue(rt.attach(cache))
         _intake(rt, 1.0)
-        req = _unfinished_checkpoint(cache, allocator, pool, S2_PROMPT, computed=24, tracked=tracked)
+        req = _unfinished_checkpoint(
+            cache, allocator, pool, S2_PROMPT, computed=24, tracked=tracked
+        )
         lease = req.test_lease
         mid_node = req.last_node
         _finish_running(cache, allocator, pool, req)
@@ -2970,7 +3307,9 @@ class TestBoundaryStates(CustomTestCase):
                 self.assertEqual(rt.counters["s2_published_h"], 1)
                 flags = cache.tree_core.policy_pin_flags(mid)
                 self.assertTrue(flags & PIN_BOUNDARY)
-                self.assertEqual(cache.tree_core.policy_stats_of(mid)[7], CLASS_POLICY_BOUNDARY)
+                self.assertEqual(
+                    cache.tree_core.policy_stats_of(mid)[7], CLASS_POLICY_BOUNDARY
+                )
                 # A second session with the same system part restores the
                 # boundary state instead of recomputing it.
                 self.assertEqual(other.device_prefix_len + other.host_hit_length, 12)
@@ -2978,8 +3317,14 @@ class TestBoundaryStates(CustomTestCase):
                 self.assertEqual(full.device_prefix_len + full.host_hit_length, 32)
                 # The extra state stays out of L3 by default (KV still goes).
                 self.assertTrue(rt.skip_l3_state(cache.tree_core, mid))
-                self.assertFalse(rt.skip_l3_state(cache.tree_core, full.last_device_node))
-                out[backend] = (other.full_kv_hit_length, full.full_kv_hit_length, rt.counters["s2_published_h"])
+                self.assertFalse(
+                    rt.skip_l3_state(cache.tree_core, full.last_device_node)
+                )
+                out[backend] = (
+                    other.full_kv_hit_length,
+                    full.full_kv_hit_length,
+                    rt.counters["s2_published_h"],
+                )
         _assert_parity(self, out)
 
     def _l3_pools(self, cache, node_id):
@@ -2988,8 +3333,15 @@ class TestBoundaryStates(CustomTestCase):
         sent = []
 
         class _Controller:
-            def write_storage(self, host, token_ids, hashes, prefix_keys, extra_pools=None):
-                sent.append(sorted(str(getattr(x.name, "value", x.name)) for x in (extra_pools or [])))
+            def write_storage(
+                self, host, token_ids, hashes, prefix_keys, extra_pools=None
+            ):
+                sent.append(
+                    sorted(
+                        str(getattr(x.name, "value", x.name))
+                        for x in (extra_pools or [])
+                    )
+                )
                 return len(sent)
 
         _ack_all(cache)
@@ -3025,9 +3377,13 @@ class TestBoundaryStates(CustomTestCase):
                 self.assertTrue(cache.tree_core.policy_pin_flags(mid) & PIN_BOUNDARY)
                 self.assertTrue(rt.skip_l3_state(cache.tree_core, mid))
                 cache.evict(EvictParams(mamba_num=1))  # the LRU state: mid's
-                self.assertIsNone(cache.tree_core.get_component_device_value(mid, MAMBA))
+                self.assertIsNone(
+                    cache.tree_core.get_component_device_value(mid, MAMBA)
+                )
                 self.assertEqual(cache.tree_core.policy_pin_flags(mid), 0)
-                self.assertNotEqual(cache.tree_core.policy_stats_of(mid)[7], CLASS_POLICY_BOUNDARY)
+                self.assertNotEqual(
+                    cache.tree_core.policy_stats_of(mid)[7], CLASS_POLICY_BOUNDARY
+                )
                 self.assertFalse(rt.skip_l3_state(cache.tree_core, mid))
                 out[backend] = cache.tree_core.policy_stats_of(mid)[7]
         _assert_parity(self, out)
@@ -3050,10 +3406,18 @@ class TestBoundaryStates(CustomTestCase):
                     self.assertEqual(rt.counters["l3_state_skipped"], 1)
                     # Queued before the mark (the insert queues, then marks).
                     pipeline.pending_write_queue = deque(
-                        [_UnifiedBackupIntent(snapshot=self._snapshot(mid), pool=PoolName.MAMBA, keys=["k"])]
+                        [
+                            _UnifiedBackupIntent(
+                                snapshot=self._snapshot(mid),
+                                pool=PoolName.MAMBA,
+                                keys=["k"],
+                            )
+                        ]
                     )
                     pipeline.inflight_backup_pools = {mid: {PoolName.MAMBA}}
-                    pipeline._launch_transfers = MagicMock(side_effect=AssertionError("launched"))
+                    pipeline._launch_transfers = MagicMock(
+                        side_effect=AssertionError("launched")
+                    )
                     pipeline.flush_pending_writes()
                     self.assertFalse(pipeline.pending_write_queue)
                     self.assertFalse(pipeline.inflight_backup_pools.get(mid))
@@ -3077,10 +3441,18 @@ class TestBoundaryStates(CustomTestCase):
                         [i.pool for i in pipeline.pending_write_queue], [PoolName.KV]
                     )
                 pipeline.pending_write_queue = deque(
-                    [_UnifiedBackupIntent(snapshot=self._snapshot(mid), pool=PoolName.MAMBA, keys=["k"])]
+                    [
+                        _UnifiedBackupIntent(
+                            snapshot=self._snapshot(mid),
+                            pool=PoolName.MAMBA,
+                            keys=["k"],
+                        )
+                    ]
                 )
                 pipeline.inflight_backup_pools = {mid: {PoolName.MAMBA}}
-                pipeline._launch_transfers = MagicMock(side_effect=AssertionError("launched"))
+                pipeline._launch_transfers = MagicMock(
+                    side_effect=AssertionError("launched")
+                )
                 pipeline.flush_pending_writes()
                 self.assertFalse(pipeline.pending_write_queue)
                 self.assertEqual(rt.counters["l3_state_skipped"], 1)
@@ -3094,9 +3466,7 @@ class TestBoundaryStates(CustomTestCase):
         dropped, so a later extra state there counts again; a still-marked
         node is not counted twice."""
         self.addCleanup(reset_cache_policy_for_test, False)
-        rt = _reset_rt(
-            True, boundary_kinds=frozenset("h"), role_tokens=ROLES
-        )
+        rt = _reset_rt(True, boundary_kinds=frozenset("h"), role_tokens=ROLES)
         rt.enabled = True
         flags = {1: PIN_BOUNDARY, 2: PIN_BOUNDARY, 3: PIN_BOUNDARY}
         core = SimpleNamespace(policy_pin_flags=flags.get)
@@ -3173,7 +3543,9 @@ class TestBoundaryStates(CustomTestCase):
                 marks = {"on": True}
 
                 def pin_flags(node_id):
-                    return cache.tree_core.policy_pin_flags(node_id) if marks["on"] else 0
+                    return (
+                        cache.tree_core.policy_pin_flags(node_id) if marks["on"] else 0
+                    )
 
                 wrapper = UnifiedCacheLinkerWrapper.__new__(UnifiedCacheLinkerWrapper)
                 wrapper.cache = SimpleNamespace(
@@ -3194,22 +3566,34 @@ class TestBoundaryStates(CustomTestCase):
                     (nid, [t.name for t in transfers])
                 )
                 wrapper.offload_nodes([mid, end])
-                self.assertEqual(sent, [(mid, [PoolName.KV]), (end, [PoolName.KV, PoolName.MAMBA])])
+                self.assertEqual(
+                    sent, [(mid, [PoolName.KV]), (end, [PoolName.KV, PoolName.MAMBA])]
+                )
                 # During the insert: not marked yet, named by its end.
                 marks["on"] = False
                 sent.clear()
                 with wrapper.withhold_state_at(12):
                     wrapper.offload_nodes([mid, end])
-                self.assertEqual(sent, [(mid, [PoolName.KV]), (end, [PoolName.KV, PoolName.MAMBA])])
+                self.assertEqual(
+                    sent, [(mid, [PoolName.KV]), (end, [PoolName.KV, PoolName.MAMBA])]
+                )
                 self.assertEqual(wrapper.withhold_state_path_end, 0)
                 # mid's state was left out twice, counted once.
                 self.assertEqual(rt.counters["l3_state_skipped"], 1)
                 # The cache names the end only for a pending extra state.
-                cache.linker = SimpleNamespace(withhold_state_at=lambda e: ("withhold", e))
+                cache.linker = SimpleNamespace(
+                    withhold_state_at=lambda e: ("withhold", e)
+                )
                 req = SimpleNamespace(policy_picked={12: "h", 20: "c"})
-                self.assertEqual(cache._linker_withhold_extra_state(req, 12, False), ("withhold", 12))
-                self.assertNotIsInstance(cache._linker_withhold_extra_state(req, 12, True), tuple)
-                self.assertNotIsInstance(cache._linker_withhold_extra_state(req, 20, False), tuple)
+                self.assertEqual(
+                    cache._linker_withhold_extra_state(req, 12, False), ("withhold", 12)
+                )
+                self.assertNotIsInstance(
+                    cache._linker_withhold_extra_state(req, 12, True), tuple
+                )
+                self.assertNotIsInstance(
+                    cache._linker_withhold_extra_state(req, 20, False), tuple
+                )
                 cache.linker = None
 
     def test_an_l3_lookup_ends_at_the_last_stored_state(self):
@@ -3220,18 +3604,26 @@ class TestBoundaryStates(CustomTestCase):
         looked up again."""
         controller = SimpleNamespace(
             prefetch_hits_sync_groups=[],
-            mem_pool_host=SimpleNamespace(entry_map=dict.fromkeys((PoolName.KV, PoolName.MAMBA))),
+            mem_pool_host=SimpleNamespace(
+                entry_map=dict.fromkeys((PoolName.KV, PoolName.MAMBA))
+            ),
             _host_pool_schemas=[],
             page_size=PAGE,
             _all_reduce=lambda values, *args: None,
         )
-        controller._host_pool_schema = MethodType(HybridCacheController._host_pool_schema, controller)
+        controller._host_pool_schema = MethodType(
+            HybridCacheController._host_pool_schema, controller
+        )
         controller._lease_agreed_prefix = MethodType(
             HybridCacheController._lease_agreed_prefix, controller
         )
         operation = SimpleNamespace(
             pool_transfers=[
-                PoolTransfer(name=PoolName.MAMBA, keys=["p3"], hit_policy=PoolHitPolicy.TRAILING_PAGES)
+                PoolTransfer(
+                    name=PoolName.MAMBA,
+                    keys=["p3"],
+                    hit_policy=PoolHitPolicy.TRAILING_PAGES,
+                )
             ],
             token_ids=list(range(3 * PAGE)),
             # KV on 3 pages; a state only behind page 1.
@@ -3239,7 +3631,9 @@ class TestBoundaryStates(CustomTestCase):
             query_pool_hit_pages={PoolName.KV: 3},
             kv_event_metadata_builder=None,
         )
-        hit = HybridCacheController._sync_prefetch_hit_query(controller, operation, 3 * PAGE)
+        hit = HybridCacheController._sync_prefetch_hit_query(
+            controller, operation, 3 * PAGE
+        )
         self.assertEqual(hit, PAGE)
         self.assertEqual(operation.obs_agreed_pages, 1)
 
@@ -3250,15 +3644,25 @@ class TestBoundaryStates(CustomTestCase):
         Mamba component asks for one trailing state page; both direct
         linkers' stores keep a prefix length only when that page's state
         exists; the ranks agree on the deepest common length."""
-        from sglang.srt.mem_cache.storage.mooncake_store.mooncake_store import MooncakeStore
-        from sglang.srt.mem_cache.storage.umbp.umbp_direct_linker import UMBPDirectLinker
+        from sglang.srt.mem_cache.storage.mooncake_store.mooncake_store import (
+            MooncakeStore,
+        )
+        from sglang.srt.mem_cache.storage.umbp.umbp_direct_linker import (
+            UMBPDirectLinker,
+        )
 
         cache, _, _ = _build("python")
         mamba = next(c for c in cache._components_tuple if c.component_type == MAMBA)
         keys = ["p0", "p1", "p2"]
-        lookup = mamba.build_external_linker_transfer(LinkerTransferPhase.LOOKUP, None, keys)
-        self.assertEqual((lookup.hit_policy, lookup.keys), (PoolHitPolicy.TRAILING_PAGES, ["p2"]))
-        kv = PoolTransfer(name=PoolName.KV, keys=list(keys), hit_policy=PoolHitPolicy.ALL_PAGES)
+        lookup = mamba.build_external_linker_transfer(
+            LinkerTransferPhase.LOOKUP, None, keys
+        )
+        self.assertEqual(
+            (lookup.hit_policy, lookup.keys), (PoolHitPolicy.TRAILING_PAGES, ["p2"])
+        )
+        kv = PoolTransfer(
+            name=PoolName.KV, keys=list(keys), hit_policy=PoolHitPolicy.ALL_PAGES
+        )
         # KV on 3 pages; a state only behind page 2 (pages 1 and 3 withheld).
         stored = {"p0_kv", "p1_kv", "p2_kv", "p1_mamba"}
 
@@ -3266,7 +3670,10 @@ class TestBoundaryStates(CustomTestCase):
             mem_pool_host=SimpleNamespace(kv_buffer=object()),
             batch_exists=lambda page_keys, extra_info=None: 3,
             _get_hybrid_page_component_keys=lambda page_keys, t: (
-                [f"{k}_{'kv' if t.name == PoolName.KV else 'mamba'}" for k in page_keys],
+                [
+                    f"{k}_{'kv' if t.name == PoolName.KV else 'mamba'}"
+                    for k in page_keys
+                ],
                 1,
             ),
             _tag_keys=lambda ks: ks,
@@ -3275,22 +3682,30 @@ class TestBoundaryStates(CustomTestCase):
             _batch_exist=lambda ks: [int(k in stored) for k in ks],
             use_probe_key=False,
         )
-        store._batch_exist_pool_pages = MethodType(MooncakeStore._batch_exist_pool_pages, store)
+        store._batch_exist_pool_pages = MethodType(
+            MooncakeStore._batch_exist_pool_pages, store
+        )
         result = MooncakeStore.batch_exists_v2(store, keys, [kv, lookup])
         self.assertEqual(result.restorable_prefix_pages, [2])
         page_exists = [f"{k}_mamba" in stored for k in keys]
-        self.assertEqual(UMBPDirectLinker._apply_hit_policy([1, 2, 3], page_exists, lookup), [2])
+        self.assertEqual(
+            UMBPDirectLinker._apply_hit_policy([1, 2, 3], page_exists, lookup), [2]
+        )
 
         wrapper = UnifiedCacheLinkerWrapper.__new__(UnifiedCacheLinkerWrapper)
         wrapper.cache = SimpleNamespace(_all_reduce_attn_groups=lambda mask, op: None)
-        common, _ = wrapper._sync_restorable_prefix([2], num_pages=3, device_hit_pages=0)
+        common, _ = wrapper._sync_restorable_prefix(
+            [2], num_pages=3, device_hit_pages=0
+        )
         self.assertEqual(common, 2)
 
     def test_an_s4_chunk_end_is_published(self):
         for backend in BACKENDS:
             with self.subTest(backend=backend):
                 # S4 every 8 tokens: the chunk tracked 16 (a mid position).
-                rt, cache, mid, lease, _, full = self._run(backend, "", mid=True, tracked=16)
+                rt, cache, mid, lease, _, full = self._run(
+                    backend, "", mid=True, tracked=16
+                )
                 self.assertTrue(lease)
                 self.assertEqual(rt.counters["s2_published_s"], 1)
                 self.assertTrue(cache.tree_core.policy_pin_flags(mid) & PIN_BOUNDARY)
@@ -3324,7 +3739,12 @@ class TestBoundaryStates(CustomTestCase):
                     self.assertTrue(rt.attach(cache))
                     _intake(rt, 1.0)
                     req = _unfinished_checkpoint(
-                        cache, allocator, pool, S2_PROMPT, computed=16, tracked=16,
+                        cache,
+                        allocator,
+                        pool,
+                        S2_PROMPT,
+                        computed=16,
+                        tracked=16,
                         before=lambda r: rt.commit_cut(r, S2Cut(16, 16, "s")),
                     )
                     self.assertTrue(req.test_lease)
@@ -3339,21 +3759,27 @@ class TestBoundaryStates(CustomTestCase):
                     req.extend_end = 20
                     if named:
                         req.kv.mamba_last_track_seqlen = 16
-                    self.assertFalse(cache.components[MAMBA].checkpoint_takes_state_slot(req))
+                    self.assertFalse(
+                        cache.components[MAMBA].checkpoint_takes_state_slot(req)
+                    )
                     cache.checkpoint(req, up_to=20)
                     self.assertEqual(rt._s4_tokens, 1.0)
                     self.assertEqual(rt.counters["s2_skipped_exists_s"], 0)
                     self.assertEqual(rt.counters["s2_skipped_no_slot"], 0)
                     self.assertEqual(rt.counters["s2_published_s"], 1)
                     _finish_running(cache, allocator, pool, req)
-                    self.assertTrue(cache.tree_core.policy_pin_flags(mid) & PIN_BOUNDARY)
+                    self.assertTrue(
+                        cache.tree_core.policy_pin_flags(mid) & PIN_BOUNDARY
+                    )
                     m = _match(cache, S2_PROMPT[:16] + [1, 1, 1, 1])
                     full = _match(cache, S2_PROMPT)
                     self.assertEqual(m.device_prefix_len + m.host_hit_length, 16)
                     self.assertEqual(full.full_kv_hit_length, 32)
                     self.assertEqual(full.device_prefix_len + full.host_hit_length, 32)
                     out[(backend, named)] = (
-                        m.device_prefix_len, full.full_kv_hit_length, rt._s4_tokens
+                        m.device_prefix_len,
+                        full.full_kv_hit_length,
+                        rt._s4_tokens,
                     )
         if "rust" not in BACKENDS:
             self.skipTest(RUST_MISSING)
@@ -3381,16 +3807,29 @@ class TestBoundaryStates(CustomTestCase):
                 c3 = P + list(range(300, 308))
                 # The adder's cut picked the branch point (`truncate_extend`).
                 req = _unfinished_checkpoint(
-                    cache, allocator, pool, c3, computed=len(P), tracked=len(P),
-                    branch=len(P), before=lambda r: rt._pick(r, len(P), "c"),
+                    cache,
+                    allocator,
+                    pool,
+                    c3,
+                    computed=len(P),
+                    tracked=len(P),
+                    branch=len(P),
+                    before=lambda r: rt._pick(r, len(P), "c"),
                 )
                 self.assertTrue(req.test_lease)
                 _finish_running(cache, allocator, pool, req)
                 m = _match(cache, c3)
                 self.assertEqual(m.full_kv_hit_length, len(c3))
                 self.assertEqual(m.device_prefix_len + m.host_hit_length, len(c3))
-                self.assertEqual(rt.counters["s2_skipped_exists_c"] + rt.counters["s2_published_c"], 1)
-                out[backend] = (m.full_kv_hit_length, m.device_prefix_len, today.last_node is not None)
+                self.assertEqual(
+                    rt.counters["s2_skipped_exists_c"] + rt.counters["s2_published_c"],
+                    1,
+                )
+                out[backend] = (
+                    m.full_kv_hit_length,
+                    m.device_prefix_len,
+                    today.last_node is not None,
+                )
         _assert_parity(self, out)
 
     def test_off_defers_the_checkpoint_as_before(self):
@@ -3413,11 +3852,17 @@ class TestBoundaryTruncation(CustomTestCase):
     """The adder's voluntary cut, on the mock cache of test_prefill_adder."""
 
     def setUp(self):
-        from sglang.srt.server_args import ServerArgs, set_global_server_args_for_scheduler
+        from sglang.srt.server_args import (
+            ServerArgs,
+            set_global_server_args_for_scheduler,
+        )
 
         set_global_server_args_for_scheduler(ServerArgs(model_path="dummy"))
         self.rt = _reset_rt(
-            True, boundary_kinds=frozenset("cmh"), boundary_truncate=True, role_tokens=ROLES
+            True,
+            boundary_kinds=frozenset("cmh"),
+            boundary_truncate=True,
+            role_tokens=ROLES,
         )
         # White box: the runtime as attach leaves it on a grid-4 cache.
         self.rt.enabled = True
@@ -3615,7 +4060,9 @@ class TestBoundaryTruncation(CustomTestCase):
         for req in (resumed, *waiting):
             # A fresh request double is in no list yet (lists are joined only
             # through `move`, below).
-            req.configure_mock(owner_list=None, token_indices_to_pool=None, lora_id=None)
+            req.configure_mock(
+                owner_list=None, token_indices_to_pool=None, lora_id=None
+            )
         s = Scheduler.__new__(Scheduler)
         s.grammar_manager = SimpleNamespace(has_waiting_grammars=lambda: False)
         s.enable_priority_preemption = False
@@ -3638,10 +4085,12 @@ class TestBoundaryTruncation(CustomTestCase):
         s.tp_worker = SimpleNamespace(
             model_runner=SimpleNamespace(attn_backend=SimpleNamespace())
         )
-        s.get_prefill_adder_class = lambda: (lambda *args, **kwargs: adder)
+        s.get_prefill_adder_class = lambda: lambda *args, **kwargs: adder
         s.request_retirer = None
         s.page_size = 4
-        s.tree_cache = SimpleNamespace(buffer_pipeline=None, storage_prefetch_retries=None)
+        s.tree_cache = SimpleNamespace(
+            buffer_pipeline=None, storage_prefetch_retries=None
+        )
         s.token_to_kv_pool_allocator = SimpleNamespace(
             state_slots=None, pools_share_memory=False
         )
@@ -3749,7 +4198,9 @@ class TestBoundaryTruncation(CustomTestCase):
         self.assertEqual(adder.rem_chunk_tokens, 1000 - 256)
         second = self._req("second", 2000, ())
         self.assertEqual(
-            adder.add_one_req(second, has_chunked_req=False, truncation_align_size=None),
+            adder.add_one_req(
+                second, has_chunked_req=False, truncation_align_size=None
+            ),
             AddReqResult.OTHER,
         )
         self.assertIs(adder.new_chunked_req, first)
@@ -3819,11 +4270,15 @@ class TestBoundaryTruncation(CustomTestCase):
                     delivered,
                     req.last_node,
                 )
-                adder.add_one_req(req, has_chunked_req=False, truncation_align_size=None)
+                adder.add_one_req(
+                    req, has_chunked_req=False, truncation_align_size=None
+                )
                 self.assertEqual(adder.can_run_list, [req])
                 self.assertEqual((req.prefix_len, req.extend_end), expected)
                 for k in "hm":
-                    self.assertEqual(self.rt.counters[f"s2_truncations_{k}"], int(k == kind))
+                    self.assertEqual(
+                        self.rt.counters[f"s2_truncations_{k}"], int(k == kind)
+                    )
                 # Only the committed position is picked: the first proposal
                 # (at 128) is not, when the load moved the cut.
                 self.assertEqual(
@@ -3846,7 +4301,10 @@ class TestBoundaryTruncation(CustomTestCase):
         req.needs_host_load_back.return_value = True
         req.best_match_node = MagicMock()
         req.kv.cache_protected_len = 0
-        adder.tree_cache.init_load_back.side_effect = lambda params: (160, req.last_node)
+        adder.tree_cache.init_load_back.side_effect = lambda params: (
+            160,
+            req.last_node,
+        )
         adder.add_one_req(req, has_chunked_req=False, truncation_align_size=None)
         self.assertEqual((req.prefix_len, req.extend_end), (160, 224))
         self.assertIs(adder.new_chunked_req, req)
@@ -3890,7 +4348,9 @@ class TestBoundaryTruncation(CustomTestCase):
                 req.best_match_node = MagicMock()
                 req.kv.cache_protected_len = 0
                 adder.tree_cache.init_load_back.side_effect = lambda params: None
-            result = adder.add_one_req(req, has_chunked_req=False, truncation_align_size=None)
+            result = adder.add_one_req(
+                req, has_chunked_req=False, truncation_align_size=None
+            )
             return adder, req, result
 
         for reject in ("delayer", "tile", "load_back"):
@@ -3942,7 +4402,9 @@ class TestBoundaryEndToEnd(CustomTestCase):
         if req.kv.req_pool_idx is None:
             acquire_rows(pool, pool.state, [req])
         start, end = req.prefix_len, req.extend_end
-        pool.write((req.kv.req_pool_idx, slice(start, end)), allocator.alloc(end - start))
+        pool.write(
+            (req.kv.req_pool_idx, slice(start, end)), allocator.alloc(end - start)
+        )
         req.kv.kv_committed_len = end
         req.kv.kv_allocated_len = end
         batch = ScheduleBatch(reqs=[req])
@@ -3961,9 +4423,7 @@ class TestBoundaryEndToEnd(CustomTestCase):
         return req.kv.mamba_last_track_seqlen
 
     def _serve(self, backend, kinds):
-        rt = _reset_rt(
-            True, boundary_kinds=frozenset(kinds), role_tokens=ROLES
-        )
+        rt = _reset_rt(True, boundary_kinds=frozenset(kinds), role_tokens=ROLES)
         cache, allocator, pool = _build(backend)
         self.assertTrue(rt.attach(cache))
         _intake(rt, 1.0)
@@ -3985,7 +4445,9 @@ class TestBoundaryEndToEnd(CustomTestCase):
             if chunked:
                 adder.add_chunked_req(req)
             else:
-                adder.add_one_req(req, has_chunked_req=False, truncation_align_size=None)
+                adder.add_one_req(
+                    req, has_chunked_req=False, truncation_align_size=None
+                )
                 cut = req.extend_end < len(S2_PROMPT)
                 self.assertIs(adder.new_chunked_req, req if cut else None)
             self.assertEqual(adder.can_run_list, [req])

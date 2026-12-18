@@ -39,7 +39,11 @@ fn probe(tc: &mut UnifiedTreeCore<Vec<i64>>, key: &[i64]) -> (Option<NodeId>, No
         key: &key,
         namespace: Default::default(),
     });
-    (r.last_visited_node_id, r.best_match_node_id, r.full_kv_hit_length)
+    (
+        r.last_visited_node_id,
+        r.best_match_node_id,
+        r.full_kv_hit_length,
+    )
 }
 
 /// Match then credit, passing the continuation the way the scheduler does:
@@ -68,7 +72,11 @@ fn decayed_count_and_gap_ewma_match_a_hand_computation() {
     // half-life 10 s: c = 1 -> 1*2^-1 + 1 = 1.5 -> 1.5*2^-2 + 1 = 1.375
     let s = stats(&tc, leaf);
     assert_eq!(s.reuse_count, 3);
-    assert!((s.reuse_decayed - 1.375).abs() < 1e-12, "{}", s.reuse_decayed);
+    assert!(
+        (s.reuse_decayed - 1.375).abs() < 1e-12,
+        "{}",
+        s.reuse_decayed
+    );
     // alpha 0.5: gaps 10 then 20 -> 10 + 0.5*(20-10) = 15
     assert!((s.reuse_gap_ewma - 15.0).abs() < 1e-12);
     assert_eq!(s.reuse_last_ts, 130.0);
@@ -101,7 +109,10 @@ fn a_split_gives_the_prefix_the_reuse_history_and_fan_out_one() {
     assert_eq!(p.reuse_count, 2, "inherited one, credited one");
     let s = stats(&tc, leaf);
     assert_eq!(s.depth, 6, "the suffix keeps its depth");
-    assert_eq!(s.reuse_count, 1, "the diverging request did not reuse the suffix");
+    assert_eq!(
+        s.reuse_count, 1,
+        "the diverging request did not reuse the suffix"
+    );
     assert_eq!(s.fanout_seen, 1);
 }
 
@@ -201,7 +212,10 @@ fn eviction_export_carries_the_node_statistics() {
     assert_eq!(dropped, 0);
     assert_eq!(rows.len(), 1);
     let r = &rows[0];
-    assert_eq!((r.node_id, r.component_type, r.device_tokens, r.host_tokens), (leaf, FULL, 4, 0));
+    assert_eq!(
+        (r.node_id, r.component_type, r.device_tokens, r.host_tokens),
+        (leaf, FULL, 4, 0)
+    );
     assert_eq!((r.depth, r.len, r.reuse_count, r.fanout_seen), (4, 4, 1, 1));
     assert!((r.value_now - 0.5).abs() < 1e-12);
     assert_eq!(r.idle_s, 10.0);
@@ -251,7 +265,10 @@ fn fan_out_counts_only_distinct_continuations() {
         assert!(rec.continues);
     }
     let s = stats(&tc, leaf);
-    assert_eq!((s.fanout_seen, s.reuse_count, s.class), (1, 3, CLASS_UNKNOWN));
+    assert_eq!(
+        (s.fanout_seen, s.reuse_count, s.class),
+        (1, 3, CLASS_UNKNOWN)
+    );
     // A different first page is a second continuation.
     let rec = admit(&mut tc, &[1, 2, 3, 4, 9, 8]).unwrap();
     assert!(rec.distinct);
@@ -266,10 +283,14 @@ fn fan_out_counts_only_distinct_continuations() {
     let (visited, best, _) = probe(&mut tc, &[1, 2, 3, 4, 6]);
     let rec = tc.record_policy_admission(visited, best, 5, None).unwrap();
     assert!(rec.continues && !rec.distinct);
-    let rec = tc.record_policy_admission(None, leaf, 5, Some((4, &[6][..]))).unwrap();
+    let rec = tc
+        .record_policy_admission(None, leaf, 5, Some((4, &[6][..])))
+        .unwrap();
     assert!(!rec.distinct);
     // A continuation position that is not the anchor's end is not trusted.
-    let rec = tc.record_policy_admission(Some(leaf), leaf, 5, Some((3, &[4, 6][..]))).unwrap();
+    let rec = tc
+        .record_policy_admission(Some(leaf), leaf, 5, Some((3, &[4, 6][..])))
+        .unwrap();
     assert!(!rec.distinct);
     assert_eq!(stats(&tc, leaf).fanout_seen, 2);
 }
@@ -374,7 +395,8 @@ fn pinned(tc: &UnifiedTreeCore<Vec<i64>>, id: NodeId) -> bool {
 }
 
 fn has_state(tc: &UnifiedTreeCore<Vec<i64>>, id: NodeId) -> bool {
-    tc.arena.has_device_value(tc.arena.resolve(id).unwrap(), MAMBA)
+    tc.arena
+        .has_device_value(tc.arena.resolve(id).unwrap(), MAMBA)
 }
 
 #[test]
@@ -393,7 +415,11 @@ fn s1_pins_hot_states_by_value_within_the_budget_with_hysteresis() {
     // a (span 2) and b (span 4) are hot, c (one admission) is not; the
     // budget keeps the larger value x span: b.
     assert_eq!((r.candidates, r.pinned, r.newly, r.unpinned), (2, 1, 1, 0));
-    assert_eq!(r.need_host, vec![b], "a GPU-only pinned state asks for a DRAM copy");
+    assert_eq!(
+        r.need_host,
+        vec![b],
+        "a GPU-only pinned state asks for a DRAM copy"
+    );
     assert_eq!(r.without_host, 1);
     assert!(pinned(&tc, b) && !pinned(&tc, a) && !pinned(&tc, c));
     assert_eq!(r.digest, fnv1a_words(&[6, 4]));

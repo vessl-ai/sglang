@@ -1018,13 +1018,38 @@ type TreePathNodeInfoTuple = (NodeId, NodeId, usize, usize, Option<usize>, usize
 type PolicyPinTuple = (u32, u32, u32, u32, Vec<NodeId>, u32, u64);
 /// (anchor, depth, credited, continues, fanout_seen, reuse_count, decayed,
 /// gap_since_end, end_tail, class, distinct).
-type PolicyAdmissionTuple = (NodeId, u32, u32, bool, u16, u32, f64, Option<f64>, u8, u8, bool);
+type PolicyAdmissionTuple = (
+    NodeId,
+    u32,
+    u32,
+    bool,
+    u16,
+    u32,
+    f64,
+    Option<f64>,
+    u8,
+    u8,
+    bool,
+);
 /// (depth, len, reuse_last_ts, reuse_decayed, reuse_gap_ewma, reuse_count,
 /// fanout_seen, class, end_tail, end_ts, probe_ts).
 type PolicyStatsTuple = (u32, usize, f64, f64, f64, u32, u16, u8, u8, f64, f64);
 /// (node, component, device_tokens, host_tokens, depth, len, reuse_count,
 /// value_now, reuse_gap_ewma, idle_s, fanout_seen, class).
-type PolicyEvictedTuple = (NodeId, u8, usize, usize, u32, usize, u32, f64, f64, f64, u16, u8);
+type PolicyEvictedTuple = (
+    NodeId,
+    u8,
+    usize,
+    usize,
+    u32,
+    usize,
+    u32,
+    f64,
+    f64,
+    f64,
+    u16,
+    u8,
+);
 
 /// The generic UnifiedTreeCore adapter the per-key-type pyclasses delegate to;
 /// the Mutex makes the Send-only core satisfy pyclass's Sync bound.

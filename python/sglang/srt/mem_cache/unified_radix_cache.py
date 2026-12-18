@@ -2646,7 +2646,9 @@ class UnifiedRadixCache(BasePrefixCache):
                 get_cache_observer().count("late_state_backup")
         return backed_up
 
-    def policy_back_up_pinned_states(self, node_ids: list[NodeId]) -> tuple[int, int, int]:
+    def policy_back_up_pinned_states(
+        self, node_ids: list[NodeId]
+    ) -> tuple[int, int, int]:
         """S1 (cache policy): give each pinned GPU-only Mamba state a DRAM copy
         through the backup call an insert uses (as the fork-state backup at a
         write-through ack does, SGLANG_MAMBA_KEEP_FORK_STATES). Returns
@@ -2676,7 +2678,8 @@ class UnifiedRadixCache(BasePrefixCache):
             if tree_core.get_component_device_value(node_id, state) is None:
                 continue
             if (
-                tree_core.get_component_device_value(node_id, BASE_COMPONENT_TYPE) is None
+                tree_core.get_component_device_value(node_id, BASE_COMPONENT_TYPE)
+                is None
                 or not tree_core.is_backuped(node_id)
                 or any(
                     node_id in pending_wt.publish_node_ids

@@ -555,14 +555,15 @@ class PolicyCore:
         """See policy_cap_exempt_ in cache_policy.rs."""
         r, s = self.rules, node.policy
         exempt = (
-            r.state_pin
-            and (bool(s.pin_flags & PIN_STATE) or s.fanout_seen >= r.f_on)
+            r.state_pin and (bool(s.pin_flags & PIN_STATE) or s.fanout_seen >= r.f_on)
         ) or (r.boundary_states and bool(s.pin_flags & PIN_BOUNDARY))
         if exempt:
             self.counters["cap_exempt_skips"] += 1
         return exempt
 
-    def next_pinned(self, arena, pos: int, usable) -> tuple[Optional[UnifiedTreeNode], int]:
+    def next_pinned(
+        self, arena, pos: int, usable
+    ) -> tuple[Optional[UnifiedTreeNode], int]:
         """The next pinned node, lowest value first, that ``usable`` accepts,
         and the advanced position (counting down)."""
         pos = min(pos, len(self.pinned))

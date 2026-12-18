@@ -56,7 +56,9 @@ C2 = P + list(range(300, 308))
 D2 = D + list(range(400, 404))
 
 
-_INSPECTOR_MODULE = "sglang.test.kits.unified_radix_cache.rust_unified_tree_core_inspector"
+_INSPECTOR_MODULE = (
+    "sglang.test.kits.unified_radix_cache.rust_unified_tree_core_inspector"
+)
 
 
 def _production_rust_module():
@@ -168,7 +170,9 @@ def _finish(cache, allocator, pool, prompt, tracked_len):
     req.kv.kv_allocated_len = len(prompt)
     req.kv.cache_protected_len = 0
     req.kv.mamba_last_track_seqlen = tracked_len
-    pool.write((req.kv.req_pool_idx, slice(0, len(prompt))), allocator.alloc(len(prompt)))
+    pool.write(
+        (req.kv.req_pool_idx, slice(0, len(prompt))), allocator.alloc(len(prompt))
+    )
     req.last_node = cache.root_node_handle()
     req.lock = None
     req.extend_end = len(prompt)
@@ -333,7 +337,9 @@ class TestKeepForkStates(CustomTestCase):
                 # The cap still drops the GPU copy; the host copy remains.
                 self.assertEqual(_state(cache, fork), (False, True))
                 match = _match(cache, C2)
-                self.assertEqual(match.device_prefix_len + match.host_hit_length, len(P))
+                self.assertEqual(
+                    match.device_prefix_len + match.host_hit_length, len(P)
+                )
 
     def test_nothing_to_do_when_the_state_is_backed_up(self):
         for backend in BACKENDS:
@@ -362,7 +368,9 @@ class TestKeepForkStates(CustomTestCase):
                 _finish(cache, allocator, pool, D, tracked_len=len(D))
                 c = _finish(cache, allocator, pool, C, tracked_len=len(P))
                 while cache.ongoing_write_through:
-                    cache._finish_write_through_ack(next(iter(cache.ongoing_write_through)))
+                    cache._finish_write_through_ack(
+                        next(iter(cache.ongoing_write_through))
+                    )
                 self.assertEqual(_state(cache, _fork_node(cache, c)), (True, False))
 
 
