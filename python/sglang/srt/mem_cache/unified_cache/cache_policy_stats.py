@@ -1,10 +1,15 @@
 """Per-node reuse statistics and the cache clock for the statistics-driven cache
-placement policy (stage 1), Python tree core side.
+placement policy (stage 1), and the stage-2 rules that act on them, Python tree
+core side.
 
 This mirrors ``rust/sglang-radix-tree/src/cache_policy.rs`` field by field and
-operation by operation; both tree cores must give the same statistics for the
-same sequence of tree operations (the parity tests check it). Nothing here
-changes a cache decision. Off, no node field is written.
+operation by operation; both tree cores must give the same statistics and the
+same rule decisions for the same sequence of tree operations (the parity tests
+check it). The statistics change no cache decision; off, no node field is
+written. The rules do: S1 state pins (an eviction class the Mamba walks and
+the ``state_cost`` priority honour), the per-path state cap exemption
+(`PolicyCore.cap_exempt`), the pass-2 walk helper (`PolicyCore.next_pinned`)
+and the boundary marks of S2/S4 states.
 
 Rank agreement: inputs are the tree state, the admission order and the cache
 clock (advanced from a timestamp stamped once on attention-TP rank 0). Nothing

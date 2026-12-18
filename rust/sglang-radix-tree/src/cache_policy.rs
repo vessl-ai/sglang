@@ -1,7 +1,12 @@
 //! Per-node reuse statistics and the cache clock for the statistics-driven
-//! cache placement policy (stage 1). Nothing here changes a cache
-//! decision: the fields are written only while the statistics are enabled and
-//! are read by the observer and the dry-run evaluator.
+//! cache placement policy (stage 1), and the stage-2 rules that act on them.
+//! The statistics change no cache decision: their fields are written only
+//! while the statistics are enabled and are read by the observer, the dry-run
+//! evaluator and the rules. The rules do change cache decisions: S1 state pins
+//! (an eviction class the Mamba walks and the `state_cost` priority honour),
+//! the per-path state cap exemption (`policy_cap_exempt_`), the pass-2 walk
+//! helpers (`policy_next_pinned_`) and the boundary marks of S2/S4 states.
+//! The Python tree core (`cache_policy_stats.py`) must match this module.
 //!
 //! Rank agreement: every input is rank-identical (tree state, the admission
 //! order, and the cache clock, which the scheduler advances from a timestamp

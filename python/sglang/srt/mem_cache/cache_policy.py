@@ -1,8 +1,20 @@
-"""Statistics-driven cache placement policy, stage 1: the scheduler
-side of the per-node reuse statistics. No cache decision changes.
+"""Statistics-driven cache placement policy: the scheduler side of the
+per-node reuse statistics (stage 1) and of the rules that act on them (stage
+2).
 
-What it does (only with SGLANG_CACHE_POLICY_STATS=1 and a tree core that keeps
-the statistics, i.e. the unified radix cache's Rust or Python tree core):
+The statistics only add output: with SGLANG_CACHE_POLICY_STATS=1 alone no
+cache decision changes. The stage-2 rules change cache decisions: S1
+(SGLANG_CACHE_POLICY_STATE_PIN) pins the states of hot boundaries as an
+eviction class; S2 (SGLANG_CACHE_POLICY_BOUNDARY_STATES) and S4
+(SGLANG_CACHE_POLICY_MID_STATES) cut extends and publish extra states at
+structural boundaries and at fixed intervals, and boundary kind p keeps those
+states out of the per-path state cap. Every rank must make the same rule
+decisions, so the config is checked across ranks at startup
+(`CachePolicyRuntime.attach`).
+
+What the statistics do (with SGLANG_CACHE_POLICY_STATS=1 or any rule, and a
+tree core that keeps the statistics, i.e. the unified radix cache's Rust or
+Python tree core):
 
 - clock: attention-TP rank 0 stamps ``TokenizedGenerateReqInput.cache_ts``
   (``time.monotonic()``) on every request before broadcasting it, so every

@@ -1013,9 +1013,11 @@ impl HostEvictionResultBinding {
 }
 
 type TreePathNodeInfoTuple = (NodeId, NodeId, usize, usize, Option<usize>, usize);
+/// (candidates, pinned, newly, unpinned, need_host node ids, without_host,
+/// digest).
+type PolicyPinTuple = (u32, u32, u32, u32, Vec<NodeId>, u32, u64);
 /// (anchor, depth, credited, continues, fanout_seen, reuse_count, decayed,
 /// gap_since_end, end_tail, class, distinct).
-type PolicyPinTuple = (u32, u32, u32, u32, Vec<NodeId>, u32, u64);
 type PolicyAdmissionTuple = (NodeId, u32, u32, bool, u16, u32, f64, Option<f64>, u8, u8, bool);
 /// (depth, len, reuse_last_ts, reuse_decayed, reuse_gap_ewma, reuse_count,
 /// fanout_seen, class, end_tail, end_ts, probe_ts).
@@ -3671,7 +3673,8 @@ macro_rules! tree_core_binding {
                 })
             }
 
-            /// Stamp the prompt-end node of a finished request.
+            /// Stamp the node a finished request's release insert ended on:
+            /// the end of the inserted span, not the prompt end.
             fn record_policy_release(&self, py: Python<'_>, node_id: NodeId, tail: u8) -> PyResult<bool> {
                 catch_native_panic(|| Ok(self.inner.record_policy_release(py, node_id, tail)))
             }
