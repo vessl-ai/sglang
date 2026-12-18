@@ -57,8 +57,9 @@ from unittest.mock import MagicMock, patch
 
 import torch
 
+from sglang.srt.managers.req import Req
 from sglang.srt.managers.req_types import FINISH_LENGTH
-from sglang.srt.managers.schedule_batch import Req, ScheduleBatch
+from sglang.srt.managers.schedule_batch import ScheduleBatch
 from sglang.srt.managers.schedule_policy import (
     AddReqResult,
     PrefillAdder,
