@@ -1079,7 +1079,7 @@ class Envs:
     # --enable-session-radix-cache, or the server stops at startup. Off:
     # unchanged.
     SGLANG_CACHE_POLICY_STATE_PIN = EnvBool(False)
-    # Stage 2, S2: boundary states, a comma list of kinds (w23 names):
+    # Stage 2, S2: boundary states, a comma list of kinds:
     # c = cut a final extend at its branch point, so its state and the prompt
     # end are both published and the whole prompt is inserted; m = a state at
     # the newest message's start; h = a state at the end of the system part

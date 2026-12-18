@@ -499,7 +499,7 @@ def _startup_worker(rank, rendezvous, arg_by_rank, out):
 
 
 def _cache_of(kind, applied=None):
-    """A fake cache for the startup checks of review r8: "tree" (a tree core
+    """A fake cache for the startup checks: "tree" (a tree core
     with every method and a Mamba component, `_fake_tree_cache`), "none" (no
     tree core), "disabled" (a disabled radix cache, as PD decode's default),
     "no_mamba" (no Mamba component) or "session" (the session radix cache)."""
@@ -765,7 +765,7 @@ class TestParamsAgreement(CustomTestCase):
         )
 
     def test_ranks_that_disagree_on_on_or_off_stop_instead_of_blocking(self):
-        """Review r1 nit 9: a rank whose policy stays off still takes part in
+        """A rank whose policy stays off still takes part in
         the check, so the other rank raises instead of waiting forever."""
         self.assertEqual(
             _run_two_ranks([True, False], _attach_worker),
@@ -797,7 +797,7 @@ class TestParamsAgreement(CustomTestCase):
         self.assertEqual(load_cache_policy_params(" "), CachePolicyParams())
 
     def test_a_value_of_the_wrong_type_is_a_config_error(self):
-        """Review r6 nit 3: an integer field takes only an int (not a float
+        """An integer field takes only an int (not a float
         such as 32768.0, which passed the range check and raised at the first
         request, and not a bool, which read as 1); a float field takes an int
         or a float, not a bool or a string."""
@@ -821,7 +821,7 @@ class TestParamsAgreement(CustomTestCase):
         self.assertEqual((p.s4_interval, p.y_on, p.x_s), (16384, 3, 1.5))
 
     def test_a_float_that_is_not_finite_is_a_config_error(self):
-        """Review r7 F2: both config forms accept NaN and inf, and NaN passed
+        """Both config forms accept NaN and inf, and NaN passed
         the S4 range check (s4_burst:nan stopped S4 for good,
         s4_states_per_s:nan lifted its budget; pin_cost_bonus:inf broke the
         pinned states' order). No float field gives them a meaning, so every
@@ -850,7 +850,7 @@ class TestParamsAgreement(CustomTestCase):
         self.assertEqual((p.x_s, p.s4_burst, p.s4_states_per_s), (1e18, 1e18, 1e18))
 
     def test_pin_cost_bonus_stays_within_the_cost_precision(self):
-        """Review r8 F4: pin_cost_bonus is added to state_cost priorities
+        """``pin_cost_bonus`` is added to state_cost priorities
         (seconds of prefill), so its float step is the resolution left to
         the pinned states' own order. The docstring suggested 1e18 (a 128 s
         step). It must now be below 2**40, where the step is 2**-13 s; the
@@ -889,7 +889,7 @@ class TestParamsAgreement(CustomTestCase):
             )
 
     def test_an_int_in_a_float_field_digests_as_the_float(self):
-        """Review r7 F3: x_s:900 parsed as int 900 and {"x_s": 900.0} as
+        """``x_s:900`` parsed as int 900 and {"x_s": 900.0} as
         900.0; the digests differed, so two ranks with equivalent configs
         stopped with "decision config differs". A float field now stores a
         float. A field of a type __post_init__ does not check is refused."""
@@ -928,7 +928,7 @@ class TestParamsAgreement(CustomTestCase):
         self.assertNotEqual(a, c)
 
     def test_the_digest_covers_the_cache_switches_on_and_off(self):
-        """Review r2 finding 5: SGLANG_MAMBA_KEEP_FORK_STATES and
+        """SGLANG_MAMBA_KEEP_FORK_STATES and
         SGLANG_HICACHE_GUARD_LOADED_SPAN change rank-replicated decisions,
         so they enter the digest with the policy on, and the digest an off
         rank offers (all zeros only while both are unset)."""
@@ -948,7 +948,7 @@ class TestParamsAgreement(CustomTestCase):
         self.assertEqual(len(seen_off), 3)
 
     def test_off_ranks_that_disagree_on_a_cache_switch_stop(self):
-        """Review r2 finding 5: two ranks with the policy off, one with
+        """Two ranks with the policy off, one with
         SGLANG_MAMBA_KEEP_FORK_STATES=1, stop at startup."""
         self.assertEqual(
             _run_two_ranks(
@@ -971,7 +971,7 @@ class TestParamsAgreement(CustomTestCase):
         )
 
     def test_every_tp_and_pp_rank_takes_part_in_the_check(self):
-        """Review r3 F2: on a TP 2 x PP 2 server whose two stages read
+        """On a TP 2 x PP 2 server whose two stages read
         different configs, each TP group agrees inside, so a check over the
         TP group alone passed. Checked over the TP and the PP groups, every
         rank of the grid stops."""
@@ -990,13 +990,13 @@ class TestParamsAgreement(CustomTestCase):
         )
 
     def test_a_rank_whose_tree_core_lacks_the_rules_stops_every_rank(self):
-        """Review r4 F1 and r5 F1/F2/T1: whether the loaded TreeCore module
+        """Whether the loaded TreeCore module
         has every method the requested rules call is a fact of each rank
         (each node loads its own module). It is checked before any call and
         a missing method is a startup failure that every rank reports after
         the agreement check: one rank with a stage-1 module stops both, and
         when both lack it both stop, for S1 and for S2/S4 without S1 or p
-        (r5 F2: those passed startup and raised mid-serving at the first
+        (those passed startup and raised mid-serving at the first
         boundary state)."""
         fail_own = ("fail", "tree-core", True)
         fail_other = ("fail", "tree-core", False)
@@ -1019,11 +1019,11 @@ class TestParamsAgreement(CustomTestCase):
         )
 
     def test_the_capability_check_covers_every_rule(self):
-        """Review r5 F1/F2: one up-front check of the tree-core methods each
+        """One up-front check of the tree-core methods each
         requested switch calls while serving. On one rank (no check across
         ranks) a missing method raises at once; a stats-only run on a core
         without the statistics stays off, and so does a PD decode server
-        whatever is asked (review r9 F1: it turns the rules off first)."""
+        whatever is asked (it turns the rules off first)."""
         self.addCleanup(reset_cache_policy_for_test, False)
         rule_sets = {
             "S1": {"state_pin": True},
@@ -1038,7 +1038,7 @@ class TestParamsAgreement(CustomTestCase):
             "c": "policy_mark_boundary, policy_pin_flags, policy_rule_counters",
             "m": "policy_mark_boundary, policy_pin_flags, policy_rule_counters",
             "h": "policy_mark_boundary, policy_pin_flags, policy_rule_counters",
-            # Kind p comes with m, h or S4 (review r9 F2) and adds set_policy_rules.
+            # Kind p comes with m, h or S4 and adds set_policy_rules.
             "p": "policy_mark_boundary, policy_pin_flags, policy_rule_counters, set_policy_rules",
             "S4": "policy_mark_boundary, policy_pin_flags, policy_rule_counters",
         }
@@ -1055,7 +1055,7 @@ class TestParamsAgreement(CustomTestCase):
                     rt.attach(_fake_tree_cache(_fake_core(())))
                 rt = reset_cache_policy_for_test(True, role_tokens=ROLES, **rules)
                 self.assertTrue(rt.attach(_fake_tree_cache(_fake_core(POLICY_METHODS))))
-                # Review r8 F2: a cache without a tree core stops a requested
+                # A cache without a tree core stops a requested
                 # rule (test_a_rule_that_cannot_act_stops_at_startup); a PD
                 # decode server turns the rules off and asks for no method.
                 rt = reset_cache_policy_for_test(True, role_tokens=ROLES, **rules)
@@ -1085,7 +1085,7 @@ class TestParamsAgreement(CustomTestCase):
         self.assertIn("lacks methods the requested", str(ctx.exception))
 
     def test_a_requested_kind_without_its_input_is_a_config_error(self):
-        """Review r7 F1, one process: a requested S2/S4 kind on a tree
+        """One process: a requested S2/S4 kind on a tree
         without Mamba state, and kinds m and h whose role tokens do not
         resolve, stop at startup with the cause in this rank's error instead
         of turning off with a warning. The tokenizer read error (missing or
@@ -1111,7 +1111,7 @@ class TestParamsAgreement(CustomTestCase):
                 self.assertIn("This rank: SGLANG_CACHE_POLICY_BOUNDARY_STATES", msg)
                 self.assertIn("SimpleNamespace holds no Mamba state", msg)
                 self.assertFalse(rt.enabled)
-        # Kind p alone stops before the Mamba check (review r9 F2).
+        # Kind p alone stops before the Mamba check.
         rt = reset_cache_policy_for_test(True, boundary_kinds=frozenset("p"))
         with self.assertRaises(RuntimeError) as ctx:
             rt.attach(no_mamba)
@@ -1171,7 +1171,7 @@ class TestParamsAgreement(CustomTestCase):
             reset_cache_observer_for_test(False)
 
     def test_a_requested_kind_without_its_input_stops_every_rank(self):
-        """Review r7 F1, two ranks: a rank whose tokenizer.json is missing
+        """Two ranks: a rank whose tokenizer.json is missing
         stopped with "decision config differs" (its m and h were dropped and
         its own read error swallowed), and when it was missing on every rank
         the server served with m and h off. Now both cases stop every rank
@@ -1190,7 +1190,7 @@ class TestParamsAgreement(CustomTestCase):
         )
 
     def test_a_rule_that_cannot_act_stops_at_startup(self):
-        """Review r8 F2, one process: a requested rule on a cache without a
+        """One process: a requested rule on a cache without a
         tree core, on a disabled radix cache (`_checkpoint_into_tree` and
         insert return at once, so S2/S4 cut extends and publish nothing and
         S1 pins nothing), and S1 on a tree without Mamba state (as S2/S4
@@ -1256,13 +1256,13 @@ class TestParamsAgreement(CustomTestCase):
                 self.assertEqual(_outcome(lambda: rt.attach(cache)), ("fail", "config", True))
 
     def test_s2_s4_without_chunked_prefill_stop_a_server_that_extends(self):
-        """Review r8 F1: with chunked prefill off every extend is final, so
+        """With chunked prefill off every extend is final, so
         S2/S4 never cut and never track a position inside the prompt; they
         ran inert for the life of the server with one warning at the first
         admission. The scheduler now attaches the policy after chunked
         prefill is set up, and a server that extends (normal or PD prefill)
         stops at startup. S1 alone needs no chunked prefill (kind p alone is
-        a config error since review r9 F2)."""
+        a config error)."""
         self.addCleanup(reset_cache_policy_for_test, False)
         for name, rules in {
             "c": {"boundary_kinds": frozenset("c")},
@@ -1299,13 +1299,13 @@ class TestParamsAgreement(CustomTestCase):
         )
 
     def test_kind_p_without_an_extra_state_stops_at_startup(self):
-        """Review r9 F2: kind p keeps the extra states of m, h and S4 out of
+        """Kind p keeps the extra states of m, h and S4 out of
         the per-path state cap (only they are marked; c states are not), so
         p alone or with only c exempted nothing, and the startup checks
         treated it unevenly (it stopped on a disabled tree, started on a
         tree without Mamba state or without chunked prefill). p without m,
         h or S4 is now a config failure before the cache checks, on every
-        role, PD decode included since review r10 F2
+        role, PD decode included
         (test_a_pd_decode_server_turns_off_rules_it_never_runs); with one of
         them it starts."""
         self.addCleanup(reset_cache_policy_for_test, False)
@@ -1357,12 +1357,12 @@ class TestParamsAgreement(CustomTestCase):
         )
 
     def test_kind_c_without_the_cut_stops_at_startup(self):
-        """Review r9 F3: kind c publishes its state only by cutting the
+        """Kind c publishes its state only by cutting the
         final extend at its branch point (`truncate_extend`, the only path
         that commits a c cut), so with SGLANG_CACHE_POLICY_BOUNDARY_TRUNCATE=0
         it changed nothing while the decision config and the requested rules
         named it. c with the cut forbidden is now a config failure on every
-        role, PD decode included since review r10 F2; m, h and S4 without the
+        role, PD decode included; m, h and S4 without the
         cut still start (they take positions an extend already crosses)."""
         self.addCleanup(reset_cache_policy_for_test, False)
         for name, rules in {
@@ -1414,7 +1414,7 @@ class TestParamsAgreement(CustomTestCase):
         )
 
     def test_a_pd_decode_server_turns_off_rules_it_never_runs(self):
-        """Review r9 F1: a PD decode server admits no request through the
+        """A PD decode server admits no request through the
         prefill adder (no `on_admit`, so no node gets a reuse count for S1)
         and extends no prompt (nothing for S2/S4 to cut or track), so no rule
         can act on it whatever its cache and chunked prefill. It turned the
@@ -1426,8 +1426,8 @@ class TestParamsAgreement(CustomTestCase):
         turns off the statistics the rules turned on; statistics asked for
         with SGLANG_CACHE_POLICY_STATS stay on where a stats-only run would.
 
-        Review r10 F2: kind p without m, h or S4 and kind c without the cut
-        (r9 F2, F3) contradict themselves in the env alone, whatever the
+        Kind p without m, h or S4 and kind c without the cut
+        contradict themselves in the env alone, whatever the
         role. Decode turned them off with the same warning, so one env got
         two verdicts (prefill stopped, decode started and logged a valid but
         inactive config). They now stop every decode rank too, before the
@@ -1439,7 +1439,7 @@ class TestParamsAgreement(CustomTestCase):
             "all": everything,
             "S1": {"state_pin": True},
         }
-        # Combinations that stop every role (r9 F2, F3; r10 F2), with the
+        # Combinations that stop every role, with the
         # cause each names.
         contradictions = {
             "p": ({"boundary_kinds": frozenset("p")}, "kind p keeps the extra states"),
@@ -1546,14 +1546,14 @@ class TestParamsAgreement(CustomTestCase):
         )
 
     def test_s1_with_the_session_radix_cache_stops_at_startup(self):
-        """Review r8 F3: the session radix cache runs on the Python tree core
+        """The session radix cache runs on the Python tree core
         only (the Rust core refuses session references and the registry
         falls back), and there both Mamba walks (device pass 1 and pass 2,
         host walk) take the base path when session references are on: a
         pinned state was evicted like any other while the pins, their DRAM
         backups and their counters went on. S1 with the session radix cache
         is now a config failure on every role but PD decode, which turns S1
-        off (review r9 F1, test_a_pd_decode_server_turns_off_rules_it_never_runs);
+        off (test_a_pd_decode_server_turns_off_rules_it_never_runs);
         S2/S4 and the statistics are unchanged."""
         self.addCleanup(reset_cache_policy_for_test, False)
         rt = reset_cache_policy_for_test(True, state_pin=True)
@@ -1624,7 +1624,7 @@ class TestParamsAgreement(CustomTestCase):
         )
 
     def test_a_rank_that_cannot_read_its_config_stops_every_rank(self):
-        """Review r5 F3: a rank that cannot read its config (here a missing
+        """A rank that cannot read its config (here a missing
         SGLANG_CACHE_POLICY=@file) or whose setup raises offers a failure to
         the check instead of raising before it, so the other rank raises the
         same error instead of waiting in the collective until the timeout."""
@@ -1642,7 +1642,7 @@ class TestParamsAgreement(CustomTestCase):
             _run_two_ranks([(good, False), (good, False)], _startup_worker),
             {0: "on", 1: "on"},
         )
-        # Review r6 nit 3: a float in an integer field is a config error that
+        # A float in an integer field is a config error that
         # every rank reports at startup (before the fix every rank started
         # and raised TypeError at the first admission).
         bad = {**good, "SGLANG_CACHE_POLICY": "s4_interval:32768.0"}
@@ -1650,7 +1650,7 @@ class TestParamsAgreement(CustomTestCase):
             _run_two_ranks([(bad, False), (bad, False)], _startup_worker),
             {0: ("fail", "config", True), 1: ("fail", "config", True)},
         )
-        # Review r7 F2: so is NaN in a float field (before the fix every
+        # So is NaN in a float field (before the fix every
         # rank started, and the S4 budget limited nothing).
         nan = {**good, "SGLANG_CACHE_POLICY": "s4_states_per_s:nan"}
         self.assertEqual(
@@ -1659,7 +1659,7 @@ class TestParamsAgreement(CustomTestCase):
         )
 
     def test_a_config_that_cannot_be_read_is_held_until_attach(self):
-        """Review r5 F3, one process: `get_cache_policy` does not raise for a
+        """One process: `get_cache_policy` does not raise for a
         config it cannot read; it returns an off runtime holding the failure,
         and `attach` raises it (alone, with no other rank to check)."""
         saved = cache_policy_module._RUNTIME
@@ -1693,7 +1693,7 @@ class TestParamsAgreement(CustomTestCase):
             self.assertFalse(rt.attach(_fake_tree_cache(_fake_core(()))))
 
     def test_the_scheduler_checks_its_tp_and_pp_groups(self):
-        """Review r3 F2: the scheduler hands `attach` its TP and PP CPU
+        """The scheduler hands `attach` its TP and PP CPU
         groups, and no group on an elastic-EP recover joiner (its groups'
         other ranks are already serving and run no startup collective)."""
         from sglang.srt.managers import scheduler as scheduler_module
@@ -1716,7 +1716,10 @@ class TestParamsAgreement(CustomTestCase):
                     self.assertEqual(
                         Scheduler.cache_policy_agreement_groups(sched), expected
                     )
-        # Review r8 F1: attached once chunked prefill is set up, with the
+                    self.assertEqual(
+                        scheduler_module.is_ep_recover_joiner(), expected is None
+                    )
+        # Attached once chunked prefill is set up, with the
         # server's role and whether chunked prefill is on.
         self.assertRegex(
             inspect.getsource(Scheduler.__init__),
@@ -1794,7 +1797,7 @@ class TestStatePins(CustomTestCase):
         _assert_parity(self, out)
 
     def test_the_host_walk_never_takes_a_host_locked_pinned_state(self):
-        """Review r1 bug 1. P and A are pinned and both have DRAM copies. An
+        """P and A are pinned and both have DRAM copies. An
         L3 write holds P's host lock while device pressure tombstones P's GPU
         state, which puts P into the host LRU. Host pressure with only pinned
         states left takes A (pass 2) and must stop at the locked P; after the
@@ -1975,9 +1978,9 @@ def _selection_scheduler(cache, calls):
 
 
 class TestPinTickInEveryLoop(CustomTestCase):
-    """Review r2 finding 2: S1's pin recompute runs in the batch selection
+    """S1's pin recompute runs in the batch selection
     of every scheduler loop, PD prefill and PD decode included, after the
-    HiCache events and before admission. (Since review r9 F1 a PD decode
+    HiCache events and before admission. (A PD decode
     server never has S1 on, so its call returns at once.)"""
 
     def _cache(self, backend):
@@ -2017,7 +2020,7 @@ class TestPinTickInEveryLoop(CustomTestCase):
                 self.assertEqual(calls, [("decode_prebuilt", 1)])
                 self.assertTrue(_pinned(cache, p))
                 out[backend] = _counters(cache)
-                # On a PD decode server attach turns S1 off (review r9 F1),
+                # On a PD decode server attach turns S1 off,
                 # so its loop's tick is harmless: it recomputes nothing.
                 rt = _rt(state_pin_slots=1)
                 cache, _, _ = _build(backend)
@@ -2192,7 +2195,7 @@ class TestBoundaryPositions(CustomTestCase):
         self.assertEqual(rt.boundary_in_extend(req, 0, 100, 16), 64)
         # Picking spends the one state of the bucket, before anything is
         # published, so another request of the same pass cannot take it
-        # (review r1 nit 8: the bucket never goes below zero).
+        # (the bucket never goes below zero).
         self.assertEqual(rt._s4_tokens, 0.0)
         other = SimpleNamespace(rid="y", policy_bounds=((32, "s"),))
         self.assertIsNone(rt.boundary_in_extend(other, 0, 100, 16))
@@ -2202,7 +2205,7 @@ class TestBoundaryPositions(CustomTestCase):
         rt.on_checkpoint_insert(req, None, 7, 64, existed=False)
         self.assertEqual(rt.counters["s2_published_s"], 1)
         self.assertEqual(rt._s4_tokens, 0.0)
-        # A published position is no boundary again (review r5 F4); 2 s
+        # A published position is no boundary again; 2 s
         # refill one.
         self.assertFalse(rt.is_boundary(req, 64))
         self.assertEqual(rt._s4_tokens, 0.0)
@@ -2230,7 +2233,7 @@ class TestBoundaryPositions(CustomTestCase):
         rt.on_no_slot(third, 32)
         self.assertEqual(rt.counters["s2_skipped_no_slot"], 2)
         self.assertEqual(rt._s4_tokens, 1.0)
-        # Review r2 finding 3: after a no-slot refund, a later checkpoint at
+        # After a no-slot refund, a later checkpoint at
         # the position spends again, so finding the state present refunds
         # that spend only (once before the fix: the bucket rose to 2).
         rt.params = dataclasses.replace(rt.params, s4_burst=2.0)
@@ -2251,7 +2254,7 @@ class TestBoundaryPositions(CustomTestCase):
         self.assertEqual(rt.counters["s2_truncations_s"], 1)
 
     def test_every_no_slot_exit_refunds_the_picked_state(self):
-        """Review r3 F4: a running request's checkpoint at an S4 position
+        """A running request's checkpoint at an S4 position
         picks it (spending the state) in `_defers_checkpoint`, before the
         slot allocation. Every exit that then publishes nothing gives the
         state back and forgets the pick: the extra-buffer donate path, and
@@ -2305,7 +2308,7 @@ class TestBoundaryPositions(CustomTestCase):
                 self.assertEqual(rt.counters["s2_skipped_no_slot"], 1)
 
     def test_a_no_slot_exit_refunds_only_a_picked_position(self):
-        """Review r6 nit 2: at checkpoint level 3, on a sliding-window tree
+        """At checkpoint level 3, on a sliding-window tree
         or at the branching point, `_defers_checkpoint` publishes the
         checkpoint without asking `is_boundary`. When its position is a
         static S4 position that no rule picked and no slot is free, the
@@ -2372,7 +2375,7 @@ class TestBoundaryPositions(CustomTestCase):
 
 
 class TestPublishedPositions(CustomTestCase):
-    """Review r5 F4/F5 on the runtime alone (no tree core)."""
+    """On the runtime alone (no tree core)."""
 
     def _rt(self, burst=2.0):
         rt = reset_cache_policy_for_test(
@@ -2565,7 +2568,7 @@ class TestBoundaryStates(CustomTestCase):
                 self.assertIn("mamba", self._l3_pools(cache, mid))
 
     def test_the_mark_leaves_with_the_state(self):
-        """Review r1 risk 3: once the extra state is gone from GPU and DRAM,
+        """Once the extra state is gone from GPU and DRAM,
         its node is no longer marked, so a later state there (a fork) goes
         to L3 and under the path cap as an ordinary one."""
         out = {}
@@ -2583,7 +2586,7 @@ class TestBoundaryStates(CustomTestCase):
         _assert_parity(self, out)
 
     def test_buffer_mode_leaves_the_extra_state_out_of_l3(self):
-        """Review r1 risk 4: buffer-mode HiCache writes a node pool by pool;
+        """Buffer-mode HiCache writes a node pool by pool;
         the Mamba write of an extra state is not queued, and one queued
         before the node was marked is dropped at launch. KV still goes."""
         for backend in BACKENDS:
@@ -2607,11 +2610,11 @@ class TestBoundaryStates(CustomTestCase):
                     pipeline.flush_pending_writes()
                     self.assertFalse(pipeline.pending_write_queue)
                     self.assertFalse(pipeline.inflight_backup_pools.get(mid))
-                    # The same node's state: counted once (review r4 F3).
+                    # The same node's state: counted once.
                     self.assertEqual(rt.counters["l3_state_skipped"], 1)
 
     def test_each_left_out_state_is_counted_once(self):
-        """Review r4 F3: buffer mode asks again at every hit that queues the
+        """Buffer mode asks again at every hit that queues the
         node (a state left out is never believed stored), and at launch for an
         intent queued before the mark; l3_state_skipped counts the node once,
         as the cache-mode write and the linker do."""
@@ -2639,7 +2642,7 @@ class TestBoundaryStates(CustomTestCase):
                 self.assertEqual(rt.counters["l3_state_skipped"], 1)
 
     def test_the_count_once_set_drops_unmarked_nodes(self):
-        """Review r4 F3: the set behind the count holds about the marked
+        """The set behind the count holds about the marked
         nodes. When it reaches its bound, nodes whose mark is gone are
         dropped, so a later extra state there counts again; a still-marked
         node is not counted twice."""
@@ -2712,7 +2715,7 @@ class TestBoundaryStates(CustomTestCase):
         return pipeline
 
     def test_the_linker_leaves_the_extra_state_out_of_l3(self):
-        """Review r1 risk 4: the external linker offloads during the insert,
+        """The external linker offloads during the insert,
         before the node is marked; the checkpoint's end names the node then,
         and the mark names it afterwards. KV still goes."""
         for backend in BACKENDS:
@@ -2752,7 +2755,7 @@ class TestBoundaryStates(CustomTestCase):
                     wrapper.offload_nodes([mid, end])
                 self.assertEqual(sent, [(mid, [PoolName.KV]), (end, [PoolName.KV, PoolName.MAMBA])])
                 self.assertEqual(wrapper.withhold_state_path_end, 0)
-                # mid's state was left out twice, counted once (review r4 F3).
+                # mid's state was left out twice, counted once.
                 self.assertEqual(rt.counters["l3_state_skipped"], 1)
                 # The cache names the end only for a pending extra state.
                 cache.linker = SimpleNamespace(withhold_state_at=lambda e: ("withhold", e))
@@ -2763,7 +2766,7 @@ class TestBoundaryStates(CustomTestCase):
                 cache.linker = None
 
     def test_an_l3_lookup_ends_at_the_last_stored_state(self):
-        """Review r1 risk 7 (no change): pages whose L3 file holds KV only
+        """Pages whose L3 file holds KV only
         (an extra state kept out of L3) are not part of a hybrid prefetch:
         the rank-agreed hit ends at the last page with a stored state, so the
         loaded span the guard compares with is restorable and nothing is
@@ -2794,7 +2797,7 @@ class TestBoundaryStates(CustomTestCase):
         self.assertEqual(operation.obs_agreed_pages, 1)
 
     def test_a_linker_lookup_ends_at_the_last_stored_state(self):
-        """Review r2 (uncertain item): an external linker's hit also ends at
+        """An external linker's hit also ends at
         the last page with a stored state, so pages whose L3 object holds KV
         only (an extra state the linker withheld) are never part of it. The
         Mamba component asks for one trailing state page; both direct
@@ -2848,7 +2851,7 @@ class TestBoundaryStates(CustomTestCase):
                 self.assertEqual(m.device_prefix_len + m.host_hit_length, 16)
 
     def test_a_published_s4_state_is_not_refunded_by_the_next_checkpoint(self):
-        """Review r5 F4/T2 on both cores: an S4 cut ends the first chunk at
+        """On both cores: an S4 cut ends the first chunk at
         16 and its insert publishes the state.
 
         The review's trigger does not occur: publishing clears the tracked
@@ -3114,7 +3117,7 @@ class TestBoundaryTruncation(CustomTestCase):
         self.assertEqual(self.rt.counters["s2_truncations_s"], 1)
 
     def test_a_continuation_cut_keeps_the_chunk_alignment(self):
-        """Review r3 F3: the continuing request's cut keeps the scheduler's
+        """The continuing request's cut keeps the scheduler's
         truncation_align_size, as the new-admission cuts do: the next chunk
         starts at the cut. A cut off the alignment is skipped and counted;
         the scheduler hands the adder its alignment before add_chunked_req."""
@@ -3235,7 +3238,7 @@ class TestBoundaryTruncation(CustomTestCase):
         return built.exception.args[0], s
 
     def test_the_scheduler_keeps_a_cut_continuation_chunked(self):
-        """Review r4 T2: the scheduler's own pass with a resumed chunked
+        """The scheduler's own pass with a resumed chunked
         request that S2 cuts. add_chunked_req returns it, so it stays in
         chunked_reqs (not launched as a finished prefill), the waiting loop
         sees a chunked request (a request that fits whole joins, one that
@@ -3269,7 +3272,7 @@ class TestBoundaryTruncation(CustomTestCase):
                     self.assertEqual(list(s.waiting_queue), [])
 
     def test_off_refuses_a_second_new_chunked_request(self):
-        """Review r3 F1: the guard that keeps one new chunked request per
+        """The guard that keeps one new chunked request per
         pass is behind no switch. With the policy off, a request the budget
         chunked below rem_chunk_tokens leaves chunk budget open; a second
         request that needs a chunk is refused (OTHER) instead of becoming
@@ -3321,7 +3324,7 @@ class TestBoundaryTruncation(CustomTestCase):
         self.assertEqual(self.rt.counters["s2_truncations_c"], 1)
 
     def test_no_cut_without_chunked_prefill(self):
-        """Review r1 bug 2: without chunked prefill (rem_chunk_tokens None) a
+        """Without chunked prefill (rem_chunk_tokens None) a
         cut would make a chunked request whose next pass sizes its chunk from
         None and raises in the scheduler. Neither cut site cuts."""
         adder = self._adder(rem_chunk_tokens=None)
@@ -3345,11 +3348,11 @@ class TestBoundaryTruncation(CustomTestCase):
         self.assertEqual(self.rt.counters["s2_truncations_s"], 0)
 
     def test_a_load_that_exposes_more_keeps_the_cut_at_its_position(self):
-        """Review r1 nit 5: a load-back that delivers more FULL than promised
+        """A load-back that delivers more FULL than promised
         shifts the extend's start. The cut still ends at its position, or at
         the next one inside when the load covered it; with none inside, the
         request keeps the cut length and stays chunked, counted as no cut
-        (review r2 finding 1: and no other request is chunked beside it)."""
+        (and no other request is chunked beside it)."""
         cases = (
             # (delivered, bounds, expected (prefix, extend_end), cut kind)
             (96, ((128, "h"),), (96, 128), "h"),
@@ -3384,7 +3387,7 @@ class TestBoundaryTruncation(CustomTestCase):
                 self.assertIs(adder.new_chunked_req, req)
 
     def test_a_moved_cut_leaves_no_room_for_a_second_chunked_request(self):
-        """Review r2 finding 1: the load moved the cut past every position,
+        """The load moved the cut past every position,
         so the request stays chunked at the cut length without marking the
         pass, and the pass's chunk budget stays open. A following long
         request of the pass must not be chunked too: it would replace
@@ -3417,7 +3420,7 @@ class TestBoundaryTruncation(CustomTestCase):
         self.assertIs(adder.new_chunked_req, req)
 
     def test_a_rejected_admission_picks_nothing(self):
-        """Review r2 finding 3: a cut proposed while choosing the shape of
+        """A cut proposed while choosing the shape of
         an admission that is then rejected leaves no pick and spends no S4
         state; the S4 state is spent once, when the cut is committed."""
         self.rt.mid_states = True
@@ -3460,7 +3463,7 @@ class TestBoundaryTruncation(CustomTestCase):
             self.assertEqual(self.rt.counters["s2_truncations_s"], 1)
 
     def test_a_waiting_continuation_counts_no_cut(self):
-        """Review r1 nit 6: a continuation cut whose chunk then finds no room
+        """A continuation cut whose chunk then finds no room
         waits; nothing is counted, the pass is not marked and the pick is
         taken back."""
         adder = self._adder()
@@ -3477,7 +3480,7 @@ class TestBoundaryTruncation(CustomTestCase):
 
 
 class TestBoundaryEndToEnd(CustomTestCase):
-    """Review r1 test d: one request through the scheduler's own steps on
+    """One request through the scheduler's own steps on
     both tree cores. The adder cuts its final extend at h,
     ScheduleBatch's extend tracks the cut's end, the chunk is checkpointed
     (published and marked), the next pass continues the request and its
@@ -3578,7 +3581,7 @@ class TestBoundaryEndToEnd(CustomTestCase):
 
 
 class TestHookErrors(CustomTestCase):
-    """Review r1 nit 10: output-only bookkeeping (the writer rank's eviction
+    """Output-only bookkeeping (the writer rank's eviction
     drain, counters, histograms) never stops the scheduler; a tree-core call
     (rank-replicated state) still raises, on every rank alike."""
 

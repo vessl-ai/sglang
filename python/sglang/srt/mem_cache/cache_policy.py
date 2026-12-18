@@ -112,8 +112,16 @@ class CachePolicyParams:
     # distinct continuations >= f_off; the pin set is recomputed every
     # pin_period_s of cache clock; under --radix-eviction-policy state_cost a
     # pinned state's priority rises by pin_cost_bonus (0 <= it <
-    # PIN_COST_BONUS_LIMIT). Defaults and their evidence: w24 REPORT.md
-    # section 3.
+    # PIN_COST_BONUS_LIMIT). The defaults come from offline replays of
+    # agentic traces: x_s = 900 s, because a state that opens 10k-30k tokens
+    # paid for its slot when it returned within roughly 500-3,200 s, and an
+    # idle prefix still had a 0.92 chance of reuse after 300 s; y_on/y_off =
+    # 4/2, the reuse count at which those replays predicted the next reuse
+    # best, and its value after one half-life; f_on = 2 distinct
+    # continuations marks a shared boundary; state_pin_slots = 256, about an
+    # eighth of a typical GPU Mamba pool; pin_period_s = 5 s keeps the
+    # recompute off the admission path. The replays found S1's result flat
+    # across the thresholds tried, so these are starting points to tune.
     x_s: float = 900.0
     y_off: float = 2.0
     f_off: int = 2
@@ -121,8 +129,11 @@ class CachePolicyParams:
     pin_cost_bonus: float = 1e12
     # S4 (SGLANG_CACHE_POLICY_MID_STATES=1): a state at every multiple of
     # s4_interval tokens a prefill crosses, within a budget of s4_states_per_s
-    # published states (bucket of s4_burst) on the cache clock. Defaults and
-    # their evidence: w24 REPORT.md (w23 simulation: N = 32k, range 16k-64k).
+    # published states (bucket of s4_burst) on the cache clock. The 32k
+    # interval is a starting point from offline replays of agentic traces:
+    # a smaller interval kept saving recompute (no flat range), but its cost
+    # (L3 bytes, host Mamba slots) grew as fast, and 16k-64k was the range
+    # worth measuring.
     s4_interval: int = 32768
     s4_states_per_s: float = 4.0
     s4_burst: float = 16.0
@@ -567,7 +578,7 @@ def stats_wanted() -> bool:
     )
 
 
-# S2 boundary kinds (w23 names): c = cut a final extend at its branch point so
+# S2 boundary kinds: c = cut a final extend at its branch point so
 # the prompt end is published and inserted too; m = the newest message's
 # start; h = the end of the system part (shared harness); p = keep the extra
 # states of m, h and S4 out of the per-path state cap (so p needs one of them).
