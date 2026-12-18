@@ -44,6 +44,7 @@ import os
 import queue
 import sys
 import tempfile
+import time
 import types
 import unittest
 from array import array
@@ -651,6 +652,16 @@ def _grid_worker(rank, rendezvous, raw_by_rank, out):
         torch.distributed.destroy_process_group()
 
 
+def _exit_worker(rank, rendezvous, arg_by_rank, out):
+    """Ends this rank process with exit code ``arg_by_rank[rank]`` without
+    reporting anything, as a crash or the OOM killer would; None reports
+    "ok"."""
+    code = arg_by_rank[rank]
+    if code is not None:
+        os._exit(code)
+    out.put((rank, "ok"))
+
+
 def _backends_state_worker(rank, rendezvous, arg_by_rank, out):
     """What importing this module left in a rank process: the type of
     ``BACKENDS`` and whether it was resolved (it must not be)."""
@@ -735,6 +746,15 @@ class _RankPool:
             self.procs.append(proc)
             self.inboxes.append(inbox)
 
+    def dead(self, n) -> list:
+        """(rank, exit code) of each of the first ``n`` rank processes that
+        has ended."""
+        return [
+            (rank, proc.exitcode)
+            for rank, proc in enumerate(self.procs[:n])
+            if not proc.is_alive()
+        ]
+
     def close(self):
         for inbox, proc in zip(self.inboxes, self.procs):
             if proc.is_alive():
@@ -757,12 +777,21 @@ def tearDownModule():
         _POOL = None
 
 
+_CASE_TIMEOUT_S = 120
+
+
 def _run_two_ranks(arg_by_rank, worker=_agree_worker):
     """Run ``worker`` on one process per entry of ``arg_by_rank`` (two for
-    most workers; `_RankPool`) and return ``{rank: result}``. A rank blocked
-    in a collective never reports: the get times out, and the pool is
-    started afresh for the next case."""
+    most workers; `_RankPool`) and return ``{rank: result}``. A rank process
+    that died between cases (killed, or it crashed) is replaced before the
+    case starts. One that dies during the case (a crash in native code, the
+    OOM killer, an import error) fails the case at once with its rank and
+    exit code. A rank blocked in a collective never reports: the case fails
+    after `_CASE_TIMEOUT_S`. Either way the pool is started afresh for the
+    next case."""
     global _POOL
+    if _POOL is not None and _POOL.dead(len(arg_by_rank)):
+        tearDownModule()
     if _POOL is None:
         _POOL = _RankPool()
     pool = _POOL
@@ -771,12 +800,34 @@ def _run_two_ranks(arg_by_rank, worker=_agree_worker):
     pool.cases += 1
     case = pool.cases
     results, done = {}, {}
+    deadline = time.monotonic() + _CASE_TIMEOUT_S
+    last_dead = []
     with tempfile.TemporaryDirectory() as tmp:
         for inbox in pool.inboxes[:n]:
             inbox.put((case, worker, os.path.join(tmp, "rdv"), arg_by_rank))
         try:
             while len(results) < n or len(done) < n:
-                what, got_case, rank, value = pool.out.get(timeout=120)
+                try:
+                    what, got_case, rank, value = pool.out.get(timeout=1)
+                except queue.Empty:
+                    # A rank that reported done may have ended since (a
+                    # worker that raised); only a rank still owing its case
+                    # counts, and only after a second empty poll, so what it
+                    # wrote just before it ended is read first.
+                    dead = [(r, code) for r, code in pool.dead(n) if r not in done]
+                    if dead and dead == last_dead:
+                        raise AssertionError(
+                            f"rank process {dead[0][0]} died with exit code "
+                            f"{dead[0][1]} during case {case} ({worker.__name__})"
+                        )
+                    last_dead = dead
+                    if time.monotonic() > deadline:
+                        raise AssertionError(
+                            f"case {case} ({worker.__name__}): ranks "
+                            f"{sorted(set(range(n)) - set(done))} gave no result "
+                            f"within {_CASE_TIMEOUT_S} s (blocked in a collective?)"
+                        )
+                    continue
                 if got_case != case:
                     continue
                 if what == "result":
@@ -1771,7 +1822,10 @@ class TestParamsAgreement(CustomTestCase):
 
 
 class TestRankPool(CustomTestCase):
-    """The multi-rank harness itself."""
+    """The multi-rank harness itself. Runs after every other multi-rank case
+    (class and method names keep that order under both unittest and
+    pytest), and leaves the pool closed, so its pool restarts cost the file
+    one start."""
 
     def test_a_rank_process_does_not_resolve_the_backends(self):
         """Importing this module in a rank process builds no cache and probes
@@ -1783,6 +1837,21 @@ class TestRankPool(CustomTestCase):
         )
         self.assertIsNotNone(BACKENDS.resolved)
 
+    def test_a_rank_process_that_dies_fails_the_case_at_once(self):
+        """A rank process that died between cases is replaced before the
+        next case. One that ends during a case without reporting (a crash,
+        the OOM killer) fails that case within seconds, naming the rank and
+        its exit code, not after the full case timeout."""
+        self.assertEqual(_run_two_ranks({0: None, 1: None}, _exit_worker), {0: "ok", 1: "ok"})
+        _POOL.procs[1].terminate()
+        _POOL.procs[1].join(timeout=10)
+        self.assertEqual(_run_two_ranks({0: None, 1: None}, _exit_worker), {0: "ok", 1: "ok"})
+        t0 = time.monotonic()
+        with self.assertRaises(AssertionError) as ctx:
+            _run_two_ranks({0: None, 1: 3}, _exit_worker)
+        self.assertLess(time.monotonic() - t0, 30)
+        self.assertIn("rank process 1 died with exit code 3", str(ctx.exception))
+        self.assertIsNone(_POOL)
 
 
 class TestStatePins(CustomTestCase):
