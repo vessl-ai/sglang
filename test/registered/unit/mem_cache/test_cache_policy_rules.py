@@ -2828,6 +2828,81 @@ class TestStatePins(CustomTestCase):
         _assert_parity(self, out)
 
 
+class TestReleaseTail(CustomTestCase):
+    """The prompt-tail class a release stamps feeds only the cache
+    observer's output."""
+
+    # GLM chat tokens on the ids of the test prompts: A ends with an
+    # observation (class 2), C with a user message (class 1).
+    GLM_IDS = {
+        "<|system|>": 1,
+        "<|user|>": 3,
+        "<|assistant|>": 7,
+        "<|observation|>": 101,
+        "<tool_call>": 5,
+    }
+
+    def setUp(self):
+        self.addCleanup(reset_cache_policy_for_test, False)
+        self.addCleanup(reset_cache_observer_for_test, False)
+
+    def _releases(self, backend, observer_on, ids, reads):
+        """S1 (a rule, which runs without the observer) on a real cache, on
+        a rank that does not write the observer's lines; tokenizer.json
+        reads are counted in ``reads``. The attach and two releases (A, C)
+        run inside the caller's log check. Returns the stamped classes."""
+        obs = reset_cache_observer_for_test(observer_on)
+        obs._writer = False
+
+        def read_special_ids():
+            reads.append(1)
+            return dict(ids)
+
+        with patch.object(cache_observer_module, "read_special_ids", read_special_ids):
+            rt = reset_cache_policy_for_test(
+                True, observer_on=observer_on, state_pin=True
+            )
+            cache, allocator, pool = _build(backend)
+            self.assertTrue(rt.attach(cache))
+            self.assertEqual(len(reads), int(observer_on), "reads at startup")
+            _intake(rt, 10.0)
+            stamped = []
+            for prompt in (A, C):
+                req = _finish(cache, allocator, pool, prompt)
+                rt.on_release(req)
+                stamped.append(cache.tree_core.policy_stats_of(req.last_node)[8])
+        return stamped
+
+    def test_the_tail_is_classified_only_for_the_observer(self):
+        """Observer off: a release reads no tokenizer.json, logs no CACHEOBS
+        warning and stamps class 0. Observer on: every rank reads the chat
+        tokens once at startup and never while serving, and stamps the
+        prompt's class."""
+        for backend in BACKENDS:
+            for observer_on in (False, True):
+                with self.subTest(backend=backend, observer=observer_on):
+                    reads = []
+                    with self.assertNoLogs(cache_observer_module.logger, "WARNING"):
+                        stamped = self._releases(
+                            backend, observer_on, self.GLM_IDS, reads
+                        )
+                    self.assertEqual(len(reads), int(observer_on))
+                    self.assertEqual(stamped, [2, 1] if observer_on else [0, 0])
+
+    def test_a_tokenizer_without_the_glm_tokens_warns_once(self):
+        """With the observer on and a tokenizer without the GLM chat tokens,
+        the CACHEOBS warning appears once (at startup), not per release."""
+        for backend in BACKENDS:
+            with self.subTest(backend=backend):
+                reads = []
+                with self.assertLogs(cache_observer_module.logger, "WARNING") as logs:
+                    stamped = self._releases(backend, True, {}, reads)
+                self.assertEqual(len(reads), 1)
+                self.assertEqual(len(logs.records), 1, logs.output)
+                self.assertIn("CACHEOBS prompt tail", logs.output[0])
+                self.assertEqual(stamped, [0, 0])
+
+
 def _selection_scheduler(cache, calls):
     """The batch selections of the PD prefill and PD decode loops on a bare
     scheduler: the real selection methods and `_tick_cache_policy`, the

@@ -32,7 +32,8 @@ Python tree core):
   checkpoint level 3 never inserts it, so the node remembers a few first-page
   hashes to tell a repeat from a new one).
 - release: a finished request stamps ``req.last_node`` after its release
-  insert with the cache clock and its prompt-tail class. That is the end of
+  insert with the cache clock and its prompt-tail class (only with
+  SGLANG_CACHE_OBS=1, whose output alone reads it; else 0). That is the end of
   the inserted span (prompt plus output, cut back to where every component
   stores a state; with the Mamba extra buffer, the last tracked state, often
   inside the output), not the prompt end; with nothing inserted, the node set
@@ -1355,6 +1356,13 @@ class CachePolicyRuntime:
         obs = get_cache_observer()
         # Only the observer's writer drains the export, so only it fills it.
         self.export_evictions = bool(obs.enabled and obs.writer())
+        if self.observer_on:
+            # The prompt-tail class a release stamps feeds only the observer's
+            # output, so releases classify it only with the observer on
+            # (`on_release`). Every rank stamps it, so the ranks' trees stay
+            # the same, and reads the chat tokens for it here, once, instead
+            # of reading tokenizer.json on the serving path.
+            obs.special_ids()
         p = self.params
         _setup_call(
             tree_core.set_policy_params,
@@ -1564,21 +1572,28 @@ class CachePolicyRuntime:
         ``req.last_node``, the end of the inserted span (or, with nothing
         inserted, the node set before), with the clock and the prompt-tail
         class (module docstring, "release"). Output only: the stamp feeds the
-        return gaps and the class counts, no decision."""
+        return gaps and the class counts, no decision. Only the observer's
+        output reads the class, so it is classified only with the observer
+        on (every rank, from the chat tokens `_prepare` read; the writer
+        reuses the observer's own result, ``req.obs_tail``), and is 0
+        (unknown) otherwise."""
         if not self.enabled or not req.finished():
             return
         node = req.last_node
         if not isinstance(node, int):
             return
-        t0 = time.perf_counter_ns()
-        tail = getattr(req, "obs_tail", None)
-        if tail is None:
-            from sglang.srt.mem_cache.cache_observer import get_cache_observer
+        tail = 0
+        if self.observer_on:
+            t0 = time.perf_counter_ns()
+            classes = getattr(req, "obs_tail", None)
+            if classes is None:
+                from sglang.srt.mem_cache.cache_observer import get_cache_observer
 
-            tail = get_cache_observer().classify_tail(req.origin_input_ids)
-        self.ns["tail"] += time.perf_counter_ns() - t0
+                classes = get_cache_observer().classify_tail(req.origin_input_ids)
+            tail = tail_code(classes)
+            self.ns["tail"] += time.perf_counter_ns() - t0
         t0 = time.perf_counter_ns()
-        ok = self._record_release(node, tail_code(tail))
+        ok = self._record_release(node, tail)
         self.ns["release"] += time.perf_counter_ns() - t0
         self.counters["releases"] += 1
         if not ok:

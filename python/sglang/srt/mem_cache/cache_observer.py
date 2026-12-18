@@ -257,7 +257,9 @@ class CacheObserver:
     def prepare(self) -> None:
         """At startup (tree cache construction): resolve this rank's role
         and, on the writing rank, the chat tokens, so that no hook reads
-        tokenizer.json while serving."""
+        tokenizer.json while serving. (With the cache policy on, every rank
+        reads them at the policy's startup, `CachePolicyRuntime._prepare`,
+        for the prompt-tail class each rank stamps.)"""
         if not self.enabled or not self.writer():
             return
         self.role()
