@@ -1071,8 +1071,10 @@ class Envs:
     # A PD decode server, which never runs the rules (no prefill adder, no
     # extend), skips the other checks: it turns every requested rule off with
     # one warning, and the statistics with them unless
-    # SGLANG_CACHE_POLICY_STATS=1. A stats-only run on a cache without a tree
-    # core, or on a tree core without the statistics, stays off.
+    # SGLANG_CACHE_POLICY_STATS=1 with SGLANG_CACHE_OBS=1 (without the
+    # observer they would write nothing there). A stats-only run on a cache
+    # without a tree core, or on a tree core without the statistics, stays
+    # off.
     SGLANG_CACHE_POLICY_STATS = EnvBool(False)
     # Policy parameters: inline JSON, "@/path.json", or a compact
     # key:value,key:value list (cache_policy.py, CachePolicyParams); empty

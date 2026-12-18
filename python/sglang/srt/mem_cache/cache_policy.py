@@ -822,7 +822,8 @@ class CachePolicyRuntime:
         kinds = frozenset(boundary_kinds)
         # The statistics as asked for (SGLANG_CACHE_POLICY_STATS). A rule
         # needs them, so it turns them on too; a PD decode server that turns
-        # the rules off goes back to this (`_rules_off_on_decode`).
+        # the rules off goes back to this, or to off without the cache
+        # observer (`_rules_off_on_decode`).
         self.stats_requested = stats_on
         # DRYRUN and BOUNDARY_TRUNCATE as set, for `_check_inert_switches`
         # (the fields below combine them with other switches).
@@ -1092,20 +1093,31 @@ class CachePolicyRuntime:
         track. It turns every requested rule off with one warning naming them
         and the reason, and the statistics the rules turned on with them; the
         statistics stay on only when SGLANG_CACHE_POLICY_STATS asked for
-        them. Every other role stops at startup where a rule cannot act
-        (`_prepare`). A config that contradicts itself whatever the role
-        (`_check_kind_combinations`) stops decode too, before this. Every
-        decode rank has the same role and the same env, so every rank turns
-        off the same."""
+        them and the cache observer (SGLANG_CACHE_OBS=1), their only output
+        once no rule runs, is on. Requested statistics without the observer
+        go too, and the same warning says so. Every other role stops at
+        startup where a rule cannot act (`_prepare`). A config that
+        contradicts itself whatever the role (`_check_kind_combinations`)
+        stops decode too, before this. Every decode rank has the same role
+        and the same env, so every rank turns off the same."""
         global _STAMP_ON
-        stats = self.stats_requested
+        stats = self.stats_requested and self.observer_on
+        if stats:
+            kept = "stay on (SGLANG_CACHE_POLICY_STATS=1)"
+        elif self.stats_requested:
+            kept = (
+                "off: SGLANG_CACHE_POLICY_STATS=1 writes them only through "
+                "the cache observer (SGLANG_CACHE_OBS=1), which is not set"
+            )
+        else:
+            kept = "off"
         logger.warning(
             "Cache policy: %s off on this PD decode server: it admits no "
             "request through the prefill adder and extends no prompt, so S1 "
             "gets no reuse to pin and S2/S4 nothing to cut or track; "
             "statistics %s",
             self.requested_rules(),
-            "stay on (SGLANG_CACHE_POLICY_STATS=1)" if stats else "off",
+            kept,
         )
         self.state_pin = False
         self.boundary_kinds = frozenset()

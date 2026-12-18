@@ -1690,7 +1690,9 @@ class TestParamsAgreement(CustomTestCase):
         turns every requested rule off with exactly one warning naming them
         and the reason, before every check that depends on the server, and
         turns off the statistics the rules turned on; statistics asked for
-        with SGLANG_CACHE_POLICY_STATS stay on where a stats-only run would.
+        with SGLANG_CACHE_POLICY_STATS stay on where a stats-only run would,
+        but only with the cache observer (SGLANG_CACHE_OBS=1), their only
+        output there; without it they go too, and the same line says so.
 
         Kind p without m, h or S4 and kind c without the cut
         contradict themselves in the env alone, whatever the
@@ -1822,6 +1824,39 @@ class TestParamsAgreement(CustomTestCase):
                             )
                             # S1 is never handed to the core.
                             self.assertEqual(applied, [])
+        # Without the cache observer, the statistics' only output once no rule
+        # runs, the requested statistics go with the rules, and the same one
+        # line says why.
+        for name, rules in rule_sets.items():
+            for kind in stats_only_on:
+                for stats in (True, False):
+                    with self.subTest(
+                        rules=name, cache=kind, stats=stats, observer=False
+                    ):
+                        applied = []
+                        rt = _reset_rt(
+                            stats, role_tokens=ROLES, observer_on=False, **rules
+                        )
+                        with self.assertLogs(logger_name, level="WARNING") as logs:
+                            got = rt.attach(_cache_of(kind, applied), pd_decode=True)
+                        self.assertFalse(got)
+                        self.assertFalse(rt.enabled)
+                        self.assertEqual((rt.stats_on, rt.dryrun_on), (False, False))
+                        self.assertFalse(cache_policy_module._STAMP_ON)
+                        off_lines = [
+                            line
+                            for line in logs.output
+                            if "off on this PD decode server" in line
+                        ]
+                        self.assertEqual(len(off_lines), 1, logs.output)
+                        line = off_lines[0]
+                        self.assertIn("statistics off", line)
+                        self.assertEqual(
+                            "writes them only through the cache observer "
+                            "(SGLANG_CACHE_OBS=1), which is not set" in line,
+                            stats,
+                        )
+                        self.assertEqual(applied, [])
         # A stats-only decode server is unchanged: no warning, on over a tree.
         rt = reset_cache_policy_for_test(True)
         self.assertTrue(rt.attach(_cache_of("tree"), pd_decode=True))
@@ -2279,7 +2314,8 @@ class TestParamsAgreement(CustomTestCase):
             ),
         }
         # (env, on: normal server, on: PD decode, which turns rules off and
-        # keeps the statistics only with SGLANG_CACHE_POLICY_STATS=1).
+        # keeps the statistics only with SGLANG_CACHE_POLICY_STATS=1 and
+        # SGLANG_CACHE_OBS=1).
         works = (
             (
                 {
