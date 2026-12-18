@@ -221,7 +221,37 @@ def _backends():
     return ["python"]
 
 
-BACKENDS = _backends()
+class _Backends:
+    """The tree cores the tree tests run on (`_backends`), found on first
+    use. The rank processes of `_RankPool` import this module to unpickle
+    their workers and never use it, so they skip the cache build and the
+    Rust toolchain probe; the test process resolves it in `setUpModule`, so
+    a missing Rust module under SGLANG_TEST_REQUIRE_RUST_TREE_CORE=1 still
+    fails every test of the file."""
+
+    def __init__(self):
+        self.resolved: Optional[list] = None
+
+    def _get(self) -> list:
+        if self.resolved is None:
+            self.resolved = _backends()
+        return self.resolved
+
+    def __iter__(self):
+        return iter(self._get())
+
+    def __contains__(self, name):
+        return name in self._get()
+
+    def __len__(self):
+        return len(self._get())
+
+
+BACKENDS = _Backends()
+
+
+def setUpModule():
+    BACKENDS._get()
 RUST_MISSING = "Rust tree core module not built: the cross-core parity is unchecked"
 
 
@@ -619,6 +649,12 @@ def _grid_worker(rank, rendezvous, raw_by_rank, out):
             out.put((rank, "mismatch" if "differs across ranks" in str(e) else repr(e)))
     finally:
         torch.distributed.destroy_process_group()
+
+
+def _backends_state_worker(rank, rendezvous, arg_by_rank, out):
+    """What importing this module left in a rank process: the type of
+    ``BACKENDS`` and whether it was resolved (it must not be)."""
+    out.put((rank, (type(BACKENDS).__name__, getattr(BACKENDS, "resolved", "n/a"))))
 
 
 class _CaseOut:
@@ -1732,6 +1768,21 @@ class TestParamsAgreement(CustomTestCase):
         self.assertEqual(
             inspect.getsource(Scheduler.__init__).count("get_cache_policy().attach("), 1
         )
+
+
+class TestRankPool(CustomTestCase):
+    """The multi-rank harness itself."""
+
+    def test_a_rank_process_does_not_resolve_the_backends(self):
+        """Importing this module in a rank process builds no cache and probes
+        no Rust toolchain (`_Backends`); the test process resolved them in
+        setUpModule."""
+        self.assertEqual(
+            _run_two_ranks({0: None, 1: None}, _backends_state_worker),
+            {0: ("_Backends", None), 1: ("_Backends", None)},
+        )
+        self.assertIsNotNone(BACKENDS.resolved)
+
 
 
 class TestStatePins(CustomTestCase):
