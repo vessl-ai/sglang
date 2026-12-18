@@ -410,7 +410,7 @@ class StartupFailure:
     exc: Optional[BaseException] = None
 
     @classmethod
-    def of(cls, code: int, exc: BaseException) -> "StartupFailure":
+    def of(cls, code: int, exc: BaseException) -> StartupFailure:
         return cls(code, f"{type(exc).__name__}: {exc}", exc)
 
 

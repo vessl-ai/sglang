@@ -17,7 +17,6 @@ from array import array
 from types import SimpleNamespace
 from unittest.mock import patch
 
-from sglang.srt.managers.req_types import FINISH_LENGTH
 from sglang.srt.mem_cache.base_prefix_cache import InsertParams, MatchPrefixParams
 from sglang.srt.mem_cache.cache_policy import reset_cache_policy_for_test
 from sglang.srt.mem_cache.radix_cache import RadixKey

@@ -135,7 +135,7 @@ def fnv1a_words(words) -> int:
     return h
 
 
-def clear_boundary_mark(s: "PolicyStats") -> None:
+def clear_boundary_mark(s: PolicyStats) -> None:
     """The node's S2/S4 state left both tiers: the mark said "this node's
     state is an extra state", so it goes with it (a later state landing here,
     such as a fork state, is an ordinary one: written to L3 and under the
@@ -276,14 +276,14 @@ class PolicyCore:
 
     # ---- node hooks (the tree core calls these) ----
 
-    def on_new_node(self, node: "UnifiedTreeNode") -> None:
+    def on_new_node(self, node: UnifiedTreeNode) -> None:
         if not self.enabled:
             return
         parent_depth = node.parent.policy.depth if node.parent is not None else 0
         node.policy.depth = min(parent_depth + len(node.key), _U32_MAX)
 
     def on_split(
-        self, prefix: "UnifiedTreeNode", child: "UnifiedTreeNode", suffix_page
+        self, prefix: UnifiedTreeNode, child: UnifiedTreeNode, suffix_page
     ) -> None:
         """``suffix_page``: a zero-argument callable giving the raw token ids
         of the suffix's first page (only called while enabled)."""
@@ -303,7 +303,7 @@ class PolicyCore:
         dst.end_tail = 0
         dst.end_ts = NAN
 
-    def on_match(self, end: "UnifiedTreeNode") -> None:
+    def on_match(self, end: UnifiedTreeNode) -> None:
         if not self.enabled:
             return
         now = self.now
@@ -314,7 +314,7 @@ class PolicyCore:
 
     def on_evict(
         self,
-        node: "UnifiedTreeNode",
+        node: UnifiedTreeNode,
         component_type: int,
         device_tokens: int,
         host_tokens: int,
@@ -358,7 +358,7 @@ class PolicyCore:
 
     def record_admission(
         self,
-        anchor: Optional["UnifiedTreeNode"],
+        anchor: Optional[UnifiedTreeNode],
         key_len: int,
         page_size: int,
         continuation_hash_: Optional[int] = None,
@@ -399,7 +399,7 @@ class PolicyCore:
             distinct,
         )
 
-    def record_release(self, node: Optional["UnifiedTreeNode"], tail: int) -> bool:
+    def record_release(self, node: Optional[UnifiedTreeNode], tail: int) -> bool:
         if not self.enabled or node is None or node.parent is None:
             return False
         s = node.policy
@@ -409,7 +409,7 @@ class PolicyCore:
         return True
 
     @staticmethod
-    def stats_tuple(node: "UnifiedTreeNode") -> tuple:
+    def stats_tuple(node: UnifiedTreeNode) -> tuple:
         s = node.policy
         return (
             s.depth,
@@ -425,7 +425,7 @@ class PolicyCore:
             s.probe_ts,
         )
 
-    def _sorted_values(self, nodes) -> list[tuple[float, int, "UnifiedTreeNode"]]:
+    def _sorted_values(self, nodes) -> list[tuple[float, int, UnifiedTreeNode]]:
         rows = [(self.value_now(n.policy), n.id, n) for n in nodes]
         rows.sort(key=lambda r: (-r[0], r[1]))
         return rows
@@ -511,7 +511,7 @@ class PolicyCore:
                     s1_words += [s.depth, len(n.key)]
             k1_hot += 1
             path_tokens = 0
-            path: list["UnifiedTreeNode"] = []
+            path: list[UnifiedTreeNode] = []
             cur = n
             while cur is not None and cur.parent is not None and cur.id not in covered:
                 path_tokens += len(cur.key)
@@ -548,10 +548,10 @@ class PolicyCore:
 
     # ---- stage 2 (S1 pins, S2 boundaries) ----
 
-    def state_pinned(self, node: "UnifiedTreeNode") -> bool:
+    def state_pinned(self, node: UnifiedTreeNode) -> bool:
         return self.rules.state_pin and bool(node.policy.pin_flags & PIN_STATE)
 
-    def cap_exempt(self, node: "UnifiedTreeNode") -> bool:
+    def cap_exempt(self, node: UnifiedTreeNode) -> bool:
         """See policy_cap_exempt_ in cache_policy.rs."""
         r, s = self.rules, node.policy
         exempt = (
@@ -562,7 +562,7 @@ class PolicyCore:
             self.counters["cap_exempt_skips"] += 1
         return exempt
 
-    def next_pinned(self, arena, pos: int, usable) -> tuple[Optional["UnifiedTreeNode"], int]:
+    def next_pinned(self, arena, pos: int, usable) -> tuple[Optional[UnifiedTreeNode], int]:
         """The next pinned node, lowest value first, that ``usable`` accepts,
         and the advanced position (counting down)."""
         pos = min(pos, len(self.pinned))
