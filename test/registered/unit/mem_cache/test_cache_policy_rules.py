@@ -1790,10 +1790,16 @@ class TestParamsAgreement(CustomTestCase):
     def test_a_config_that_cannot_be_read_is_held_until_attach(self):
         """One process: `get_cache_policy` does not raise for a
         config it cannot read; it returns an off runtime holding the failure,
-        and `attach` raises it (alone, with no other rank to check)."""
+        and `attach` raises it (alone, with no other rank to check).
+        SGLANG_CACHE_POLICY is read whenever it is set, so a value that
+        cannot be read stops the server also with the statistics off."""
         saved = cache_policy_module._RUNTIME
         self.addCleanup(setattr, cache_policy_module, "_RUNTIME", saved)
         cases = (
+            {"SGLANG_CACHE_POLICY": "@/nonexistent/p.json"},
+            {"SGLANG_CACHE_POLICY": "nope:1"},
+            {"SGLANG_CACHE_POLICY": "x_s:abc"},
+            {"SGLANG_CACHE_POLICY": "{not json"},
             {"SGLANG_CACHE_POLICY_STATS": "1", "SGLANG_CACHE_POLICY": "@/nonexistent/p.json"},
             {"SGLANG_CACHE_POLICY_STATS": "1", "SGLANG_CACHE_POLICY": "nope:1"},
             {"SGLANG_CACHE_POLICY_STATE_PIN": "maybe"},

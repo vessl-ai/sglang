@@ -769,9 +769,10 @@ class CachePolicyRuntime:
         self._l3_skipped_nodes: set = set()
         self._l3_skipped_prune_at = _L3_SKIPPED_PRUNE_MIN
         self.dryrun_on = dryrun_on and stats_on
-        self.params = (
-            load_cache_policy_params(raw_params) if stats_on else CachePolicyParams()
-        )
+        # Read whenever set, also with the statistics off, so a value that
+        # cannot be read always stops the server at startup (STARTUP_CONFIG,
+        # `get_cache_policy`).
+        self.params = load_cache_policy_params(raw_params)
         self.enabled = False
         self.tree_core = None
         self.clock = 0.0
