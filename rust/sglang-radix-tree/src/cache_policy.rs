@@ -15,6 +15,15 @@ use crate::components::{ComponentType, Family};
 use crate::node::{ChildKeyType, NodeId, NodeIdx_};
 use crate::unified_tree_core::UnifiedTreeCore;
 
+/// The cache-policy ABI version, exported to Python as
+/// `mem_cache.CACHE_POLICY_ABI` and mirrored by `CACHE_POLICY_ABI` in the
+/// Python tree core (`unified_tree_core.py`). The startup agreement check
+/// puts it in the decision digest, so ranks that run different builds stop
+/// the server instead of deciding differently. Bump it, here and in the
+/// Python core together, whenever the policy behaviour of either core
+/// changes (statistics, pin walks, eviction order, marks).
+pub const CACHE_POLICY_ABI: u32 = 1;
+
 /// `PolicyStats::class`: nothing known.
 pub const CLASS_UNKNOWN: u8 = 0;
 /// `PolicyStats::class`: two or more distinct continuations were seen here.

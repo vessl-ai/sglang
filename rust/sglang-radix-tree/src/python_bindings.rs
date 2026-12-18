@@ -4566,6 +4566,7 @@ fn register_mem_cache_module(m: &Bound<'_, PyModule>) -> PyResult<()> {
     m.add_class::<HostEvictionResultBinding>()?;
     m.add_class::<RustUnifiedTreeCoreBinding>()?;
     m.add_class::<RustBigramUnifiedTreeCoreBinding>()?;
+    m.add("CACHE_POLICY_ABI", crate::cache_policy::CACHE_POLICY_ABI)?;
     Ok(())
 }
 

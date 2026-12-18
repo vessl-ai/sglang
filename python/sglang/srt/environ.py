@@ -1057,6 +1057,8 @@ class Envs:
     # (these two on every server, PD decode included), a cache without a tree
     # core, --disable-radix-cache, S2/S4 without chunked prefill, S1 with
     # --enable-session-radix-cache, S1 or S2/S4 on a tree without Mamba state.
+    # With the policy on, ranks must also run the same tree core (Python or
+    # Rust) with the same cache-policy ABI version.
     # A PD decode server, which never runs the rules (no prefill adder, no
     # extend), skips the other checks: it turns every requested rule off with
     # one warning, and the statistics with them unless

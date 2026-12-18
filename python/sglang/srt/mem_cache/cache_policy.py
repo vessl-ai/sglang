@@ -442,7 +442,10 @@ def agree_across_ranks(
             "SGLANG_MAMBA_KEEP_FORK_STATES and SGLANG_HICACHE_GUARD_LOADED_SPAN "
             "unset); every rank must read the same SGLANG_CACHE_POLICY*, "
             "SGLANG_MAMBA_KEEP_FORK_STATES and SGLANG_HICACHE_GUARD_LOADED_SPAN "
-            "env, files and tokenizer, and load the same TreeCore module"
+            "env, files and tokenizer, and, with the policy on, run the same "
+            "tree core (Python or Rust, see the 'Using the Python TreeCore' "
+            "log line) with the same cache-policy ABI version "
+            "(CACHE_POLICY_ABI)"
         )
     return True
 
@@ -512,6 +515,21 @@ def tree_core_policy_methods(tree_core) -> frozenset:
     return frozenset(
         name for name in POLICY_METHODS if callable(getattr(tree_core, name, None))
     )
+
+
+def tree_core_identity(tree_core) -> Optional[dict[str, Any]]:
+    """Which tree core ``tree_core`` is: its class (the Python core, the
+    Rust adapter, or another) and the cache-policy ABI version it reports
+    (`UnifiedTreeCoreInterface.policy_abi`: the Python core's constant, or
+    the one the loaded Rust module exports; None for a core that reports
+    none). Part of the decision digest; None before `_prepare` sets it."""
+    if tree_core is None:
+        return None
+    report = getattr(tree_core, "policy_abi", None)
+    return {
+        "backend": type(tree_core).__name__,
+        "policy_abi": report() if callable(report) else None,
+    }
 
 
 # ---- prompt tail class (stored in the node a release stamps, u8) ----
@@ -762,10 +780,16 @@ class CachePolicyRuntime:
 
     def decision_config(self) -> dict[str, Any]:
         """Everything a rank-replicated decision depends on besides the tree
-        and the request stream: the parameters, the rule switches and the
-        cache switches outside the policy (`env_decision_switches`)."""
+        and the request stream: the parameters, the rule switches, the cache
+        switches outside the policy (`env_decision_switches`) and, once
+        `_prepare` holds it, which tree core runs and its cache-policy ABI
+        version (`tree_core_identity`): each node picks its tree core on its
+        own (the Rust core falls back to the Python one when its module or
+        toolchain is missing), and two cores, or two builds of one, may
+        decide differently."""
         return {
             "params": dataclasses.asdict(self.params),
+            "tree_core": tree_core_identity(self.tree_core),
             "rules": {
                 "state_pin": self.state_pin,
                 "boundary_kinds": sorted(self.boundary_kinds),

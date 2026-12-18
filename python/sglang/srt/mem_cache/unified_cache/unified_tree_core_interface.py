@@ -938,6 +938,12 @@ class UnifiedTreeCoreInterface(ABC):
             if getattr(cls, name, None) is not getattr(UnifiedTreeCoreInterface, name)
         )
 
+    def policy_abi(self) -> Optional[int]:
+        """This core's cache-policy ABI version (``CACHE_POLICY_ABI``), which
+        the startup agreement check puts in the decision digest; None for a
+        core that has none."""
+        return None
+
     def set_policy_params(
         self,
         enabled: bool,

@@ -1385,6 +1385,11 @@ class RustUnifiedTreeCore(UnifiedTreeCoreInterface):
             name for name in super().policy_methods() if hasattr(self._binding, name)
         )
 
+    def policy_abi(self) -> Optional[int]:
+        """The ABI version the loaded module exports (None for a module
+        built before it did)."""
+        return getattr(bindings, "CACHE_POLICY_ABI", None)
+
     def set_policy_params(
         self,
         enabled: bool,

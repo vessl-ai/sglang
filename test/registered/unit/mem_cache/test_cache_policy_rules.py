@@ -652,6 +652,38 @@ def _grid_worker(rank, rendezvous, raw_by_rank, out):
         torch.distributed.destroy_process_group()
 
 
+def _core_identity_worker(rank, rendezvous, arg_by_rank, out):
+    """`attach` with S1 on a rank whose tree core is of a class named
+    ``backend`` (every policy method) and reports cache-policy ABI version
+    ``abi``: (outcome, whether a mismatch error names the tree core)."""
+    torch.distributed.init_process_group(
+        "gloo",
+        init_method=f"file://{rendezvous}",
+        rank=rank,
+        world_size=2,
+        timeout=timedelta(seconds=60),
+    )
+    try:
+        backend, abi = arg_by_rank[rank]
+        methods = {name: (lambda self, *args: None) for name in POLICY_METHODS}
+        methods["policy_abi"] = lambda self: abi
+        core = type(backend, (), methods)()
+        rt = reset_cache_policy_for_test(True, state_pin=True)
+        tree_cache = _fake_tree_cache(core)
+        try:
+            outcome = "on" if rt.attach(tree_cache, torch.distributed.group.WORLD) else "off"
+            names_core = None
+        except RuntimeError as e:
+            msg = str(e)
+            outcome = "mismatch" if "differs across ranks" in msg else repr(e)
+            names_core = "run the same tree core (Python or Rust" in msg and (
+                "cache-policy ABI version" in msg
+            )
+        out.put((rank, (outcome, names_core)))
+    finally:
+        torch.distributed.destroy_process_group()
+
+
 def _exit_worker(rank, rendezvous, arg_by_rank, out):
     """Ends this rank process with exit code ``arg_by_rank[rank]`` without
     reporting anything, as a crash or the OOM killer would; None reports
@@ -1778,6 +1810,55 @@ class TestParamsAgreement(CustomTestCase):
             rt = get_cache_policy()
             self.assertIsNone(rt.startup_failure)
             self.assertFalse(rt.attach(_fake_tree_cache(_fake_core(()))))
+
+    def test_ranks_on_different_tree_cores_stop_every_rank(self):
+        """With the policy on, the decision digest names the tree core and
+        its cache-policy ABI version: each node picks its core on its own
+        (the Rust core falls back to the Python one when its module or
+        toolchain is missing), and two cores, or two builds of one core, may
+        decide differently, so ranks that differ in either stop the server
+        with an error that names what differs."""
+        self.assertEqual(
+            _run_two_ranks({0: ("CoreA", 1), 1: ("CoreA", 1)}, _core_identity_worker),
+            {0: ("on", None), 1: ("on", None)},
+        )
+        for name, other in (("backend", ("CoreB", 1)), ("abi", ("CoreA", 2))):
+            with self.subTest(differs=name):
+                self.assertEqual(
+                    _run_two_ranks({0: ("CoreA", 1), 1: other}, _core_identity_worker),
+                    {0: ("mismatch", True), 1: ("mismatch", True)},
+                )
+
+    def test_the_digest_names_the_real_tree_cores(self):
+        """Each real core reports `CACHE_POLICY_ABI` (the Rust module exports
+        the same value as the Python core's constant), the digest of a
+        running policy holds the core's class and that version, and the two
+        cores give different digests for the same env."""
+        from sglang.srt.mem_cache.unified_cache import unified_tree_core
+
+        self.addCleanup(reset_cache_policy_for_test, False)
+        digests, abis = {}, {}
+        for backend in BACKENDS:
+            with self.subTest(backend=backend):
+                rt = _rt()
+                cache, _, _ = _build(backend)
+                self.assertTrue(rt.attach(cache))
+                identity = rt.decision_config()["tree_core"]
+                self.assertEqual(identity["backend"], type(cache.tree_core).__name__)
+                abis[backend] = identity["policy_abi"]
+                self.assertEqual(abis[backend], unified_tree_core.CACHE_POLICY_ABI)
+                digests[backend] = rt.decision_digest()
+                # Another ABI version on the same core is another digest.
+                with patch.object(
+                    type(cache.tree_core), "policy_abi", lambda self: 10**6
+                ):
+                    self.assertNotEqual(rt.decision_digest(), digests[backend])
+        if "rust" not in BACKENDS:
+            self.skipTest(RUST_MISSING)
+        from sglang.srt.mem_cache.rust_tree_core.extension import bindings
+
+        self.assertEqual(bindings.CACHE_POLICY_ABI, unified_tree_core.CACHE_POLICY_ABI)
+        self.assertNotEqual(digests["python"], digests["rust"])
 
     def test_the_scheduler_checks_its_tp_and_pp_groups(self):
         """The scheduler hands `attach` its TP and PP CPU

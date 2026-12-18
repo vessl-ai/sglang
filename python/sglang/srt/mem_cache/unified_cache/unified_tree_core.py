@@ -116,6 +116,13 @@ logger = logging.getLogger(__name__)
 # the TP consistency check can still all_reduce [digest, -digest] in int64.
 _RECLAIM_DIGEST_MASK = (1 << 42) - 1
 
+# The cache-policy ABI version of this core, mirroring CACHE_POLICY_ABI in
+# the Rust core (rust/sglang-radix-tree/src/cache_policy.rs). The startup
+# agreement check puts it in the decision digest. Bump both together
+# whenever the policy behaviour of either core changes (statistics, pin
+# walks, eviction order, marks).
+CACHE_POLICY_ABI = 1
+
 
 class StorageBackupSpec(NamedTuple):
     """A node's device->storage backup spec, gathered tree-side."""
@@ -3811,6 +3818,9 @@ class UnifiedTreeCore(UnifiedTreeCoreInterface):
         return self.protected_size()
 
     # ==== Placement-policy statistics (INF-1099 stage 1) ====
+
+    def policy_abi(self) -> Optional[int]:
+        return CACHE_POLICY_ABI
 
     def set_policy_params(
         self,
