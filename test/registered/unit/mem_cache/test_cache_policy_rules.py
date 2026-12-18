@@ -1869,6 +1869,51 @@ class TestParamsAgreement(CustomTestCase):
         self.assertEqual(bindings.CACHE_POLICY_ABI, unified_tree_core.CACHE_POLICY_ABI)
         self.assertNotEqual(digests["python"], digests["rust"])
 
+    def test_a_recover_joiner_with_a_rule_stops_and_otherwise_logs_its_digest(self):
+        """An elastic-EP recover joiner takes part in no startup check (its
+        peers are already serving), so nothing can compare its config with
+        theirs: with a rule on it stops with a config error that says to
+        restart the whole server; otherwise it logs its digest once. A PD
+        decode joiner turns the rules off as every decode server does."""
+        self.addCleanup(reset_cache_policy_for_test, False)
+        logger_name = cache_policy_module.logger.name
+        for name, rules in {
+            "S1": {"state_pin": True},
+            "m": {"boundary_kinds": frozenset("m")},
+            "S4": {"mid_states": True},
+        }.items():
+            with self.subTest(rules=name):
+                rt = _reset_rt(True, role_tokens=ROLES, **rules)
+                with self.assertRaises(RuntimeError) as ctx:
+                    rt.attach(_cache_of("tree"), None, recover_joiner=True)
+                msg = str(ctx.exception)
+                self.assertIn("could not read its SGLANG_CACHE_POLICY", msg)
+                self.assertIn("elastic-EP recover joiner", msg)
+                self.assertIn("restart the whole server", msg)
+                self.assertFalse(rt.enabled)
+                # The same rules start on a rank that is not a joiner.
+                rt = _reset_rt(True, role_tokens=ROLES, **rules)
+                self.assertTrue(rt.attach(_cache_of("tree"), None))
+                # A PD decode joiner turns them off and logs its digest.
+                rt = _reset_rt(True, role_tokens=ROLES, **rules)
+                with self.assertLogs(logger_name, level="WARNING") as logs:
+                    self.assertTrue(
+                        rt.attach(
+                            _cache_of("tree"), None, pd_decode=True, recover_joiner=True
+                        )
+                    )
+                self.assertIn("recover joiner skips the startup", "\n".join(logs.output))
+        for name, stats in (("stats only", True), ("nothing", False)):
+            with self.subTest(rules=name):
+                rt = reset_cache_policy_for_test(stats)
+                with self.assertLogs(logger_name, level="WARNING") as logs:
+                    on = rt.attach(_cache_of("tree"), None, recover_joiner=True)
+                self.assertEqual(on, stats)
+                digest = rt.decision_digest() if stats else off_digest()
+                joined = "\n".join(logs.output)
+                self.assertIn("recover joiner skips the startup agreement check", joined)
+                self.assertIn(f"decision digest is {digest[:16]}", joined)
+
     def test_a_switch_that_does_nothing_alone_stops_every_role(self):
         """A switch whose only reader is off stops the server at startup on
         every role, PD decode included, also when the policy is otherwise
@@ -1970,7 +2015,8 @@ class TestParamsAgreement(CustomTestCase):
             r"\s*get_cache_policy\(\)\.attach\(\s*self\.tree_cache,\s*"
             r"self\.cache_policy_agreement_groups\(\),\s*"
             r'pd_decode=get_disagg\(\)\.disaggregation_mode == "decode",\s*'
-            r"chunked_prefill=self\.chunked_prefill_size is not None,\s*\)",
+            r"chunked_prefill=self\.chunked_prefill_size is not None,\s*"
+            r"recover_joiner=is_ep_recover_joiner\(\),\s*\)",
         )
         self.assertEqual(
             inspect.getsource(Scheduler.__init__).count("get_cache_policy().attach("), 1

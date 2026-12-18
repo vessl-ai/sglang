@@ -544,6 +544,14 @@ def guard_loaded_span(req: Req, loaded_tokens: int, loaded_start: int) -> None:
         req.storage_prefetch_guarded_end = loaded_end
 
 
+def is_ep_recover_joiner() -> bool:
+    """Whether this rank is an elastic-EP recover joiner: it rejoins a server
+    whose other ranks are already serving (a scale joiner starts with its own
+    launch cohort instead)."""
+    moe = get_exec().moe
+    return bool(moe.is_ep_joiner and not moe.is_ep_scale_joiner)
+
+
 class Scheduler(
     SchedulerDisaggregationDecodeMixin,
     SchedulerDisaggregationPrefillMixin,
@@ -771,6 +779,7 @@ class Scheduler(
             self.cache_policy_agreement_groups(),
             pd_decode=get_disagg().disaggregation_mode == "decode",
             chunked_prefill=self.chunked_prefill_size is not None,
+            recover_joiner=is_ep_recover_joiner(),
         )
         self.maybe_init_dynamic_chunk_sizer()
 
@@ -4668,10 +4677,10 @@ class Scheduler(
         (no check) for an elastic-EP recover
         joiner: it rejoins TP and PP groups whose other ranks are already
         serving and take part in no startup collective, so a collective here
-        would block or pair with theirs. A scale joiner's TP and PP groups
-        are its own launch cohort, which runs this startup with it."""
-        moe = get_exec().moe
-        if moe.is_ep_joiner and not moe.is_ep_scale_joiner:
+        would block or pair with theirs; `attach` stops such a joiner when a
+        rule is requested instead. A scale joiner's TP and PP groups are its
+        own launch cohort, which runs this startup with it."""
+        if is_ep_recover_joiner():
             return None
         groups = [getattr(self, "tp_cpu_group", None)]
         pp_group = getattr(self, "pp_group", None)

@@ -324,9 +324,9 @@ _STARTUP_REASONS = {
         "BOUNDARY_TRUNCATE=0 without c, m, h or S4), runs a cache or server "
         "option on which a requested rule cannot act (no tree core, "
         "--disable-radix-cache, S2/S4 without chunked prefill, S1 with "
-        "--enable-session-radix-cache); every rank "
-        "must read the same, readable config, and a requested rule must be "
-        "able to act"
+        "--enable-session-radix-cache), or is an elastic-EP recover joiner "
+        "with a rule requested; every rank must read the same, readable "
+        "config, and a requested rule must be able to act"
     ),
     STARTUP_TREE_CORE: (
         "a rank's tree core lacks methods the requested cache-policy rules "
@@ -871,6 +871,7 @@ class CachePolicyRuntime:
         *,
         pd_decode: bool = False,
         chunked_prefill: bool = True,
+        recover_joiner: bool = False,
     ) -> bool:
         """Turn the statistics and the requested rules on in ``tree_cache``'s
         tree core. ``cpu_groups``: the CPU group, or the groups, whose ranks
@@ -882,7 +883,11 @@ class CachePolicyRuntime:
         each other (`_check_kind_combinations`). ``chunked_prefill``: whether
         chunked prefill is on (S2/S4 need it). The scheduler passes both once
         they are set up; the defaults are a normal server with chunked
-        prefill (tests).
+        prefill (tests). ``recover_joiner``: this rank is an elastic-EP
+        recover joiner, whose peers are already serving and take part in no
+        startup collective (the scheduler passes no groups): it cannot be
+        checked against them, so a requested rule stops it (`_prepare`), and
+        otherwise it logs its digest once for an operator to compare.
 
         Every rank takes part in the check, also one where the policy stays
         off (it offers `off_digest`: ``OFF_DIGEST`` unless a switch of
@@ -901,7 +906,9 @@ class CachePolicyRuntime:
         on = False
         if self.startup_failure is None:
             try:
-                on = self._prepare(tree_cache, pd_decode, chunked_prefill)
+                on = self._prepare(
+                    tree_cache, pd_decode, chunked_prefill, recover_joiner
+                )
             except _StartupFailed as e:
                 self.startup_failure = e.failure
             except Exception as e:
@@ -914,6 +921,15 @@ class CachePolicyRuntime:
                 # The switches outside the policy are env values too.
                 self.startup_failure = StartupFailure.of(STARTUP_CONFIG, e)
         failure = self.startup_failure
+        if failure is None and recover_joiner:
+            logger.warning(
+                "Cache policy: this elastic-EP recover joiner skips the startup "
+                "agreement check (its peers are already serving); its decision "
+                "digest is %s (policy %s). Compare it with the digest the other "
+                "ranks logged at startup; a rank with the policy off logs none",
+                digest[:16],
+                "on" if on else "off",
+            )
         if failure is not None:
             logger.error(
                 "Cache policy cannot start on this rank (%s); the startup "
@@ -1083,7 +1099,13 @@ class CachePolicyRuntime:
                 )
             )
 
-    def _prepare(self, tree_cache, pd_decode: bool, chunked_prefill: bool) -> bool:
+    def _prepare(
+        self,
+        tree_cache,
+        pd_decode: bool,
+        chunked_prefill: bool,
+        recover_joiner: bool = False,
+    ) -> bool:
         """The rank-local part of `attach`: whether the policy can be on here,
         with the tree core's statistics and rules on and the S2/S4 inputs
         resolved.
@@ -1095,13 +1117,16 @@ class CachePolicyRuntime:
         (`_check_kind_combinations`); each stops every rank at startup on
         every role. Then a PD decode server (``pd_decode``), which never runs
         the code the rules need: it turns every requested rule off with one
-        warning (`_rules_off_on_decode`), the only downgrade. Then whether the
-        requested rules can act on this server. A rule the operator asked for
-        either works or stops every rank at startup (`_StartupFailed`,
-        STARTUP_CONFIG; every input here is rank-identical): a cache without a
-        tree core, a disabled radix cache (nothing is inserted), S2/S4 without
-        chunked prefill (nothing is cut), and below, S1 with the session radix
-        cache and S1 or S2/S4 on a tree without Mamba state.
+        warning (`_rules_off_on_decode`), the only downgrade. Then an
+        elastic-EP recover joiner (``recover_joiner``) with a rule still on
+        stops: nothing can compare its config with its serving peers. Then
+        whether the requested rules can act on this server. A rule the
+        operator asked for either works or stops every rank at startup
+        (`_StartupFailed`, STARTUP_CONFIG; every input here is
+        rank-identical): a cache without a tree core, a disabled radix cache
+        (nothing is inserted), S2/S4 without chunked prefill (nothing is cut),
+        and below, S1 with the session radix cache and S1 or S2/S4 on a tree
+        without Mamba state.
 
         Then the capability check: every tree-core method the switches still
         on call while serving (`required_core_methods`) must be there, before
@@ -1118,6 +1143,18 @@ class CachePolicyRuntime:
             self._rules_off_on_decode()
             if not self.stats_on:
                 return False
+        if recover_joiner and self.rules_requested:
+            raise _StartupFailed(
+                StartupFailure(
+                    STARTUP_CONFIG,
+                    f"{self.requested_rules()} requested on an elastic-EP "
+                    "recover joiner: its peers are already serving, so its "
+                    "config cannot be checked against theirs, and a rule that "
+                    "decides differently on one rank makes the trees diverge; "
+                    "restart the whole server to recover this rank with the "
+                    "rules on",
+                )
+            )
         tree_core = (
             getattr(tree_cache, "tree_core", None) if tree_cache is not None else None
         )
