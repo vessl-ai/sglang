@@ -233,9 +233,17 @@ def load_cache_policy_params(raw: Optional[str]) -> CachePolicyParams:
     ``{...}`` = inline JSON, else a compact ``key:value,key:value`` list (the
     only form a launcher whose env values allow just ``[A-Za-z0-9._,:-]``
     can pass). Unknown keys are an error."""
+    return CachePolicyParams(**read_cache_policy_keys(raw))
+
+
+def read_cache_policy_keys(raw: Optional[str]) -> dict[str, Any]:
+    """The keys SGLANG_CACHE_POLICY sets, with their values as given (the
+    forms of `load_cache_policy_params`; `CachePolicyParams` checks the
+    values); empty sets none. Raises for a value that cannot be read and
+    for an unknown key."""
     raw = (raw or "").strip()
     if not raw:
-        return CachePolicyParams()
+        return {}
     if raw.startswith("@"):
         with open(raw[1:]) as f:
             raw = f.read()
@@ -256,7 +264,41 @@ def load_cache_policy_params(raw: Optional[str]) -> CachePolicyParams:
     unknown = sorted(set(data) - known)
     if unknown:
         raise ValueError(f"unknown SGLANG_CACHE_POLICY keys: {unknown}")
-    return CachePolicyParams(**data)
+    return data
+
+
+# What reads each SGLANG_CACHE_POLICY key while serving, for
+# `CachePolicyRuntime._check_inert_switches`: "stats" the statistics (on with
+# SGLANG_CACHE_POLICY_STATS=1 or any rule; `_prepare`, `summary_blocks`),
+# "dryrun" SGLANG_CACHE_POLICY_DRYRUN=1 (`summary_blocks`), "state_pin" S1
+# (`_apply_rules`, `tick`, the tree core's pin and path-cap code), "mid_states"
+# S4 (`_boundaries_of`, `_s4_budget_left`). Boundary kinds c, m, h and p read
+# no key. Every `CachePolicyParams` field is listed.
+PARAM_READERS: dict[str, tuple[str, ...]] = {
+    "half_life_s": ("stats",),
+    "gap_alpha": ("stats",),
+    "snapshot_top_k": ("stats",),
+    "evicted_cap": ("stats",),
+    "y_on": ("state_pin", "dryrun"),
+    "f_on": ("state_pin", "dryrun"),
+    "state_pin_slots": ("state_pin", "dryrun"),
+    "kv_pin_tokens_device": ("dryrun",),
+    "kv_pin_tokens_host": ("dryrun",),
+    "s2_min_fanout": ("dryrun",),
+    "x_s": ("state_pin",),
+    "y_off": ("state_pin",),
+    "f_off": ("state_pin",),
+    "pin_period_s": ("state_pin",),
+    "pin_cost_bonus": ("state_pin",),
+    "s4_interval": ("mid_states",),
+    "s4_states_per_s": ("mid_states",),
+    "s4_burst": ("mid_states",),
+}
+_READER_SWITCHES = {
+    "state_pin": "SGLANG_CACHE_POLICY_STATE_PIN=1 (S1)",
+    "dryrun": "SGLANG_CACHE_POLICY_DRYRUN=1",
+    "mid_states": "SGLANG_CACHE_POLICY_MID_STATES=1 (S4)",
+}
 
 
 # The digest a rank offers when the policy stays off on it and no switch of
@@ -321,7 +363,9 @@ _STARTUP_REASONS = {
         "SGLANG_CACHE_POLICY_BOUNDARY_TRUNCATE=0), sets a switch that does "
         "nothing without another (EXTRA_STATES_L3 without m, h or S4; "
         "ROLE_TOKENS without m or h; DRYRUN without the statistics; "
-        "BOUNDARY_TRUNCATE=0 without c, m, h or S4), runs a cache or server "
+        "BOUNDARY_TRUNCATE=0 without c, m, h or S4; SGLANG_CACHE_POLICY "
+        "without the statistics, or with a key that only S1, S4 or the dry "
+        "run reads while that switch is unset), runs a cache or server "
         "option on which a requested rule cannot act (no tree core, "
         "--disable-radix-cache, S2/S4 without chunked prefill, S1 with "
         "--enable-session-radix-cache, S1 with HiCache buffer mode or the "
@@ -771,8 +815,12 @@ class CachePolicyRuntime:
         self.dryrun_on = dryrun_on and stats_on
         # Read whenever set, also with the statistics off, so a value that
         # cannot be read always stops the server at startup (STARTUP_CONFIG,
-        # `get_cache_policy`).
-        self.params = load_cache_policy_params(raw_params)
+        # `get_cache_policy`). Whether it is set and the keys it sets are
+        # kept for `_check_inert_switches`.
+        self.params_set = bool((raw_params or "").strip())
+        given = read_cache_policy_keys(raw_params)
+        self.params = CachePolicyParams(**given)
+        self.params_keys = frozenset(given)
         self.enabled = False
         self.tree_core = None
         self.clock = 0.0
@@ -1032,10 +1080,12 @@ class CachePolicyRuntime:
     def _check_inert_switches(self) -> None:
         """Switches that only modify another switch stop the server
         (`_StartupFailed`, STARTUP_CONFIG) when that other switch is unset,
-        on every role, PD decode included, and also when the policy is off:
-        such a switch does nothing, and an operator who set it expects it
-        to. From the switches as set, before anything else in `_prepare`;
-        nothing here applies while these switches are unset."""
+        and so do SGLANG_CACHE_POLICY keys that only an unset switch reads
+        (`_inert_params`), on every role, PD decode included, and also when
+        the policy is off: such a switch does nothing, and an operator who
+        set it expects it to. From the switches as set, before anything
+        else in `_prepare`; nothing here applies while these switches are
+        unset."""
         kinds = self.boundary_kinds
         extra = bool(kinds & {"m", "h"}) or self.mid_states
         inert = []
@@ -1063,6 +1113,7 @@ class CachePolicyRuntime:
                 "boundary kinds c, m and h and SGLANG_CACHE_POLICY_MID_STATES "
                 "(S4) cut extends, and none of them is requested"
             )
+        inert.extend(self._inert_params())
         if inert:
             raise _StartupFailed(
                 StartupFailure(
@@ -1071,6 +1122,40 @@ class CachePolicyRuntime:
                     + "; request what the switch acts on or unset the switch",
                 )
             )
+
+    def _inert_params(self) -> list[str]:
+        """What `_check_inert_switches` reports for SGLANG_CACHE_POLICY: set
+        while the statistics are off (nothing reads any key), or setting a
+        key that only a switch which is not set reads (`PARAM_READERS`).
+        A key set to its default value counts as set."""
+        if not self.params_set:
+            return []
+        if not self.stats_on:
+            return [
+                "SGLANG_CACHE_POLICY sets the parameters of the statistics "
+                "and the rules, which are off (neither "
+                "SGLANG_CACHE_POLICY_STATS=1 nor a rule is set)"
+            ]
+        on = {
+            "stats": True,
+            "dryrun": self.dryrun_on,
+            "state_pin": self.state_pin,
+            "mid_states": self.mid_states,
+        }
+        unread: dict[tuple[str, ...], list[str]] = {}
+        for key in sorted(self.params_keys):
+            readers = PARAM_READERS[key]
+            if not any(on[r] for r in readers):
+                unread.setdefault(readers, []).append(key)
+        out = []
+        for readers, keys in unread.items():
+            needs = " or ".join(_READER_SWITCHES[r] for r in readers)
+            unset = "which is not set" if len(readers) == 1 else "neither of which is set"
+            out.append(
+                f"SGLANG_CACHE_POLICY sets {', '.join(keys)}, read only with "
+                f"{needs}, {unset}"
+            )
+        return out
 
     def _check_kind_combinations(self) -> None:
         """Boundary kinds that cannot act with the rest of the switches stop

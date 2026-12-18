@@ -75,6 +75,7 @@ from sglang.srt.mem_cache.cache_policy import (
     CORE_METHODS_DRYRUN,
     CORE_METHODS_STATS,
     OFF_DIGEST,
+    PARAM_READERS,
     CachePolicyParams,
     S2Cut,
     agree_across_ranks,
@@ -361,8 +362,13 @@ def _reset_rt(stats, *args, role_tokens=None, **rules):
 
 
 def _rt(state_pin=True, **params):
+    """A runtime with S1 and its thresholds. Without S1 only the keys the
+    statistics read are passed: a key that only S1 reads stops the server
+    at startup (`CachePolicyRuntime._check_inert_switches`)."""
     base = {"half_life_s": 600.0, "y_on": 2.0, "y_off": 1.0, "x_s": 900.0}
     base.update(params)
+    if not state_pin:
+        base = {k: v for k, v in base.items() if "stats" in PARAM_READERS[k]}
     return reset_cache_policy_for_test(
         True, raw_params=json.dumps(base), state_pin=state_pin
     )
@@ -520,7 +526,7 @@ def _startup_worker(rank, rendezvous, arg_by_rank, out):
         env, raises = arg_by_rank[rank]
         tmp = os.path.dirname(rendezvous)
         with open(os.path.join(tmp, f"params-{rank}.json"), "w") as f:
-            f.write('{"y_on": 3}')
+            f.write('{"half_life_s": 300}')
         os.rename(os.path.join(tmp, f"params-{rank}.json"), os.path.join(tmp, "params.json"))
         _policy_env({k: v.format(dir=tmp) for k, v in env.items()})
         cache_policy_module._RUNTIME = None
@@ -1104,17 +1110,18 @@ class TestParamsAgreement(CustomTestCase):
         different configs, each TP group agrees inside, so a check over the
         TP group alone passed. Checked over the TP and the PP groups, every
         rank of the grid stops."""
+        a, b = "gap_alpha:0.3", "gap_alpha:0.4"
         self.assertEqual(
-            _run_two_ranks(["y_on:3", "y_on:3", "y_on:4", "y_on:4"], _grid_worker),
+            _run_two_ranks([a, a, b, b], _grid_worker),
             {0: "mismatch", 1: "mismatch", 2: "mismatch", 3: "mismatch"},
         )
         # One rank off the others: every rank stops, not only its groups.
         self.assertEqual(
-            _run_two_ranks(["y_on:3", "y_on:3", "y_on:3", "y_on:4"], _grid_worker),
+            _run_two_ranks([a, a, a, b], _grid_worker),
             {0: "mismatch", 1: "mismatch", 2: "mismatch", 3: "mismatch"},
         )
         self.assertEqual(
-            _run_two_ranks(["y_on:3"] * 4, _grid_worker),
+            _run_two_ranks([a] * 4, _grid_worker),
             {0: "on", 1: "on", 2: "on", 3: "on"},
         )
 
@@ -1950,23 +1957,47 @@ class TestParamsAgreement(CustomTestCase):
         every role, PD decode included, also when the policy is otherwise
         off: EXTRA_STATES_L3 without m, h or S4, ROLE_TOKENS without m or h,
         DRYRUN without the statistics, BOUNDARY_TRUNCATE=0 without c, m, h
-        or S4. With what it modifies set, it starts; with these switches
-        unset nothing changes."""
+        or S4, SGLANG_CACHE_POLICY without the statistics or with a key that
+        only an unset S1, S4 or dry run reads. With what it modifies set, it
+        starts; with these switches unset nothing changes."""
         self.addCleanup(reset_cache_policy_for_test, False)
+        stats = {"SGLANG_CACHE_POLICY_STATS": "1"}
+        # Keyed by the start of the error's detail.
         inert = {
-            "EXTRA_STATES_L3": (
+            "SGLANG_CACHE_POLICY_EXTRA_STATES_L3": (
                 {"SGLANG_CACHE_POLICY_EXTRA_STATES_L3": "1"},
                 {"SGLANG_CACHE_POLICY_EXTRA_STATES_L3": "1", "SGLANG_CACHE_POLICY_BOUNDARY_STATES": "c"},
                 {"SGLANG_CACHE_POLICY_EXTRA_STATES_L3": "1", "SGLANG_CACHE_POLICY_STATE_PIN": "1"},
             ),
-            "ROLE_TOKENS": (
+            "SGLANG_CACHE_POLICY_ROLE_TOKENS": (
                 {"SGLANG_CACHE_POLICY_ROLE_TOKENS": "7,8"},
                 {"SGLANG_CACHE_POLICY_ROLE_TOKENS": "7,8", "SGLANG_CACHE_POLICY_MID_STATES": "1"},
             ),
-            "DRYRUN": ({"SGLANG_CACHE_POLICY_DRYRUN": "1"},),
-            "BOUNDARY_TRUNCATE": (
+            "SGLANG_CACHE_POLICY_DRYRUN": ({"SGLANG_CACHE_POLICY_DRYRUN": "1"},),
+            "SGLANG_CACHE_POLICY_BOUNDARY_TRUNCATE": (
                 {"SGLANG_CACHE_POLICY_BOUNDARY_TRUNCATE": "0"},
                 {"SGLANG_CACHE_POLICY_BOUNDARY_TRUNCATE": "0", "SGLANG_CACHE_POLICY_STATE_PIN": "1"},
+            ),
+            # Set with the statistics off: nothing reads any key, also an
+            # empty object.
+            "SGLANG_CACHE_POLICY sets the parameters": (
+                {"SGLANG_CACHE_POLICY": "half_life_s:30"},
+                {"SGLANG_CACHE_POLICY": "{}"},
+            ),
+            # S1 thresholds without S1 (the statistics on alone, or S4).
+            "SGLANG_CACHE_POLICY sets pin_period_s, read only with SGLANG_CACHE_POLICY_STATE_PIN=1 (S1)": (
+                {**stats, "SGLANG_CACHE_POLICY": "pin_period_s:2"},
+                {"SGLANG_CACHE_POLICY_MID_STATES": "1", "SGLANG_CACHE_POLICY": "pin_period_s:2"},
+            ),
+            "SGLANG_CACHE_POLICY sets state_pin_slots, read only with SGLANG_CACHE_POLICY_STATE_PIN=1 (S1) or SGLANG_CACHE_POLICY_DRYRUN=1": (
+                {**stats, "SGLANG_CACHE_POLICY": "state_pin_slots:512"},
+            ),
+            "SGLANG_CACHE_POLICY sets kv_pin_tokens_host, read only with SGLANG_CACHE_POLICY_DRYRUN=1": (
+                {"SGLANG_CACHE_POLICY_STATE_PIN": "1", "SGLANG_CACHE_POLICY": "kv_pin_tokens_host:1"},
+            ),
+            "SGLANG_CACHE_POLICY sets s4_interval, read only with SGLANG_CACHE_POLICY_MID_STATES=1 (S4)": (
+                {"SGLANG_CACHE_POLICY_STATE_PIN": "1", "SGLANG_CACHE_POLICY": "s4_interval:16384"},
+                {"SGLANG_CACHE_POLICY_BOUNDARY_STATES": "c", "SGLANG_CACHE_POLICY": "s4_interval:16384"},
             ),
         }
         # (env, on: normal server, on: PD decode, which turns rules off and
@@ -1978,8 +2009,14 @@ class TestParamsAgreement(CustomTestCase):
             ({"SGLANG_CACHE_POLICY_DRYRUN": "1", "SGLANG_CACHE_POLICY_STATS": "1"}, True, True),
             ({"SGLANG_CACHE_POLICY_DRYRUN": "1", "SGLANG_CACHE_POLICY_STATE_PIN": "1"}, True, False),
             ({"SGLANG_CACHE_POLICY_BOUNDARY_TRUNCATE": "0", "SGLANG_CACHE_POLICY_MID_STATES": "1"}, True, False),
+            # Each SGLANG_CACHE_POLICY key with the switch that reads it.
+            ({**stats, "SGLANG_CACHE_POLICY": "half_life_s:30,gap_alpha:0.5,snapshot_top_k:8,evicted_cap:100"}, True, True),
+            ({"SGLANG_CACHE_POLICY_STATE_PIN": "1", "SGLANG_CACHE_POLICY": "x_s:100,y_on:3,y_off:1,f_on:3,f_off:2,state_pin_slots:64,pin_period_s:2,pin_cost_bonus:1e6"}, True, False),
+            ({**stats, "SGLANG_CACHE_POLICY_DRYRUN": "1", "SGLANG_CACHE_POLICY": "y_on:3,f_on:3,state_pin_slots:8,kv_pin_tokens_device:1,kv_pin_tokens_host:1,s2_min_fanout:3"}, True, True),
+            ({"SGLANG_CACHE_POLICY_MID_STATES": "1", "SGLANG_CACHE_POLICY": "s4_interval:16384,s4_states_per_s:1,s4_burst:4"}, True, False),
             # The default value, and nothing set: off, as without this branch.
             ({"SGLANG_CACHE_POLICY_BOUNDARY_TRUNCATE": "1"}, False, False),
+            ({"SGLANG_CACHE_POLICY": ""}, False, False),
             ({}, False, False),
         )
 
@@ -1997,7 +2034,7 @@ class TestParamsAgreement(CustomTestCase):
                             attach(env, decode)
                         msg = str(ctx.exception)
                         self.assertIn("could not read its SGLANG_CACHE_POLICY", msg)
-                        self.assertIn(f"This rank: SGLANG_CACHE_POLICY_{switch}", msg)
+                        self.assertIn(f"This rank: {switch}", msg)
                         self.assertFalse(get_cache_policy().enabled)
             for env, on_normal, on_decode in works:
                 with self.subTest(decode=decode, works=env):
@@ -2010,6 +2047,17 @@ class TestParamsAgreement(CustomTestCase):
             ),
             {0: ("fail", "config", False), 1: ("fail", "config", True)},
         )
+
+    def test_every_policy_parameter_names_what_reads_it(self):
+        """The inert check of SGLANG_CACHE_POLICY knows what reads every
+        `CachePolicyParams` field, so a new field cannot skip it."""
+        self.assertEqual(
+            set(PARAM_READERS), {f.name for f in dataclasses.fields(CachePolicyParams)}
+        )
+        for key, readers in PARAM_READERS.items():
+            with self.subTest(key=key):
+                self.assertTrue(readers)
+                self.assertLessEqual(set(readers), {"stats", "dryrun", "state_pin", "mid_states"})
 
     def test_s1_with_buffer_mode_or_the_linker_stops_at_startup(self):
         """S1 promises a DRAM copy of each pinned GPU-only state, which HiCache
@@ -2896,7 +2944,8 @@ class TestBoundaryStates(CustomTestCase):
             role_tokens=ROLES,
             mid_states=mid,
             extra_states_l3=extra_l3,
-            raw_params=json.dumps({"s4_interval": 8}),
+            # s4_interval only with S4, which alone reads it.
+            raw_params=json.dumps({"s4_interval": 8}) if mid else None,
         )
         cache, allocator, pool = _build(backend, hicache=hicache)
         self.assertTrue(rt.attach(cache))

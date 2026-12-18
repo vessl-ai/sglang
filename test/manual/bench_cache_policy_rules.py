@@ -177,8 +177,12 @@ def bench_pins(backend):
 def bench_walk(backend):
     for pinned in (0, 256):
         states = 2000
+        # The S1 thresholds only with S1, which alone reads them.
         rt = reset_cache_policy_for_test(
-            True, raw_params='{"y_on": 1.0, "y_off": 0.5, "state_pin_slots": 256}',
+            True,
+            raw_params=(
+                '{"y_on": 1.0, "y_off": 0.5, "state_pin_slots": 256}' if pinned else None
+            ),
             state_pin=pinned > 0,
         )
         cache, _ = build(backend, kv_size=(states + 16) * PAGE * 4, states=states)
