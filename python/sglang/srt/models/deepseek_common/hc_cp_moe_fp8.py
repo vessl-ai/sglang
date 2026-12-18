@@ -52,7 +52,7 @@ def _static_eligible(mlp) -> bool:
     if cached is not None:
         return cached
     from sglang.srt.layers import deep_gemm_wrapper
-    from sglang.srt.layers.moe import get_moe_runner_backend
+    from sglang.srt.layers.moe import get_moe_runner_backend, hc_glm_mega_moe
     from sglang.srt.layers.quantization.fp8 import Fp8MoEMethod
     from sglang.srt.runtime_context import get_exec
 
@@ -64,6 +64,8 @@ def _static_eligible(mlp) -> bool:
         and isinstance(experts.quant_method, Fp8MoEMethod)
         and getattr(mlp, "num_fused_shared_experts", 0) > 0
         and not getattr(mlp, "_enable_a2a_moe", False)
+        # MegaMoE takes each CP rank's own rows: nothing to gather.
+        and not hc_glm_mega_moe.active()
         and not getattr(mlp, "is_hash", False)
         and getattr(mlp.gate, "e_score_correction_bias_vl", None) is None
         and not get_exec().moe.enable_eplb

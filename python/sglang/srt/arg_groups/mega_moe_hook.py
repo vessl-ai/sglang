@@ -83,7 +83,10 @@ def validate_mega_moe_token_budget_for_model(server_args: ServerArgs) -> None:
         return
     model_config = model_config_of(server_args)
     model_arch = model_config.hf_config.architectures[0]
-    if mega_moe_needs_token_budget(
+    from sglang.srt.layers.moe import hc_glm_mega_moe
+
+    # The patch has no non-mega fallback either: every prefill forward must fit.
+    if hc_glm_mega_moe.ENABLED or mega_moe_needs_token_budget(
         model_arch, model_config.hf_quant_config, cfg.quantization
     ):
         validate_mega_moe_token_budget(server_args, model_arch)
