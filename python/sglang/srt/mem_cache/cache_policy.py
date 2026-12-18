@@ -324,9 +324,10 @@ _STARTUP_REASONS = {
         "BOUNDARY_TRUNCATE=0 without c, m, h or S4), runs a cache or server "
         "option on which a requested rule cannot act (no tree core, "
         "--disable-radix-cache, S2/S4 without chunked prefill, S1 with "
-        "--enable-session-radix-cache), or is an elastic-EP recover joiner "
-        "with a rule requested; every rank must read the same, readable "
-        "config, and a requested rule must be able to act"
+        "--enable-session-radix-cache, S1 with HiCache buffer mode or the "
+        "external cache linker), or is an elastic-EP recover joiner with a "
+        "rule requested; every rank must read the same, readable config, and "
+        "a requested rule must be able to act"
     ),
     STARTUP_TREE_CORE: (
         "a rank's tree core lacks methods the requested cache-policy rules "
@@ -759,6 +760,9 @@ class CachePolicyRuntime:
         self._s4_clock: Optional[float] = None
         self._last_pin_clock: Optional[float] = None
         self.last_pins: Optional[tuple] = None
+        # Whether S1 also gives pinned GPU-only states a DRAM copy: not
+        # without HiCache (`_check_state_pin_inputs`).
+        self.pin_dram_copy = True
         # Why this rank cannot start the policy (`attach`); None when it can.
         self.startup_failure: Optional[StartupFailure] = None
         # Nodes whose left-out L3 state was counted (`count_l3_skip`).
@@ -1231,7 +1235,14 @@ class CachePolicyRuntime:
         (Python tree core only; the Rust core refuses them) the device and
         host Mamba walks take the base path and evict pinned states like any
         other, so S1 would run without protecting a pin. Either stops the
-        server (`_StartupFailed`, STARTUP_CONFIG)."""
+        server (`_StartupFailed`, STARTUP_CONFIG).
+
+        S1 also backs up each pinned GPU-only state to DRAM
+        (`UnifiedRadixCache.policy_back_up_pinned_states`). HiCache buffer
+        mode and the external cache linker never issue that copy, so S1
+        with either stops the server too. Without HiCache there is no DRAM
+        tier: S1 pins only, which is logged once here, and the tick does not
+        count those states as missing a copy (``pin_dram_copy``)."""
         name = type(tree_cache).__name__
         if _mamba_component(tree_cache) is None:
             raise _StartupFailed(
@@ -1253,6 +1264,27 @@ class CachePolicyRuntime:
                     "the session radix cache do not skip pinned states; drop "
                     "one of them",
                 )
+            )
+        no_copy = []
+        if getattr(tree_cache, "buffer_pipeline", None) is not None:
+            no_copy.append("HiCache buffer mode (--hicache-host-memory-mode buffer_only)")
+        if getattr(tree_cache, "linker", None) is not None:
+            no_copy.append("the external cache linker")
+        if no_copy:
+            raise _StartupFailed(
+                StartupFailure(
+                    STARTUP_CONFIG,
+                    "SGLANG_CACHE_POLICY_STATE_PIN (S1) pins hot states and "
+                    "backs up each pinned GPU-only state to DRAM, but "
+                    f"{' and '.join(no_copy)} never issues that copy; unset "
+                    "S1 or run HiCache in cache mode",
+                )
+            )
+        if getattr(tree_cache, "cache_controller", None) is None:
+            self.pin_dram_copy = False
+            logger.info(
+                "Cache policy: S1 pins states on GPU only; without HiCache "
+                "there is no DRAM tier for the copy of a pinned GPU-only state"
             )
 
     def _apply_rules(self, tree_core) -> None:
@@ -1744,7 +1776,8 @@ class CachePolicyRuntime:
         self.counters["pin_newly"] += newly
         self.counters["pin_unpinned"] += unpinned
         issued = pending = failed = 0
-        if need_host:
+        # Without HiCache no copy applies (`pin_dram_copy`), so none failed.
+        if need_host and self.pin_dram_copy:
             t0 = time.perf_counter_ns()
             backup = getattr(tree_cache, "policy_back_up_pinned_states", None)
             if backup is None:

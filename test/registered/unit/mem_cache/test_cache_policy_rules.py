@@ -1980,6 +1980,38 @@ class TestParamsAgreement(CustomTestCase):
             {0: ("fail", "config", False), 1: ("fail", "config", True)},
         )
 
+    def test_s1_with_buffer_mode_or_the_linker_stops_at_startup(self):
+        """S1 promises a DRAM copy of each pinned GPU-only state, which HiCache
+        buffer mode and the external cache linker never issue: S1 with
+        either stops the server (PD decode turns S1 off instead). S2/S4
+        with them still start."""
+        self.addCleanup(reset_cache_policy_for_test, False)
+        for attr, text in (("buffer_pipeline", "HiCache buffer mode"), ("linker", "external cache linker")):
+            with self.subTest(setup=attr):
+                cache = _cache_of("tree")
+                setattr(cache, attr, object())
+                cache.cache_controller = object()
+                rt = reset_cache_policy_for_test(True, state_pin=True)
+                with self.assertRaises(RuntimeError) as ctx:
+                    rt.attach(cache)
+                msg = str(ctx.exception)
+                self.assertIn("could not read its SGLANG_CACHE_POLICY", msg)
+                self.assertIn(f"This rank: SGLANG_CACHE_POLICY_STATE_PIN (S1)", msg)
+                self.assertIn(text, msg)
+                rt = reset_cache_policy_for_test(False, state_pin=True)
+                self.assertFalse(rt.attach(cache, pd_decode=True))
+                rt = _reset_rt(True, role_tokens=ROLES, boundary_kinds=frozenset("m"))
+                self.assertTrue(rt.attach(cache))
+        for backend in BACKENDS:
+            with self.subTest(backend=backend):
+                cache, _, _ = _build(backend)
+                cache.buffer_pipeline = object()
+                rt = _rt()
+                with self.assertRaises(RuntimeError) as ctx:
+                    rt.attach(cache)
+                self.assertIn("HiCache buffer mode", str(ctx.exception))
+                cache.buffer_pipeline = None
+
     def test_the_scheduler_checks_its_tp_and_pp_groups(self):
         """The scheduler hands `attach` its TP and PP CPU
         groups, and no group on an elastic-EP recover joiner (its groups'
@@ -2188,12 +2220,20 @@ class TestStatePins(CustomTestCase):
                 rt.tick(cache)
                 self.assertEqual(_counters(cache)["pin_recomputes"], 2)
 
-    def test_without_a_host_pool_the_failure_is_counted(self):
+    def test_without_hicache_s1_pins_only_and_counts_no_missing_copy(self):
+        """Without HiCache there is no DRAM tier: S1 pins on GPU only, says so
+        once at startup, and does not count the pinned GPU-only states as
+        copies that failed (`pin_without_host` stays for real failures)."""
+        logger_name = cache_policy_module.logger.name
         for backend in BACKENDS:
             with self.subTest(backend=backend):
                 rt = _rt(f_on=2, f_off=2, y_on=1e9, y_off=1e9)
                 cache, allocator, pool = _build(backend, hicache=False)
-                rt.attach(cache)
+                with self.assertLogs(logger_name, level="INFO") as logs:
+                    self.assertTrue(rt.attach(cache))
+                self.assertEqual(
+                    sum("S1 pins states on GPU only" in line for line in logs.output), 1
+                )
                 _intake(rt, 10.0)
                 _finish(cache, allocator, pool, D)
                 fork = _finish(cache, allocator, pool, C, tracked_len=len(P)).last_node
@@ -2201,7 +2241,9 @@ class TestStatePins(CustomTestCase):
                 _admit(cache, rt, P + [8, 8, 8, 8])
                 rt.tick(cache)
                 self.assertTrue(_pinned(cache, fork))
-                self.assertEqual(rt.counters["pin_without_host"], 1)
+                self.assertEqual(rt.counters["pin_without_host"], 0)
+                self.assertEqual(rt.counters["pin_host_backups"], 0)
+                # The gauge still reports the pinned state that has no copy.
                 self.assertEqual(rt.rules_block()["pins"]["without_host_now"], 1)
 
     def test_the_path_cap_keeps_a_pinned_fork_state(self):
