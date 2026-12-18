@@ -2336,12 +2336,13 @@ class TestParamsAgreement(CustomTestCase):
         )
 
         def attach(env, decode):
+            # A server with L3, which EXTRA_STATES_L3 writes to.
+            cache = _cache_of("tree")
+            cache.enable_storage = True
             with patch.dict(os.environ):
                 _policy_env(env)
                 cache_policy_module._RUNTIME = None
-                return get_cache_policy().attach(
-                    _cache_of("tree"), None, pd_decode=decode
-                )
+                return get_cache_policy().attach(cache, None, pd_decode=decode)
 
         for decode in (False, True):
             for switch, envs_ in inert.items():
@@ -2366,6 +2367,64 @@ class TestParamsAgreement(CustomTestCase):
             ),
             {0: ("fail", "config", False), 1: ("fail", "config", True)},
         )
+
+    def test_extra_states_l3_without_an_l3_writer_stops_at_startup(self):
+        """SGLANG_CACHE_POLICY_EXTRA_STATES_L3=1 changes only what the L3
+        writers (HiCache storage in cache or buffer mode, the external cache
+        linker) send, so on a server with neither it stops at startup. With
+        one of them it starts, a PD decode server turns the rules off
+        instead, and without the switch the same server starts."""
+        self.addCleanup(reset_cache_policy_for_test, False)
+        for name, rules in {
+            "m": {"boundary_kinds": frozenset("m")},
+            "S4": {"mid_states": True},
+        }.items():
+            with self.subTest(rules=name, l3="none"):
+                rt = _reset_rt(True, role_tokens=ROLES, extra_states_l3=True, **rules)
+                with self.assertRaises(RuntimeError) as ctx:
+                    rt.attach(_cache_of("tree"))
+                msg = str(ctx.exception)
+                self.assertIn("could not read its SGLANG_CACHE_POLICY", msg)
+                self.assertIn(
+                    "This rank: SGLANG_CACHE_POLICY_EXTRA_STATES_L3=1 writes", msg
+                )
+                self.assertIn("has no L3 writer", msg)
+                self.assertFalse(rt.enabled)
+            for l3 in ("storage", "linker"):
+                with self.subTest(rules=name, l3=l3):
+                    cache = _cache_of("tree")
+                    if l3 == "storage":
+                        cache.enable_storage = True
+                    else:
+                        cache.linker = object()
+                    rt = _reset_rt(
+                        True, role_tokens=ROLES, extra_states_l3=True, **rules
+                    )
+                    self.assertTrue(rt.attach(cache))
+            with self.subTest(rules=name, l3="none", role="decode"):
+                rt = _reset_rt(False, role_tokens=ROLES, extra_states_l3=True, **rules)
+                self.assertFalse(rt.attach(_cache_of("tree"), pd_decode=True))
+            with self.subTest(rules=name, l3="none", extra_states_l3=False):
+                rt = _reset_rt(True, role_tokens=ROLES, **rules)
+                self.assertTrue(rt.attach(_cache_of("tree")))
+        # The real cache: without HiCache it has no storage; with the fake
+        # HiCache of `_build` it has an L3 backend.
+        for backend in BACKENDS:
+            for hicache in (False, True):
+                with self.subTest(backend=backend, hicache=hicache):
+                    rt = _reset_rt(
+                        True,
+                        role_tokens=ROLES,
+                        boundary_kinds=frozenset("h"),
+                        extra_states_l3=True,
+                    )
+                    cache, _, _ = _build(backend, hicache=hicache)
+                    if hicache:
+                        self.assertTrue(rt.attach(cache))
+                        continue
+                    with self.assertRaises(RuntimeError) as ctx:
+                        rt.attach(cache)
+                    self.assertIn("has no L3 writer", str(ctx.exception))
 
     def test_every_policy_parameter_names_what_reads_it(self):
         """The inert check of SGLANG_CACHE_POLICY knows what reads every

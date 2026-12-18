@@ -395,7 +395,8 @@ _STARTUP_REASONS = {
         "option on which a requested rule cannot act (no tree core, "
         "--disable-radix-cache, S2/S4 without chunked prefill, S1 with "
         "--enable-session-radix-cache, S1 with HiCache buffer mode or the "
-        "external cache linker), or is an elastic-EP recover joiner with a "
+        "external cache linker, EXTRA_STATES_L3 on a server with no L3 "
+        "writer), or is an elastic-EP recover joiner with a "
         "rule requested; every rank must read the same, readable config, and "
         "a requested rule must be able to act"
     ),
@@ -1268,8 +1269,9 @@ class CachePolicyRuntime:
         (`_StartupFailed`, STARTUP_CONFIG; every input here is
         rank-identical): a cache without a tree core, a disabled radix cache
         (nothing is inserted), S2/S4 without chunked prefill (nothing is cut),
-        and below, S1 with the session radix cache and S1 or S2/S4 on a tree
-        without Mamba state.
+        and below, S1 with the session radix cache, S1 or S2/S4 on a tree
+        without Mamba state, and EXTRA_STATES_L3 on a server with no L3
+        writer.
 
         Then the capability check: every tree-core method the switches still
         on call while serving (`required_core_methods`) must be there, before
@@ -1574,7 +1576,10 @@ class CachePolicyRuntime:
         chunk (where a kernel snapshot exists). A requested kind whose input
         is missing (a tree without Mamba state; m or h without role tokens)
         stops the server (`_StartupFailed`, STARTUP_CONFIG) instead of
-        turning off, with the cause in this rank's error."""
+        turning off, with the cause in this rank's error. So does
+        SGLANG_CACHE_POLICY_EXTRA_STATES_L3=1 on a server with no L3 writer:
+        it changes only what HiCache storage (cache or buffer mode) and the
+        external cache linker write to L3."""
         mamba = _mamba_component(tree_cache)
         if mamba is None:
             raise _StartupFailed(
@@ -1588,6 +1593,24 @@ class CachePolicyRuntime:
             )
         self.s2_grid = int(mamba.mamba_checkpoint_grid)
         self.s2_chunk = int(mamba.mamba_cache_chunk_size)
+        # Buffer mode runs only with a storage backend, so enable_storage
+        # covers it.
+        has_l3_writer = (
+            getattr(tree_cache, "enable_storage", False) is True
+            or getattr(tree_cache, "linker", None) is not None
+        )
+        if self.extra_states_l3 and not has_l3_writer:
+            raise _StartupFailed(
+                StartupFailure(
+                    STARTUP_CONFIG,
+                    "SGLANG_CACHE_POLICY_EXTRA_STATES_L3=1 writes the extra "
+                    "states of kinds m and h and of S4 to L3, but this server "
+                    "has no L3 writer (no HiCache storage backend at startup, "
+                    "--hicache-storage-backend, and no external cache "
+                    "linker), so nothing reaches L3; start with one of them "
+                    "or unset it",
+                )
+            )
         if self.boundary_kinds & {"m", "h"} and self.role_tokens is None:
             hint = (
                 "; set SGLANG_CACHE_POLICY_ROLE_TOKENS to the user role token "

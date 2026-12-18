@@ -1063,7 +1063,8 @@ class Envs:
     # decode included), a cache without a tree core, --disable-radix-cache,
     # S2/S4 without chunked prefill, S1 with --enable-session-radix-cache or
     # with HiCache buffer mode or the external cache linker, S1 or S2/S4 on a
-    # tree without Mamba state, any rule on an elastic-EP recover joiner
+    # tree without Mamba state, EXTRA_STATES_L3 on a server with no L3
+    # writer, any rule on an elastic-EP recover joiner
     # (which cannot be checked against its serving peers; restart the whole
     # server instead). With the policy on, ranks must also run the same tree
     # core (Python or Rust) with the same cache-policy ABI version.
@@ -1135,7 +1136,9 @@ class Envs:
     # Also write the extra states (S2 m and h, S4) to L3. Off (default): they
     # stay in GPU/DRAM and their nodes' L3 files carry KV only (HiCache in
     # cache or buffer mode, and the external cache linker). On without kind
-    # m or h or S4, the server stops at startup.
+    # m or h or S4, or on a server with no L3 writer (no
+    # --hicache-storage-backend at startup and no external cache linker), the
+    # server stops at startup.
     SGLANG_CACHE_POLICY_EXTRA_STATES_L3 = EnvBool(False)
     SGLANG_HICACHE_FILE_BACKEND_STORAGE_DIR = EnvStr(None)
     # File-backend LRU eviction (opt-in; sizes accept SI/IEC suffixes, "0" disables).
