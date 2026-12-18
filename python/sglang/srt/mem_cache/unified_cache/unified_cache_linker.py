@@ -386,7 +386,7 @@ class UnifiedCacheLinkerWrapper:
         self.pending_offloads: list[_PendingOffload] = []
         # Page-aligned radix-key prefix excluded from offload during an insert.
         self.offload_skip_prefix_len = 0
-        # INF-1099: the end of a checkpoint insert whose new state is an
+        # Cache policy: the end of a checkpoint insert whose new state is an
         # extra S2/S4 state kept out of L3 (0 = none).
         self.withhold_state_path_end = 0
 
@@ -940,7 +940,7 @@ class UnifiedCacheLinkerWrapper:
             self._offload_node(node_id, transfers)
 
     def _withholds_state(self, node_id: NodeId, transfers: list[PoolTransfer]) -> bool:
-        """INF-1099: whether this offload leaves out the node's Mamba state,
+        """Cache policy: whether this offload leaves out the node's Mamba state,
         an extra S2/S4 state with SGLANG_CACHE_POLICY_EXTRA_STATES_L3=0, as
         `UnifiedRadixCache.write_backup_storage` does; its KV still goes. The
         node is marked once its checkpoint insert returns, so an offload

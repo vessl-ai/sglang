@@ -1,4 +1,4 @@
-"""CPU micro-benchmark of the cache-policy statistics hooks (INF-1099 stage 1).
+"""CPU micro-benchmark of the cache-policy statistics hooks (stage 1).
 
 Measures, on the production Rust TreeCore (and the Python mirror for
 reference): one admission credit for root paths of 1 to 256 nodes, the

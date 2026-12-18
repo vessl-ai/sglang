@@ -825,7 +825,7 @@ class UnifiedRadixCache(BasePrefixCache):
         return self.linker.skip_offload_prefix(len(skip_key))
 
     def _linker_withhold_extra_state(self, req: Req, cache_len: int, is_finished: bool):
-        # INF-1099: the insert offloads its new nodes before
+        # Cache policy: the insert offloads its new nodes before
         # `on_checkpoint_insert` marks an extra S2/S4 state, so name the
         # checkpoint's end for the linker to leave that state out of L3.
         if (
@@ -1998,7 +1998,7 @@ class UnifiedRadixCache(BasePrefixCache):
                 req, self, new_last_node, page_aligned_len
             )
         if not is_finished:
-            # S2/S4 (INF-1099): count and mark a boundary or mid state this
+            # S2/S4 (cache policy): count and mark a boundary or mid state this
             # checkpoint published (no-op unless a rule is on).
             get_cache_policy().on_checkpoint_insert(
                 req, self, new_last_node, page_aligned_len, bool(result.mamba_exist)
@@ -2647,14 +2647,15 @@ class UnifiedRadixCache(BasePrefixCache):
         return backed_up
 
     def policy_back_up_pinned_states(self, node_ids: list[NodeId]) -> tuple[int, int, int]:
-        """S1 (INF-1099): give each pinned GPU-only Mamba state a DRAM copy
-        through the backup call an insert uses (as the N1 late-state backup
-        does). Returns (issued, pending, failed): pending = the node's KV is
-        not in DRAM yet or its write-through is in flight (its ack, with
-        SGLANG_MAMBA_KEEP_FORK_STATES=1, carries the state) or the cache
-        backs up only at eviction (write-back); failed = no copy could be
-        issued (no host pool, or the write found no room). Every rank runs it
-        at the same step over the same tree, so the backups match."""
+        """S1 (cache policy): give each pinned GPU-only Mamba state a DRAM copy
+        through the backup call an insert uses (as the fork-state backup at a
+        write-through ack does, SGLANG_MAMBA_KEEP_FORK_STATES). Returns
+        (issued, pending, failed): pending = the node's KV is not in DRAM yet
+        or its write-through is in flight (its ack, with
+        SGLANG_MAMBA_KEEP_FORK_STATES=1, carries the state) or the cache backs
+        up only at eviction (write-back); failed = no copy could be issued (no
+        host pool, or the write found no room). Every rank runs it at the same
+        step over the same tree, so the backups match."""
         n = len(node_ids)
         if (
             self.cache_controller is None
@@ -2915,7 +2916,7 @@ class UnifiedRadixCache(BasePrefixCache):
         if ComponentType.MAMBA in comp_xfers and get_cache_policy().skip_l3_state(
             self.tree_core, node_id
         ):
-            # INF-1099: an extra S2/S4 state stays in GPU/DRAM; the node's KV
+            # Cache policy: an extra S2/S4 state stays in GPU/DRAM; the node's KV
             # still goes to L3.
             comp_xfers = {
                 ct: x for ct, x in comp_xfers.items() if ct != ComponentType.MAMBA

@@ -2004,7 +2004,7 @@ macro_rules! tree_core_methods {
                     .map_err(node_access_error)
             }
 
-            // ---- Placement-policy statistics (INF-1099 stage 1) ----
+            // ---- Placement-policy statistics (stage 1) ----
 
             fn set_policy_params(
                 &self,
@@ -3621,7 +3621,7 @@ macro_rules! tree_core_binding {
                 catch_native_panic(|| self.inner.dfs_weight_order(py, node_ids))
             }
 
-            /// Turn the placement-policy statistics on or off (INF-1099).
+            /// Turn the placement-policy statistics on or off.
             fn set_policy_params(
                 &self,
                 py: Python<'_>,

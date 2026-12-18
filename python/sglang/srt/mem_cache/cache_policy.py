@@ -1,4 +1,4 @@
-"""Statistics-driven cache placement policy, stage 1 (INF-1099): the scheduler
+"""Statistics-driven cache placement policy, stage 1: the scheduler
 side of the per-node reuse statistics. No cache decision changes.
 
 What it does (only with SGLANG_CACHE_POLICY_STATS=1 and a tree core that keeps
@@ -434,11 +434,11 @@ def agree_across_ranks(
     digest_hex: str, cpu_groups, failure: Optional[StartupFailure] = None
 ) -> bool:
     """Abort unless every rank of ``cpu_groups`` computed the same decision
-    config digest (design Q7): MIN and MAX of its first 60 bits must match.
-    A rule that changes cache decisions must decide the same thing on every
-    rank, so its parameters (and every derived input such as resolved token
-    ids) must be identical; a rank that read another file or tokenizer stops
-    the server here instead of diverging silently later.
+    config digest (the startup agreement check): MIN and MAX of its first 60
+    bits must match. A rule that changes cache decisions must decide the same
+    thing on every rank, so its parameters (and every derived input such as
+    resolved token ids) must be identical; a rank that read another file or
+    tokenizer stops the server here instead of diverging silently later.
 
     ``failure``: this rank could not start the policy (`StartupFailure`). It
     offers a failure value above every digest instead, so the MAX tells every

@@ -1211,7 +1211,7 @@ class ScheduleBatch(ScheduleBatchDisaggregationDecodeMixin):
                 )
                 is not None
             ):
-                # S2/S4 (INF-1099): a non-final extend tracks a boundary or mid
+                # S2/S4 (cache policy): a non-final extend tracks a boundary or mid
                 # position inside it the same way as a branch point; its state
                 # is published (`MambaComponent._defers_checkpoint`). A final
                 # extend keeps its prompt-end state (a position there is taken

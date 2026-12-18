@@ -1,4 +1,4 @@
-"""CPU micro-benchmark of the cache-policy stage-2 rules (INF-1099).
+"""CPU micro-benchmark of the cache-policy stage-2 rules.
 
 Measures what the rules add to the admission and eviction paths, on the
 production Rust TreeCore (and the Python mirror for reference):

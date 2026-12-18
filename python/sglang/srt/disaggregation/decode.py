@@ -4243,7 +4243,7 @@ class SchedulerDisaggregationDecodeMixin:
         self: Scheduler, running_batch: ScheduleBatch
     ) -> NextBatchPlan:
         """Process prebuilt batch and schedule the next decode batch."""
-        # INF-1099: every loop ticks the cache policy; S1 is always off on a
+        # Every loop ticks the cache policy; S1 is always off on a
         # PD decode server, so here the tick returns at once.
         self._tick_cache_policy()
         # Process pending prebuilt batch: output processing + filter + merge

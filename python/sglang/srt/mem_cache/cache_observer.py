@@ -62,10 +62,11 @@ Per request (``kind=req``):
                   incremental backup (the node's write-through was pending)
                   and the state will not reach L3 unless
                   SGLANG_MAMBA_KEEP_FORK_STATES backs it up at the ack
-Summary counters added by INF-1099 N1/N2: late_state_backup (fork states
-backed up at a write-through ack), loaded_span_requery (L3-loaded spans looked
-up again after their host nodes were evicted), loaded_span_lost (the same,
-past the re-issue cap, so recomputed).
+Summary counters of the fork-state backup (SGLANG_MAMBA_KEEP_FORK_STATES) and
+the L3-loaded span guard (SGLANG_HICACHE_GUARD_LOADED_SPAN): late_state_backup
+(fork states backed up at a write-through ack), loaded_span_requery (L3-loaded
+spans looked up again after their host nodes were evicted), loaded_span_lost
+(the same, past the re-issue cap, so recomputed).
 On decode the line carries finish (stop/length/abort), output length and
 whether the output holds the tool-call token; join with prefill by ``room``.
 tail and tool_call read GLM chat tokens (<|user|>, <|observation|>,
@@ -77,7 +78,7 @@ startup, not per interval. A summary is written from a hook (a request
 finishing or host KV being freed) once SGLANG_CACHE_OBS_SUMMARY_S has passed,
 so an idle server writes none.
 
-With SGLANG_CACHE_POLICY_STATS=1 (INF-1099 stage 1) the prefill req line has
+With SGLANG_CACHE_POLICY_STATS=1 (stage 1) the prefill req line has
 a ``reuse`` block (the admission's credit: anchor node, its depth, nodes
 credited, whether the prompt continued past it, fan-out, admission count,
 decayed count, and the gap since an earlier release stamped it) and the
@@ -217,7 +218,7 @@ class CacheObserver:
         self._pending_pf: OrderedDict[str, dict] = OrderedDict()
         self.prefetch_stats_fn = None
         # Callables returning extra summary blocks (the cache policy's
-        # nodestats/policy blocks, INF-1099 stage 1).
+        # nodestats/policy blocks).
         self.summary_hooks: list = []
 
     # ---- setup ----

@@ -1,5 +1,5 @@
 //! Per-node reuse statistics and the cache clock for the statistics-driven
-//! cache placement policy (INF-1099 stage 1). Nothing here changes a cache
+//! cache placement policy (stage 1). Nothing here changes a cache
 //! decision: the fields are written only while the statistics are enabled and
 //! are read by the observer and the dry-run evaluator.
 //!
@@ -877,7 +877,7 @@ impl<K: ChildKeyType> UnifiedTreeCore<K> {
 }
 
 
-/// Stage 2 (INF-1099): S1 state pins as an eviction class. Never a lock: the
+/// Stage 2: S1 state pins as an eviction class. Never a lock: the
 /// Mamba walks skip pinned states in a first pass and take them, lowest
 /// value first, only when nothing else is left, so an allocation always
 /// makes progress.

@@ -195,7 +195,7 @@ def uses_joint_lru(
     )
 
 
-# The placement-policy methods of `UnifiedTreeCoreInterface` (INF-1099), in
+# The placement-policy methods of `UnifiedTreeCoreInterface`, in
 # the order they are declared there. `UnifiedTreeCoreInterface.policy_methods`
 # reports which of them a core implements.
 POLICY_METHODS = (
@@ -920,7 +920,7 @@ class UnifiedTreeCoreInterface(ABC):
         """Print the tree structure for debugging."""
         ...
 
-    # ==== Placement-policy statistics (INF-1099 stage 1) ====
+    # ==== Placement-policy statistics (stage 1) ====
     # Not abstract: a tree core without them simply has no statistics, and the
     # scheduler-side runtime (mem_cache/cache_policy.py) stays off, or stops
     # the server when a rule that needs them is asked for. The statistics

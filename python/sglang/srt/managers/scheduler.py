@@ -770,7 +770,7 @@ class Scheduler(
 
         # Init chunked prefill
         self.init_chunked_prefill()
-        # INF-1099: node reuse statistics and the cache-policy rules; every
+        # Cache policy: node reuse statistics and the cache-policy rules; every
         # TP and PP rank must agree on the policy's decision config. After
         # init_chunked_prefill: S2/S4 need chunked prefill. A PD decode
         # server runs none of the rules and turns them all off.
@@ -4664,7 +4664,7 @@ class Scheduler(
 
     def cache_policy_agreement_groups(self) -> Optional[tuple]:
         """The CPU groups whose ranks must hold the same cache-policy
-        decision config (INF-1099, `CachePolicyRuntime.attach`): the TP group
+        decision config (`CachePolicyRuntime.attach`): the TP group
         and the PP group. Together they connect every rank of this server's
         TP x PP world, every rank that makes cache decisions: attention-DP and
         attention-CP ranks are inside the TP group, and DP replicas without
@@ -4689,7 +4689,7 @@ class Scheduler(
         return tuple(g for g in groups if g is not None)
 
     def _tick_cache_policy(self) -> None:
-        """INF-1099 stage 2: the periodic S1 pin recompute (only with
+        """Cache policy stage 2: the periodic S1 pin recompute (only with
         SGLANG_CACHE_POLICY_STATE_PIN=1). Every loop's batch selection calls
         it once per step, after the HiCache events and before any rank-local
         decision: normal and overlap (`get_next_batch_to_run`), PD prefill

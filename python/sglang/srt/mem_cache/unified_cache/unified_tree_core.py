@@ -161,7 +161,7 @@ class UnifiedTreeNode:
         self._tlru_history_len = 0
         self.external_cache_stored = False
         self.priority = priority
-        # Placement-policy reuse statistics (INF-1099); written only while
+        # Placement-policy reuse statistics; written only while
         # the statistics are enabled.
         self.policy = PolicyStats()
         # A device and a host LRU pointer per tree component (`lru_pointer_slot`).
@@ -3817,7 +3817,7 @@ class UnifiedTreeCore(UnifiedTreeCoreInterface):
     def full_protected_size(self) -> int:
         return self.protected_size()
 
-    # ==== Placement-policy statistics (INF-1099 stage 1) ====
+    # ==== Placement-policy statistics (stage 1) ====
 
     def policy_abi(self) -> Optional[int]:
         return CACHE_POLICY_ABI
@@ -3916,7 +3916,7 @@ class UnifiedTreeCore(UnifiedTreeCoreInterface):
             s2_min_fanout,
         )
 
-    # ==== Placement-policy rules (INF-1099 stage 2) ====
+    # ==== Placement-policy rules (stage 2) ====
 
     def set_policy_rules(
         self,

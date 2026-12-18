@@ -694,7 +694,7 @@ pub struct UnifiedTreeCore<K: ChildKeyType> {
     pub(crate) joint_lru: Option<JointLRU>,
     /// The running joint eviction walk, if any.
     pub(crate) joint_walk: Option<JointEvictionWalk>,
-    /// Placement-policy statistics settings and the cache clock (INF-1099).
+    /// Placement-policy statistics settings and the cache clock.
     pub(crate) policy: crate::cache_policy::PolicyCore,
 }
 

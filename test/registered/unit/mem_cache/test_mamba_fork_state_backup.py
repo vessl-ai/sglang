@@ -1,5 +1,6 @@
-"""CPU-only tests for the Mamba state at a fork point (INF-1099 N1) and the
-L3-loaded span guard (INF-1099 N2).
+"""CPU-only tests for the Mamba state at a fork point (the fork-state backup,
+SGLANG_MAMBA_KEEP_FORK_STATES) and the L3-loaded span guard
+(SGLANG_HICACHE_GUARD_LOADED_SPAN).
 
 The fork sequence follows a PD prefill worker at checkpoint level 2:
 

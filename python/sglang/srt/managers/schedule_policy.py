@@ -1034,7 +1034,7 @@ class _PrefillAdmission:
     # The chunk limit the memory budget priced the request at: its shape
     # check, load-back and commitment price the same chunk.
     chunk_limit: Optional[int] = None
-    # S2 (INF-1099): the cut that ends the extend at a structural boundary,
+    # S2 (cache policy): the cut that ends the extend at a structural boundary,
     # picked and counted only at commit.
     s2_cut: Optional[S2Cut] = None
 
@@ -1143,7 +1143,7 @@ class PrefillAdder:
         self.rem_chunk_tokens = rem_chunk_tokens
         self.chunked_req_limit: Optional[int] = None
         # The scheduler's chunk alignment, which an S2/S4 cut of the continuing
-        # chunked request keeps (INF-1099); set by the scheduler like
+        # chunked request keeps; set by the scheduler like
         # chunked_req_limit. The new-admission cuts get it from add_one_req.
         self.continuation_align_size: Optional[int] = None
         self.dllm_config = dllm_config
@@ -1174,7 +1174,7 @@ class PrefillAdder:
         self.can_run_list = []
         self.preempt_list = []
         self.new_chunked_req = None
-        # S2 (INF-1099): an extend was cut at a structural boundary in this
+        # S2 (cache policy): an extend was cut at a structural boundary in this
         # pass; no later request of the pass may be chunked.
         self.s2_truncated_this_pass = False
         # The unfinished chunked request could not run this pass; only one is
@@ -1849,7 +1849,7 @@ class PrefillAdder:
             and self.dllm_config is None
             and policy.s2_truncate_allowed(self.rem_chunk_tokens)
         ):
-            # S2/S4 (INF-1099): the continuing request's last chunk crosses a
+            # S2/S4 (cache policy): the continuing request's last chunk crosses a
             # position: end this chunk there. It stays the one unfinished
             # chunked request. Counted once the chunk is added (below). The
             # next chunk starts at the cut, so the cut keeps the scheduler's
@@ -2306,7 +2306,7 @@ class PrefillAdder:
                         )
                     s2_cut = None
                     if admission.s2_cut is not None and self.dllm_config is None:
-                        # S2 (INF-1099): the shifted extend still ends at the
+                        # S2 (cache policy): the shifted extend still ends at the
                         # position it was cut at, or at the next one inside it
                         # when the load covered that one. With no position
                         # inside, it keeps the cut length past the loaded span
@@ -2510,7 +2510,7 @@ class PrefillAdder:
             and self.dllm_config is None
             and policy.s2_truncate_allowed(self.rem_chunk_tokens)
         ):
-            # S2/S4 (INF-1099): cut the final extend at a branch point, a
+            # S2/S4 (cache policy): cut the final extend at a branch point, a
             # boundary or a mid position so it ends there (a non-final chunk
             # publishes that state; the rest publishes the prompt end). Only
             # one unfinished chunked request can be tracked, and only with

@@ -1,5 +1,5 @@
 """Per-node reuse statistics and the cache clock for the statistics-driven cache
-placement policy (INF-1099 stage 1), Python tree core side.
+placement policy (stage 1), Python tree core side.
 
 This mirrors ``rust/sglang-radix-tree/src/cache_policy.rs`` field by field and
 operation by operation; both tree cores must give the same statistics for the

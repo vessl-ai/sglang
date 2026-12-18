@@ -580,7 +580,7 @@ class Req(ReqDllmMixin):
         # End of the L3-loaded span when SGLANG_HICACHE_GUARD_LOADED_SPAN raised
         # the lookup match above to it; read once by the admission shrink check.
         self.storage_prefetch_guarded_end: Optional[int] = None
-        # Cache-policy statistics (INF-1099): the node the last match's KV walk
+        # Cache-policy statistics: the node the last match's KV walk
         # ended on, whether this request's admission was credited (once, even
         # across retraction), and that credit for the observer.
         self.policy_match: Optional[int] = None

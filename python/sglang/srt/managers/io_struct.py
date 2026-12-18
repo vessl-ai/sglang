@@ -1348,7 +1348,7 @@ class TokenizedGenerateReqInput(BaseReq, kw_only=True):
     # Internal: the scheduler overwrites it on receipt; see Req.filler_seed.
     filler_seed: Optional[int] = None
     # Cache-policy clock stamp (time.monotonic() on attention-TP rank 0, set
-    # just before the request is broadcast to the other ranks, INF-1099), so
+    # just before the request is broadcast to the other ranks), so
     # every rank reads the same value. A defaulted tail field: None unless
     # SGLANG_CACHE_POLICY_STATS=1.
     cache_ts: Optional[float] = None

@@ -1,4 +1,4 @@
-"""CPU-only tests for the cache placement policy's stage 1 (INF-1099): per-node
+"""CPU-only tests for the cache placement policy's stage 1: per-node
 reuse statistics in both tree cores, the rank-identical cache clock, the
 observer blocks and the dry-run evaluator. Nothing here may change a cache
 decision; the "off" tests compare whole runs.

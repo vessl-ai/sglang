@@ -1,4 +1,4 @@
-"""CPU-only tests for the cache placement policy's stage 2 (INF-1099): the
+"""CPU-only tests for the cache placement policy's stage 2: the
 rules that change cache decisions.
 
 - 2-0b: the decision config is identical on every TP and PP rank or the
@@ -374,8 +374,8 @@ def _rt(state_pin=True, **params):
     )
 
 
-# The policy methods of the TreeCore modules this branch built: the stage-1
-# statistics (91a40f97af..445f97afc1), then every method (9ac97f9bdf on).
+# The policy methods of a TreeCore module that has only the stage-1
+# statistics (and the dry run), as an older build of the module has.
 STAGE1_METHODS = CORE_METHODS_STATS + CORE_METHODS_DRYRUN + ("policy_stats_of",)
 _CORES = {"full": POLICY_METHODS, "stage1": STAGE1_METHODS, "none": ()}
 
@@ -1330,10 +1330,10 @@ class TestParamsAgreement(CustomTestCase):
         tree core, on a disabled radix cache (`_checkpoint_into_tree` and
         insert return at once, so S2/S4 cut extends and publish nothing and
         S1 pins nothing), and S1 on a tree without Mamba state (as S2/S4
-        since r7) stopped nothing: the first two warned or said nothing and
-        ran with the rules inert, the last recomputed an empty pin set every
-        period. Each is now a config failure with the cause in this rank's
-        error; a stats-only run is unchanged."""
+        on such a tree): without the check the first two would warn or say
+        nothing and run with the rules inert, and the last would recompute
+        an empty pin set every period. Each is a config failure with the
+        cause in this rank's error; a stats-only run is unchanged."""
         self.addCleanup(reset_cache_policy_for_test, False)
         rule_sets = {
             "S1": {"state_pin": True},
@@ -1778,16 +1778,16 @@ class TestParamsAgreement(CustomTestCase):
             _run_two_ranks([(good, False), (good, False)], _startup_worker),
             {0: "on", 1: "on"},
         )
-        # A float in an integer field is a config error that
-        # every rank reports at startup (before the fix every rank started
-        # and raised TypeError at the first admission).
+        # A float in an integer field is a config error that every rank
+        # reports at startup (unchecked, every rank would start and raise
+        # TypeError at the first admission).
         bad = {**good, "SGLANG_CACHE_POLICY": "s4_interval:32768.0"}
         self.assertEqual(
             _run_two_ranks([(bad, False), (bad, False)], _startup_worker),
             {0: ("fail", "config", True), 1: ("fail", "config", True)},
         )
-        # So is NaN in a float field (before the fix every
-        # rank started, and the S4 budget limited nothing).
+        # So is NaN in a float field (unchecked, every rank would start, and
+        # the S4 budget would limit nothing).
         nan = {**good, "SGLANG_CACHE_POLICY": "s4_states_per_s:nan"}
         self.assertEqual(
             _run_two_ranks([(nan, False), (nan, False)], _startup_worker),
@@ -2014,7 +2014,7 @@ class TestParamsAgreement(CustomTestCase):
             ({"SGLANG_CACHE_POLICY_STATE_PIN": "1", "SGLANG_CACHE_POLICY": "x_s:100,y_on:3,y_off:1,f_on:3,f_off:2,state_pin_slots:64,pin_period_s:2,pin_cost_bonus:1e6"}, True, False),
             ({**stats, "SGLANG_CACHE_POLICY_DRYRUN": "1", "SGLANG_CACHE_POLICY": "y_on:3,f_on:3,state_pin_slots:8,kv_pin_tokens_device:1,kv_pin_tokens_host:1,s2_min_fanout:3"}, True, True),
             ({"SGLANG_CACHE_POLICY_MID_STATES": "1", "SGLANG_CACHE_POLICY": "s4_interval:16384,s4_states_per_s:1,s4_burst:4"}, True, False),
-            # The default value, and nothing set: off, as without this branch.
+            # The default value, and nothing set: off, as without the policy.
             ({"SGLANG_CACHE_POLICY_BOUNDARY_TRUNCATE": "1"}, False, False),
             ({"SGLANG_CACHE_POLICY": ""}, False, False),
             ({}, False, False),
@@ -2267,9 +2267,10 @@ class TestStatePins(CustomTestCase):
         _assert_parity(self, out)
 
     def test_a_pinned_gpu_only_state_gets_a_dram_copy(self):
-        """The N1 sequence: C's fork state lands on a node whose write-through
-        is in flight, so it has no DRAM copy. Pinned, it is pending until the
-        ack, then the next recompute backs it up (without the N1 env)."""
+        """The fork sequence of test_mamba_fork_state_backup.py: C's fork
+        state lands on a node whose write-through is in flight, so it has no
+        DRAM copy. Pinned, it is pending until the ack, then the next
+        recompute backs it up (without SGLANG_MAMBA_KEEP_FORK_STATES)."""
         for backend in BACKENDS:
             with self.subTest(backend=backend):
                 rt = _rt(f_on=2, f_off=2, y_on=1e9, y_off=1e9)
@@ -2326,8 +2327,9 @@ class TestStatePins(CustomTestCase):
                 self.assertEqual(rt.rules_block()["pins"]["without_host_now"], 1)
 
     def test_the_path_cap_keeps_a_pinned_fork_state(self):
-        """N1's cap test: cap 1 drops the single-child fork's GPU state when
-        D's next turn inserts. S1 keeps it (a fork, and pinned)."""
+        """The path-cap case of test_mamba_fork_state_backup.py: cap 1 drops
+        the single-child fork's GPU state when D's next turn inserts. S1
+        keeps it (a fork, and pinned)."""
         for backend in BACKENDS:
             for state_pin, kept in ((False, False), (True, True)):
                 with self.subTest(backend=backend, state_pin=state_pin):
@@ -2676,9 +2678,9 @@ class TestBoundaryPositions(CustomTestCase):
         rt.on_no_slot(third, 32)
         self.assertEqual(rt.counters["s2_skipped_no_slot"], 2)
         self.assertEqual(rt._s4_tokens, 1.0)
-        # After a no-slot refund, a later checkpoint at
-        # the position spends again, so finding the state present refunds
-        # that spend only (once before the fix: the bucket rose to 2).
+        # After a no-slot refund, a later checkpoint at the position spends
+        # again, so finding the state present refunds that spend only (a
+        # second refund of the first spend would raise the bucket to 2).
         rt.params = dataclasses.replace(rt.params, s4_burst=2.0)
         self.assertTrue(rt.is_boundary(third, 32))
         self.assertEqual(rt._s4_tokens, 0.0)
@@ -2755,8 +2757,8 @@ class TestBoundaryPositions(CustomTestCase):
         or at the branching point, `_defers_checkpoint` publishes the
         checkpoint without asking `is_boundary`. When its position is a
         static S4 position that no rule picked and no slot is free, the
-        no-slot exit picks nothing, spends nothing and counts nothing (before
-        the fix it picked, spent and refunded the state and counted
+        no-slot exit picks nothing, spends nothing and counts nothing (it
+        must not pick, spend and refund the state, nor count
         `s2_skipped_no_slot`). A position a cut picked is still refunded."""
         from sglang.srt.mem_cache.unified_cache.components.mamba import (
             MambaComponent,
@@ -2835,7 +2837,7 @@ class TestPublishedPositions(CustomTestCase):
         return rt
 
     def test_a_published_position_is_neither_forced_nor_refunded(self):
-        """F4: an S4 cut ends a chunk at 32 and its insert publishes the
+        """An S4 cut ends a chunk at 32 and its insert publishes the
         state. A later checkpoint that names 32 (none does today; see
         `test_a_published_s4_state_is_not_refunded_by_the_next_checkpoint`)
         is not forced past the base deferral, and neither the existing state
@@ -2871,7 +2873,7 @@ class TestPublishedPositions(CustomTestCase):
         self.assertEqual(rt._s4_tokens, 0.0)
 
     def test_a_budget_skip_counts_once_per_request_and_position(self):
-        """F5: every admission attempt asks for the candidates again; an S4
+        """Every admission attempt asks for the candidates again; an S4
         position dropped for the budget counts once per request and
         position, as the S2 skips count once per request and reason."""
         rt = self._rt(burst=1.0)
@@ -3298,14 +3300,14 @@ class TestBoundaryStates(CustomTestCase):
         """On both cores: an S4 cut ends the first chunk at
         16 and its insert publishes the state.
 
-        The review's trigger does not occur: publishing clears the tracked
-        position, and a final chunk shorter than the checkpoint grid tracks
-        nothing (`prefill_checkpoint_boundary` is None, so no new boundary is
-        set), so the next checkpoint publishes no state at all. The fix is
-        checked where a checkpoint still names 16 (the tracked position set
-        back to 16 by hand): it is deferred as without the policy, with no
-        slot, no insert of the state and no refund, and the cache ends as
-        with one checkpoint there."""
+        In this sequence the next checkpoint never names 16: publishing
+        clears the tracked position, and a final chunk shorter than the
+        checkpoint grid tracks nothing (`prefill_checkpoint_boundary` is
+        None, so no new boundary is set), so the next checkpoint publishes
+        no state at all. The no-refund rule is checked where a checkpoint
+        still names 16 (the tracked position set back to 16 by hand): it is
+        deferred as without the policy, with no slot, no insert of the state
+        and no refund, and the cache ends as with one checkpoint there."""
         out = {}
         for backend in BACKENDS:
             for named in (False, True):

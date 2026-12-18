@@ -794,7 +794,7 @@ class BufferModePipeline:
             self._retain_queued_span(intent)
 
     def _withholds_state(self, node_id: NodeId, pool: PoolName) -> bool:
-        """INF-1099: a Mamba intent of an extra S2/S4 state is not written
+        """Cache policy: a Mamba intent of an extra S2/S4 state is not written
         with SGLANG_CACHE_POLICY_EXTRA_STATES_L3=0, as in
         `UnifiedRadixCache.write_backup_storage`; the node's KV intent is."""
         if pool != PoolName.MAMBA:

@@ -1374,7 +1374,7 @@ class RustUnifiedTreeCore(UnifiedTreeCoreInterface):
     def dfs_weight_order(self, node_ids: Sequence[NodeId]) -> list[int]:
         return self._binding.dfs_weight_order(list(node_ids))
 
-    # ---- Placement-policy statistics (INF-1099 stage 1) ----
+    # ---- Placement-policy statistics (stage 1) ----
 
     def policy_methods(self) -> frozenset:
         """The policy methods this adapter defines and the loaded binding

@@ -1038,7 +1038,7 @@ class MambaComponent(TreeComponent):
         branching_seqlen = req.mamba_branching_seqlen
         if branching_seqlen is not None and checkpoint_len == branching_seqlen:
             return False
-        # S2 (INF-1099): a structural boundary state is published too.
+        # S2 (cache policy): a structural boundary state is published too.
         if get_cache_policy().is_boundary(req, checkpoint_len):
             return False
         return not (
@@ -1051,8 +1051,8 @@ class MambaComponent(TreeComponent):
         """A running request's checkpoint at ``cache_len`` publishes nothing
         (no free state slot, or no source slot for a host-only copy): an
         S2/S4 position picked there (by `_defers_checkpoint`, a committed cut
-        or a tracked position) gives its S4 state back (INF-1099,
-        `CachePolicyRuntime.on_no_slot`). Only a position already picked: not
+        or a tracked position) gives its S4 state back
+        (`CachePolicyRuntime.on_no_slot`). Only a position already picked: not
         `is_boundary`, which would pick (and spend, then refund and count) a
         static position here when `_defers_checkpoint` returned before
         asking it (checkpoint level >= 3, a sliding-window tree, the
