@@ -2799,6 +2799,15 @@ class Fp8MoEMethod(FusedMoEMethodBase):
                         grouped_moe=True,
                     )
 
+                from sglang.srt.layers.moe import hc_glm_mega_moe
+
+                if hc_glm_mega_moe.active():
+                    hc_glm_mega_moe.build_block_fp8_experts(
+                        layer,
+                        self.weight_block_size,
+                        self.w2_weight_block_size or self.weight_block_size,
+                    )
+
     def _convert_mxfp8_moe_to_block_fp8(self, layer: Module) -> None:
         from sglang.srt.layers.quantization.mxfp8_block_convert import (
             convert_mxfp8_weight_to_block_fp8,

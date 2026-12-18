@@ -28,6 +28,7 @@ from sglang.srt.environ import envs
 from sglang.srt.eplb.expert_distribution import get_global_expert_distribution_recorder
 from sglang.srt.layers.attention.dsa.utils import is_dsa_enable_prefill_cp
 from sglang.srt.layers.dp_attention import get_dp_global_num_tokens
+from sglang.srt.layers.moe import hc_glm_mega_moe
 from sglang.srt.layers.moe.mega_gate import run_mega_gate, should_use_mega_gate
 from sglang.srt.layers.moe.mega_moe_sm90 import (
     is_sm90_fp8_mega_moe_available,
@@ -247,6 +248,8 @@ def should_use_mega_moe(moe: DeepseekV2MoE, hidden_states: torch.Tensor) -> bool
     if not moe.moe_a2a_backend.is_megamoe():
         return False
     if not is_mega_moe_experts_ready(moe.experts):
+        if hc_glm_mega_moe.ENABLED:
+            raise hc_glm_mega_moe.no_fallback("a MoE layer has no MegaMoE weights")
         return False
     if get_is_capture_mode():
         return True
@@ -259,6 +262,11 @@ def should_use_mega_moe(moe: DeepseekV2MoE, hidden_states: torch.Tensor) -> bool
     cap = envs.SGLANG_OPT_DEEPGEMM_MEGA_MOE_NUM_MAX_TOKENS_PER_RANK.get()
     if max_tokens_per_rank <= cap:
         return True
+    if hc_glm_mega_moe.ENABLED:
+        raise hc_glm_mega_moe.no_fallback(
+            f"{max_tokens_per_rank} rows on one rank exceed "
+            f"SGLANG_OPT_DEEPGEMM_MEGA_MOE_NUM_MAX_TOKENS_PER_RANK={cap}"
+        )
     assert not getattr(moe.experts, "_mega_moe_weights_localized", False), (
         f"mega MoE: {max_tokens_per_rank} tokens per rank exceed "
         f"SGLANG_OPT_DEEPGEMM_MEGA_MOE_NUM_MAX_TOKENS_PER_RANK={cap}; localized "
@@ -387,6 +395,8 @@ def allocate_mega_moe_buffers(model: torch.nn.Module) -> None:
             f"{len(buffers)}, "
             f"{sum(b.buffer.nbytes for b in buffers.values()) / (1 << 30):.2f} GB"
         )
+    if hc_glm_mega_moe.active():
+        hc_glm_mega_moe.check_ready(model)
     if _is_mega_moe_localization_enabled():
         # Localization (re)started the MLOPart helper. The stop on buffer creation
         # misses a reused buffer (MTP draft) and one created at the first forward.
