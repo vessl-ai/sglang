@@ -1052,13 +1052,16 @@ class Envs:
     # the same config. A rank that cannot read its SGLANG_CACHE_POLICY* config,
     # or whose tree core lacks a method the requested rules (S1, any S2 kind,
     # S4) call while serving (cache_policy.CORE_METHODS_*), stops every rank
-    # with the same error. So does a requested rule that cannot act: kind p
-    # without m, h or S4, kind c with SGLANG_CACHE_POLICY_BOUNDARY_TRUNCATE=0
-    # (these two on every server, PD decode included), a cache without a tree
-    # core, --disable-radix-cache, S2/S4 without chunked prefill, S1 with
-    # --enable-session-radix-cache, S1 or S2/S4 on a tree without Mamba state.
-    # With the policy on, ranks must also run the same tree core (Python or
-    # Rust) with the same cache-policy ABI version.
+    # with the same error. So does a switch that does nothing without another
+    # (EXTRA_STATES_L3 without m, h or S4; ROLE_TOKENS without m or h; DRYRUN
+    # without STATS or a rule; BOUNDARY_TRUNCATE=0 without c, m, h or S4) and
+    # a requested rule that cannot act: kind p without m, h or S4, kind c
+    # with SGLANG_CACHE_POLICY_BOUNDARY_TRUNCATE=0 (these on every server, PD
+    # decode included), a cache without a tree core, --disable-radix-cache,
+    # S2/S4 without chunked prefill, S1 with --enable-session-radix-cache, S1
+    # or S2/S4 on a tree without Mamba state. With the policy on, ranks must
+    # also run the same tree core (Python or Rust) with the same cache-policy
+    # ABI version.
     # A PD decode server, which never runs the rules (no prefill adder, no
     # extend), skips the other checks: it turns every requested rule off with
     # one warning, and the statistics with them unless
@@ -1071,6 +1074,8 @@ class Envs:
     SGLANG_CACHE_POLICY = EnvStr("")
     # Also log what the stage-2/3 rules (S1 state pins, K1 KV pins, S2
     # boundary states) would do, as counts and digests; acts on nothing.
+    # Needs the statistics (SGLANG_CACHE_POLICY_STATS=1 or a rule), or the
+    # server stops at startup.
     SGLANG_CACHE_POLICY_DRYRUN = EnvBool(False)
     # Stage 2, S1: pin the states of hot boundaries (an eviction class, not a
     # lock: the Mamba walks take pinned states, lowest value first, only when
@@ -1098,12 +1103,14 @@ class Envs:
     # pass and never beside another chunked request). Kinds c, m, h and S4
     # need chunked prefill whatever this is, or the server stops at startup.
     # 0: positions are taken only where an extend already crosses them; kind
-    # c, which publishes only by the cut, then stops the server at startup.
+    # c, which publishes only by the cut, then stops the server at startup,
+    # and so does 0 without kind c, m, h or S4.
     SGLANG_CACHE_POLICY_BOUNDARY_TRUNCATE = EnvBool(True)
     # S2 role tokens: comma-separated ids, the user role token first; empty =
     # the GLM <|user|>,<|observation|> ids from the model's tokenizer.json
     # (with kind m or h asked for, the server stops at startup when that file
-    # cannot be read or has no <|user|>).
+    # cannot be read or has no <|user|>). Set without kind m or h, the
+    # server stops at startup.
     SGLANG_CACHE_POLICY_ROLE_TOKENS = EnvStr("")
     # Stage 2, S4: a state at every multiple of s4_interval tokens (default
     # 32768) a prefill crosses, within s4_states_per_s (SGLANG_CACHE_POLICY).
@@ -1112,7 +1119,8 @@ class Envs:
     SGLANG_CACHE_POLICY_MID_STATES = EnvBool(False)
     # Also write the extra states (S2 m and h, S4) to L3. Off (default): they
     # stay in GPU/DRAM and their nodes' L3 files carry KV only (HiCache in
-    # cache or buffer mode, and the external cache linker).
+    # cache or buffer mode, and the external cache linker). On without kind
+    # m or h or S4, the server stops at startup.
     SGLANG_CACHE_POLICY_EXTRA_STATES_L3 = EnvBool(False)
     SGLANG_HICACHE_FILE_BACKEND_STORAGE_DIR = EnvStr(None)
     # File-backend LRU eviction (opt-in; sizes accept SI/IEC suffixes, "0" disables).

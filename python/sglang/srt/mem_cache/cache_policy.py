@@ -318,7 +318,10 @@ _STARTUP_REASONS = {
         "boundary kinds m and h, a Mamba state in the tree for S1, S2 and "
         "S4), requests a rule that cannot act with the other switches "
         "(boundary kind p without m, h or S4; kind c with "
-        "SGLANG_CACHE_POLICY_BOUNDARY_TRUNCATE=0), or runs a cache or server "
+        "SGLANG_CACHE_POLICY_BOUNDARY_TRUNCATE=0), sets a switch that does "
+        "nothing without another (EXTRA_STATES_L3 without m, h or S4; "
+        "ROLE_TOKENS without m or h; DRYRUN without the statistics; "
+        "BOUNDARY_TRUNCATE=0 without c, m, h or S4), runs a cache or server "
         "option on which a requested rule cannot act (no tree core, "
         "--disable-radix-cache, S2/S4 without chunked prefill, S1 with "
         "--enable-session-radix-cache); every rank "
@@ -733,6 +736,10 @@ class CachePolicyRuntime:
         # needs them, so it turns them on too; a PD decode server that turns
         # the rules off goes back to this (`_rules_off_on_decode`).
         self.stats_requested = stats_on
+        # DRYRUN and BOUNDARY_TRUNCATE as set, for `_check_inert_switches`
+        # (the fields below combine them with other switches).
+        self.dryrun_requested = dryrun_on
+        self.truncate_requested = boundary_truncate
         stats_on = stats_on or state_pin or bool(kinds) or mid_states
         self.stats_on = stats_on
         self.state_pin = state_pin
@@ -998,6 +1005,49 @@ class CachePolicyRuntime:
             )
         )
 
+    def _check_inert_switches(self) -> None:
+        """Switches that only modify another switch stop the server
+        (`_StartupFailed`, STARTUP_CONFIG) when that other switch is unset,
+        on every role, PD decode included, and also when the policy is off:
+        such a switch does nothing, and an operator who set it expects it
+        to. From the switches as set, before anything else in `_prepare`;
+        nothing here applies while these switches are unset."""
+        kinds = self.boundary_kinds
+        extra = bool(kinds & {"m", "h"}) or self.mid_states
+        inert = []
+        if self.extra_states_l3 and not extra:
+            inert.append(
+                "SGLANG_CACHE_POLICY_EXTRA_STATES_L3=1 writes the extra states "
+                "of kinds m and h and of SGLANG_CACHE_POLICY_MID_STATES (S4) "
+                "to L3 (kind c states are not extra states), and none of them "
+                "is requested"
+            )
+        if self.role_tokens is not None and not kinds & {"m", "h"}:
+            inert.append(
+                "SGLANG_CACHE_POLICY_ROLE_TOKENS is read only by boundary "
+                "kinds m and h, and neither is requested"
+            )
+        if self.dryrun_requested and not self.stats_on:
+            inert.append(
+                "SGLANG_CACHE_POLICY_DRYRUN=1 logs what the rules would do "
+                "with the statistics, which are off (neither "
+                "SGLANG_CACHE_POLICY_STATS=1 nor a rule is set)"
+            )
+        if not self.truncate_requested and not self.boundary_states:
+            inert.append(
+                "SGLANG_CACHE_POLICY_BOUNDARY_TRUNCATE=0 changes only how "
+                "boundary kinds c, m and h and SGLANG_CACHE_POLICY_MID_STATES "
+                "(S4) cut extends, and none of them is requested"
+            )
+        if inert:
+            raise _StartupFailed(
+                StartupFailure(
+                    STARTUP_CONFIG,
+                    "; ".join(inert)
+                    + "; request what the switch acts on or unset the switch",
+                )
+            )
+
     def _check_kind_combinations(self) -> None:
         """Boundary kinds that cannot act with the rest of the switches stop
         the server (`_StartupFailed`, STARTUP_CONFIG) on every role, PD
@@ -1038,12 +1088,14 @@ class CachePolicyRuntime:
         with the tree core's statistics and rules on and the S2/S4 inputs
         resolved.
 
-        First the switches that contradict each other whatever the server:
-        kind p without m, h or S4 and kind c without the cut stop every rank
-        at startup on every role (`_check_kind_combinations`). Then a PD
-        decode server (``pd_decode``), which never runs the code the rules
-        need: it turns every requested rule off with one warning
-        (`_rules_off_on_decode`), the only downgrade. Then whether the
+        First the switches that do nothing or contradict each other whatever
+        the server, from the env alone: a switch whose only reader is off
+        (`_check_inert_switches`, before anything else, also with the policy
+        off), kind p without m, h or S4 and kind c without the cut
+        (`_check_kind_combinations`); each stops every rank at startup on
+        every role. Then a PD decode server (``pd_decode``), which never runs
+        the code the rules need: it turns every requested rule off with one
+        warning (`_rules_off_on_decode`), the only downgrade. Then whether the
         requested rules can act on this server. A rule the operator asked for
         either works or stops every rank at startup (`_StartupFailed`,
         STARTUP_CONFIG; every input here is rank-identical): a cache without a
@@ -1057,6 +1109,7 @@ class CachePolicyRuntime:
         for, and leaves a stats-only run off. Raises instead of returning
         False for anything that must stop the server; `attach` keeps it for
         the check."""
+        self._check_inert_switches()
         if not self.stats_on:
             return False
         if self.rules_requested:

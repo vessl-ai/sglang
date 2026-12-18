@@ -350,6 +350,15 @@ def _counters(cache):
     return dict(zip(RULE_COUNTER_FIELDS, cache.tree_core.policy_rule_counters()))
 
 
+def _reset_rt(stats, *args, role_tokens=None, **rules):
+    """`reset_cache_policy_for_test` with ``role_tokens`` only when boundary
+    kind m or h reads them: role tokens without either stop the server at
+    startup (`CachePolicyRuntime._check_inert_switches`)."""
+    if not frozenset(rules.get("boundary_kinds", ())) & {"m", "h"}:
+        role_tokens = None
+    return reset_cache_policy_for_test(stats, *args, role_tokens=role_tokens, **rules)
+
+
 def _rt(state_pin=True, **params):
     base = {"half_life_s": 600.0, "y_on": 2.0, "y_off": 1.0, "x_s": 900.0}
     base.update(params)
@@ -465,7 +474,7 @@ def _capability_worker(rank, rendezvous, arg_by_rank, out):
     try:
         core, rules = arg_by_rank[rank]
         applied = []
-        rt = reset_cache_policy_for_test(True, role_tokens=ROLES, **rules)
+        rt = _reset_rt(True, role_tokens=ROLES, **rules)
         tree_cache = _fake_tree_cache(_fake_core(_CORES[core], applied))
         outcome = _outcome(lambda: rt.attach(tree_cache, torch.distributed.group.WORLD))
         out.put((rank, (outcome, applied)))
@@ -566,7 +575,7 @@ def _cannot_act_worker(rank, rendezvous, arg_by_rank, out):
         rules = dict(rules)
         stats = rules.pop("_stats", True)
         applied = []
-        rt = reset_cache_policy_for_test(stats, role_tokens=ROLES, **rules)
+        rt = _reset_rt(stats, role_tokens=ROLES, **rules)
         tree_cache = _cache_of(kind, applied)
         outcome = _outcome(
             lambda: rt.attach(tree_cache, torch.distributed.group.WORLD, **kw)
@@ -1163,23 +1172,23 @@ class TestParamsAgreement(CustomTestCase):
         }
         for name, rules in rule_sets.items():
             with self.subTest(rules=name):
-                rt = reset_cache_policy_for_test(True, role_tokens=ROLES, **rules)
+                rt = _reset_rt(True, role_tokens=ROLES, **rules)
                 with self.assertRaises(RuntimeError) as ctx:
                     rt.attach(_fake_tree_cache(_fake_core(STAGE1_METHODS)))
                 self.assertIn("lacks methods the requested", str(ctx.exception))
                 self.assertIn(f"SimpleNamespace lacks {lacking[name]}.", str(ctx.exception))
                 self.assertFalse(rt.enabled)
-                rt = reset_cache_policy_for_test(True, role_tokens=ROLES, **rules)
+                rt = _reset_rt(True, role_tokens=ROLES, **rules)
                 with self.assertRaises(RuntimeError):
                     rt.attach(_fake_tree_cache(_fake_core(())))
-                rt = reset_cache_policy_for_test(True, role_tokens=ROLES, **rules)
+                rt = _reset_rt(True, role_tokens=ROLES, **rules)
                 self.assertTrue(rt.attach(_fake_tree_cache(_fake_core(POLICY_METHODS))))
                 # A cache without a tree core stops a requested
                 # rule (test_a_rule_that_cannot_act_stops_at_startup); a PD
                 # decode server turns the rules off and asks for no method.
-                rt = reset_cache_policy_for_test(True, role_tokens=ROLES, **rules)
+                rt = _reset_rt(True, role_tokens=ROLES, **rules)
                 self.assertFalse(rt.attach(SimpleNamespace(page_size=PAGE), pd_decode=True))
-                rt = reset_cache_policy_for_test(True, role_tokens=ROLES, **rules)
+                rt = _reset_rt(True, role_tokens=ROLES, **rules)
                 self.assertTrue(
                     rt.attach(_fake_tree_cache(_fake_core(CORE_METHODS_STATS)), pd_decode=True)
                 )
@@ -1222,7 +1231,7 @@ class TestParamsAgreement(CustomTestCase):
         }
         for name, rules in rule_sets.items():
             with self.subTest(rules=name):
-                rt = reset_cache_policy_for_test(True, role_tokens=ROLES, **rules)
+                rt = _reset_rt(True, role_tokens=ROLES, **rules)
                 with self.assertRaises(RuntimeError) as ctx:
                     rt.attach(no_mamba)
                 msg = str(ctx.exception)
@@ -1334,11 +1343,11 @@ class TestParamsAgreement(CustomTestCase):
         for name, rules in rule_sets.items():
             for kind, cause in causes.items():
                 with self.subTest(rules=name, cache=kind):
-                    rt = reset_cache_policy_for_test(True, role_tokens=ROLES, **rules)
+                    rt = _reset_rt(True, role_tokens=ROLES, **rules)
                     outcome = _outcome(lambda: rt.attach(_cache_of(kind)))
                     self.assertEqual(outcome, ("fail", "config", True))
                     with self.assertRaises(RuntimeError) as ctx:
-                        rt = reset_cache_policy_for_test(True, role_tokens=ROLES, **rules)
+                        rt = _reset_rt(True, role_tokens=ROLES, **rules)
                         rt.attach(_cache_of(kind))
                     msg = str(ctx.exception)
                     self.assertIn(f"This rank: {rt.requested_rules()} requested, but {cause}", msg)
@@ -1392,7 +1401,7 @@ class TestParamsAgreement(CustomTestCase):
             "no cut": {"boundary_kinds": frozenset("m"), "boundary_truncate": False},
         }.items():
             with self.subTest(rules=name):
-                rt = reset_cache_policy_for_test(True, role_tokens=ROLES, **rules)
+                rt = _reset_rt(True, role_tokens=ROLES, **rules)
                 with self.assertRaises(RuntimeError) as ctx:
                     rt.attach(_cache_of("tree"), chunked_prefill=False)
                 msg = str(ctx.exception)
@@ -1400,7 +1409,7 @@ class TestParamsAgreement(CustomTestCase):
                 self.assertIn("requested, but chunked prefill is off", msg)
                 self.assertNotIn("STATE_PIN", msg.split("This rank: ")[1])
                 self.assertFalse(rt.enabled)
-                rt = reset_cache_policy_for_test(True, role_tokens=ROLES, **rules)
+                rt = _reset_rt(True, role_tokens=ROLES, **rules)
                 self.assertTrue(rt.attach(_cache_of("tree"), chunked_prefill=True))
         rt = reset_cache_policy_for_test(True, state_pin=True)
         self.assertTrue(rt.attach(_cache_of("tree"), chunked_prefill=False))
@@ -1435,7 +1444,7 @@ class TestParamsAgreement(CustomTestCase):
         }.items():
             for kind in ("tree", "no_mamba", "disabled", "none"):
                 with self.subTest(rules=name, cache=kind):
-                    rt = reset_cache_policy_for_test(True, role_tokens=ROLES, **rules)
+                    rt = _reset_rt(True, role_tokens=ROLES, **rules)
                     with self.assertRaises(RuntimeError) as ctx:
                         rt.attach(_cache_of(kind))
                     msg = str(ctx.exception)
@@ -1455,7 +1464,7 @@ class TestParamsAgreement(CustomTestCase):
             "S1+m,p": {"state_pin": True, "boundary_kinds": frozenset("mp")},
         }.items():
             with self.subTest(starts=name):
-                rt = reset_cache_policy_for_test(True, role_tokens=ROLES, **rules)
+                rt = _reset_rt(True, role_tokens=ROLES, **rules)
                 self.assertTrue(rt.attach(_cache_of("tree")))
                 self.assertIn("p", rt.boundary_kinds)
         # Every rank stops, also one whose own config would start.
@@ -1491,7 +1500,7 @@ class TestParamsAgreement(CustomTestCase):
             "all": {"state_pin": True, "boundary_kinds": frozenset("cmhp"), "mid_states": True},
         }.items():
             with self.subTest(rules=name):
-                rt = reset_cache_policy_for_test(
+                rt = _reset_rt(
                     True, role_tokens=ROLES, boundary_truncate=False, **rules
                 )
                 with self.assertRaises(RuntimeError) as ctx:
@@ -1506,7 +1515,7 @@ class TestParamsAgreement(CustomTestCase):
                 self.assertIn("SGLANG_CACHE_POLICY_BOUNDARY_TRUNCATE=0 forbids the cut", msg)
                 self.assertFalse(rt.enabled)
                 # With the cut allowed the same rules start.
-                rt = reset_cache_policy_for_test(True, role_tokens=ROLES, **rules)
+                rt = _reset_rt(True, role_tokens=ROLES, **rules)
                 self.assertTrue(rt.attach(_cache_of("tree")))
                 self.assertTrue(rt.boundary_truncate)
         for name, rules in {
@@ -1515,7 +1524,7 @@ class TestParamsAgreement(CustomTestCase):
             "S4": {"mid_states": True},
         }.items():
             with self.subTest(no_cut_starts=name):
-                rt = reset_cache_policy_for_test(
+                rt = _reset_rt(
                     True, role_tokens=ROLES, boundary_truncate=False, **rules
                 )
                 self.assertTrue(rt.attach(_cache_of("tree")))
@@ -1575,7 +1584,7 @@ class TestParamsAgreement(CustomTestCase):
                     for stats in (True, False):
                         with self.subTest(stops=name, cache=kind, chunked=chunked, stats=stats):
                             applied = []
-                            rt = reset_cache_policy_for_test(
+                            rt = _reset_rt(
                                 stats, dryrun_on=True, role_tokens=ROLES, **rules
                             )
                             # assertLogs needs one record: the check is that no
@@ -1601,7 +1610,7 @@ class TestParamsAgreement(CustomTestCase):
                     for stats in (True, False):
                         with self.subTest(rules=name, cache=kind, chunked=chunked, stats=stats):
                             applied = []
-                            rt = reset_cache_policy_for_test(
+                            rt = _reset_rt(
                                 stats, dryrun_on=True, role_tokens=ROLES, **rules
                             )
                             with self.assertLogs(logger_name, level="WARNING") as logs:
@@ -1638,7 +1647,7 @@ class TestParamsAgreement(CustomTestCase):
         rt = reset_cache_policy_for_test(True)
         self.assertTrue(rt.attach(_cache_of("tree"), pd_decode=True))
         # The same rules on a server that extends still act or stop.
-        rt = reset_cache_policy_for_test(True, role_tokens=ROLES, **everything)
+        rt = _reset_rt(True, role_tokens=ROLES, **everything)
         self.assertTrue(rt.attach(_cache_of("tree")))
         self.assertEqual((rt.state_pin, rt.mid_states, rt.boundary_kinds), (True, True, frozenset("cmhp")))
         # Two decode ranks over the default disabled cache and over a decode
@@ -1686,7 +1695,7 @@ class TestParamsAgreement(CustomTestCase):
             msg,
         )
         self.assertFalse(rt.enabled)
-        rt = reset_cache_policy_for_test(True, role_tokens=ROLES, boundary_kinds=frozenset("cmhp"), mid_states=True)
+        rt = _reset_rt(True, role_tokens=ROLES, boundary_kinds=frozenset("cmhp"), mid_states=True)
         self.assertTrue(rt.attach(_cache_of("session")))
         rt = reset_cache_policy_for_test(True)
         self.assertTrue(rt.attach(_cache_of("session")))
@@ -1859,6 +1868,72 @@ class TestParamsAgreement(CustomTestCase):
 
         self.assertEqual(bindings.CACHE_POLICY_ABI, unified_tree_core.CACHE_POLICY_ABI)
         self.assertNotEqual(digests["python"], digests["rust"])
+
+    def test_a_switch_that_does_nothing_alone_stops_every_role(self):
+        """A switch whose only reader is off stops the server at startup on
+        every role, PD decode included, also when the policy is otherwise
+        off: EXTRA_STATES_L3 without m, h or S4, ROLE_TOKENS without m or h,
+        DRYRUN without the statistics, BOUNDARY_TRUNCATE=0 without c, m, h
+        or S4. With what it modifies set, it starts; with these switches
+        unset nothing changes."""
+        self.addCleanup(reset_cache_policy_for_test, False)
+        inert = {
+            "EXTRA_STATES_L3": (
+                {"SGLANG_CACHE_POLICY_EXTRA_STATES_L3": "1"},
+                {"SGLANG_CACHE_POLICY_EXTRA_STATES_L3": "1", "SGLANG_CACHE_POLICY_BOUNDARY_STATES": "c"},
+                {"SGLANG_CACHE_POLICY_EXTRA_STATES_L3": "1", "SGLANG_CACHE_POLICY_STATE_PIN": "1"},
+            ),
+            "ROLE_TOKENS": (
+                {"SGLANG_CACHE_POLICY_ROLE_TOKENS": "7,8"},
+                {"SGLANG_CACHE_POLICY_ROLE_TOKENS": "7,8", "SGLANG_CACHE_POLICY_MID_STATES": "1"},
+            ),
+            "DRYRUN": ({"SGLANG_CACHE_POLICY_DRYRUN": "1"},),
+            "BOUNDARY_TRUNCATE": (
+                {"SGLANG_CACHE_POLICY_BOUNDARY_TRUNCATE": "0"},
+                {"SGLANG_CACHE_POLICY_BOUNDARY_TRUNCATE": "0", "SGLANG_CACHE_POLICY_STATE_PIN": "1"},
+            ),
+        }
+        # (env, on: normal server, on: PD decode, which turns rules off and
+        # keeps the statistics only with SGLANG_CACHE_POLICY_STATS=1).
+        works = (
+            ({"SGLANG_CACHE_POLICY_EXTRA_STATES_L3": "1", "SGLANG_CACHE_POLICY_MID_STATES": "1"}, True, False),
+            ({"SGLANG_CACHE_POLICY_EXTRA_STATES_L3": "1", "SGLANG_CACHE_POLICY_BOUNDARY_STATES": "h", "SGLANG_CACHE_POLICY_ROLE_TOKENS": "7,8"}, True, False),
+            ({"SGLANG_CACHE_POLICY_ROLE_TOKENS": "7,8", "SGLANG_CACHE_POLICY_BOUNDARY_STATES": "m"}, True, False),
+            ({"SGLANG_CACHE_POLICY_DRYRUN": "1", "SGLANG_CACHE_POLICY_STATS": "1"}, True, True),
+            ({"SGLANG_CACHE_POLICY_DRYRUN": "1", "SGLANG_CACHE_POLICY_STATE_PIN": "1"}, True, False),
+            ({"SGLANG_CACHE_POLICY_BOUNDARY_TRUNCATE": "0", "SGLANG_CACHE_POLICY_MID_STATES": "1"}, True, False),
+            # The default value, and nothing set: off, as without this branch.
+            ({"SGLANG_CACHE_POLICY_BOUNDARY_TRUNCATE": "1"}, False, False),
+            ({}, False, False),
+        )
+
+        def attach(env, decode):
+            with patch.dict(os.environ):
+                _policy_env(env)
+                cache_policy_module._RUNTIME = None
+                return get_cache_policy().attach(_cache_of("tree"), None, pd_decode=decode)
+
+        for decode in (False, True):
+            for switch, envs_ in inert.items():
+                for env in envs_:
+                    with self.subTest(decode=decode, env=env):
+                        with self.assertRaises(RuntimeError) as ctx:
+                            attach(env, decode)
+                        msg = str(ctx.exception)
+                        self.assertIn("could not read its SGLANG_CACHE_POLICY", msg)
+                        self.assertIn(f"This rank: SGLANG_CACHE_POLICY_{switch}", msg)
+                        self.assertFalse(get_cache_policy().enabled)
+            for env, on_normal, on_decode in works:
+                with self.subTest(decode=decode, works=env):
+                    self.assertEqual(attach(env, decode), on_decode if decode else on_normal)
+        # One rank with an inert switch stops the other too.
+        self.assertEqual(
+            _run_two_ranks(
+                {0: ({}, False), 1: ({"SGLANG_CACHE_POLICY_DRYRUN": "1"}, False)},
+                _startup_worker,
+            ),
+            {0: ("fail", "config", False), 1: ("fail", "config", True)},
+        )
 
     def test_the_scheduler_checks_its_tp_and_pp_groups(self):
         """The scheduler hands `attach` its TP and PP CPU
@@ -2350,7 +2425,7 @@ class TestBoundaryPositions(CustomTestCase):
             parse_boundary_kinds("c,x")
 
     def _rt(self, kinds="h", **kw):
-        rt = reset_cache_policy_for_test(True, boundary_kinds=frozenset(kinds), role_tokens=ROLES, **kw)
+        rt = _reset_rt(True, boundary_kinds=frozenset(kinds), role_tokens=ROLES, **kw)
         rt.enabled = True
         rt.s2_grid = 16
         return rt
@@ -2696,7 +2771,7 @@ S2_OTHER = S2_PROMPT[:13] + [USER] + list(range(700, 718))
 
 class TestBoundaryStates(CustomTestCase):
     def _run(self, backend, kinds, mid=False, tracked=12, extra_l3=False, hicache=True):
-        rt = reset_cache_policy_for_test(
+        rt = _reset_rt(
             True,
             boundary_kinds=frozenset(kinds),
             role_tokens=ROLES,
@@ -2848,7 +2923,7 @@ class TestBoundaryStates(CustomTestCase):
         dropped, so a later extra state there counts again; a still-marked
         node is not counted twice."""
         self.addCleanup(reset_cache_policy_for_test, False)
-        rt = reset_cache_policy_for_test(
+        rt = _reset_rt(
             True, boundary_kinds=frozenset("h"), role_tokens=ROLES
         )
         rt.enabled = True
@@ -3170,7 +3245,7 @@ class TestBoundaryTruncation(CustomTestCase):
         from sglang.srt.server_args import ServerArgs, set_global_server_args_for_scheduler
 
         set_global_server_args_for_scheduler(ServerArgs(model_path="dummy"))
-        self.rt = reset_cache_policy_for_test(
+        self.rt = _reset_rt(
             True, boundary_kinds=frozenset("cmh"), boundary_truncate=True, role_tokens=ROLES
         )
         # White box: the runtime as attach leaves it on a grid-4 cache.
@@ -3715,7 +3790,7 @@ class TestBoundaryEndToEnd(CustomTestCase):
         return req.kv.mamba_last_track_seqlen
 
     def _serve(self, backend, kinds):
-        rt = reset_cache_policy_for_test(
+        rt = _reset_rt(
             True, boundary_kinds=frozenset(kinds), role_tokens=ROLES
         )
         cache, allocator, pool = _build(backend)
