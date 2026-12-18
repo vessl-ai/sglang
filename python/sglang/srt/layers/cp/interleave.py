@@ -28,6 +28,7 @@ After all-gather, tokens are restored to the original order:
 
 from __future__ import annotations
 
+import os
 from dataclasses import dataclass
 from typing import Any, List, Optional
 
@@ -69,6 +70,9 @@ def attn_cp_interleave_gather(hidden_states: torch.Tensor):
         )
     attn_cp_all_gather_into_tensor(gathered, hidden_states.contiguous())
     return gathered
+
+
+_HC_CP_COUNT_NO_SYNC = os.environ.get("SGLANG_HC_CP_COUNT_NO_SYNC", "") == "1"
 
 
 @dataclass
@@ -179,11 +183,18 @@ class InterleaveCPStrategy(ContextParallelStrategy):
         metadata = forward_batch.attn_cp_metadata
         if metadata.moe_local_token_count is None:
             lengths = metadata.per_rank_logical_token or metadata.per_rank_actual_token
-            metadata.moe_local_token_count = torch.tensor(
-                lengths[self.cp_rank],
-                dtype=torch.int32,
-                device=forward_batch.input_ids.device,
-            )
+            device = forward_batch.input_ids.device
+            if _HC_CP_COUNT_NO_SYNC:
+                # torch.tensor(int, device=cuda) is a 4-byte pageable H2D copy, which
+                # synchronizes the stream (once per forward); a fill kernel takes the
+                # value as an argument instead.
+                metadata.moe_local_token_count = torch.full(
+                    (), lengths[self.cp_rank], dtype=torch.int32, device=device
+                )
+            else:
+                metadata.moe_local_token_count = torch.tensor(
+                    lengths[self.cp_rank], dtype=torch.int32, device=device
+                )
         return metadata.moe_local_token_count
 
     def can_apply(self, num_tokens: int, forward_batch) -> bool:
