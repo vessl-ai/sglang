@@ -994,6 +994,40 @@ class TestParamsAgreement(CustomTestCase):
         p = load_cache_policy_params('{"s4_interval": 16384, "y_on": 3, "x_s": 1.5}')
         self.assertEqual((p.s4_interval, p.y_on, p.x_s), (16384, 3, 1.5))
 
+    def test_an_integer_beyond_the_bound_is_a_config_error(self):
+        """Every integer parameter is at most 2**53, below the 64-bit
+        unsigned integer the Rust tree core takes, so a value the Python
+        core accepts never fails at the binding (at setup, or by dropping an
+        observer summary block). It is rejected while the config is read, so
+        every rank reports it at startup."""
+        limit = cache_policy_module.INT_PARAM_LIMIT
+        self.assertEqual(limit, 2**53)
+        ints = [
+            f.name
+            for f in dataclasses.fields(CachePolicyParams)
+            if f.type in (int, "int")
+        ]
+        self.assertIn("kv_pin_tokens_device", ints)
+        for name in ints:
+            for value in (limit + 1, 2**64):
+                with (
+                    self.subTest(name=name, value=value),
+                    self.assertRaisesRegex(ValueError, rf"^{name} must be <= 2\*\*53 "),
+                ):
+                    load_cache_policy_params(f"{name}:{value}")
+        # The bound itself, where no other limit applies.
+        for name in (
+            "snapshot_top_k",
+            "evicted_cap",
+            "state_pin_slots",
+            "kv_pin_tokens_device",
+            "kv_pin_tokens_host",
+            "s4_interval",
+        ):
+            with self.subTest(name=name, value=limit):
+                params = load_cache_policy_params(f"{name}:{limit}")
+                self.assertEqual(getattr(params, name), limit)
+
     def test_a_float_that_is_not_finite_is_a_config_error(self):
         """Both config forms accept NaN and inf, and NaN passed
         the S4 range check (s4_burst:nan stopped S4 for good,
@@ -1975,6 +2009,11 @@ class TestParamsAgreement(CustomTestCase):
             {
                 "SGLANG_CACHE_POLICY_MID_STATES": "1",
                 "SGLANG_CACHE_POLICY": "s4_burst:nan",
+            },
+            # Beyond the integer bound (2**64 overflows the Rust core).
+            {
+                "SGLANG_CACHE_POLICY_STATE_PIN": "1",
+                "SGLANG_CACHE_POLICY": "state_pin_slots:18446744073709551616",
             },
         )
         for env in cases:

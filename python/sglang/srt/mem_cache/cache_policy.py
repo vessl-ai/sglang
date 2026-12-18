@@ -86,6 +86,14 @@ logger = logging.getLogger(__name__)
 # one restore cost per eviction).
 PIN_COST_BONUS_LIMIT = 2.0**40
 
+# The upper bound (inclusive) of every integer `CachePolicyParams` field. The
+# fields are counts, token budgets and token intervals, all far below it. The
+# Rust tree core takes them as 64-bit unsigned integers (usize), so a larger
+# value the Python core accepted would fail only there: at setup, or, for a
+# value read only by the observer's summary, by dropping that block. 2**53
+# also keeps every value exact as a float.
+INT_PARAM_LIMIT = 2**53
+
 
 @dataclasses.dataclass(frozen=True)
 class CachePolicyParams:
@@ -95,7 +103,8 @@ class CachePolicyParams:
 
     Every field is an ``int`` or a ``float``; `__post_init__` checks each
     and raises ``TypeError`` for a field of another type, so a new field
-    cannot skip the checks. A float field takes an int or a float and
+    cannot skip the checks. An int field is at most `INT_PARAM_LIMIT`
+    (2**53). A float field takes an int or a float and
     stores it as a float, so ``900`` and ``900.0`` give the same digest.
     Every float field must be finite: no field gives NaN or inf a meaning,
     and inf breaks the arithmetic the rules do (``inf - inf`` and
@@ -176,6 +185,12 @@ class CachePolicyParams:
             if not ok:
                 raise ValueError(
                     f"{field.name} must be {want}, got {type(value).__name__} {value!r}"
+                )
+            if want == "an integer" and value > INT_PARAM_LIMIT:
+                raise ValueError(
+                    f"{field.name} must be <= 2**53 ({INT_PARAM_LIMIT}), got "
+                    f"{value!r}: the Rust tree core takes it as a 64-bit "
+                    "unsigned integer, and no count or token budget comes near"
                 )
             if want == "a number":
                 try:
