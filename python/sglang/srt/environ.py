@@ -1054,27 +1054,28 @@ class Envs:
     # S4) call while serving (cache_policy.CORE_METHODS_*), stops every rank
     # with the same error. So does a switch that does nothing without another
     # (EXTRA_STATES_L3 without m, h or S4; ROLE_TOKENS without m or h; DRYRUN
-    # without STATS or a rule; STATS without a rule, and DRYRUN, without
-    # SGLANG_CACHE_OBS=1, which writes their only output; BOUNDARY_TRUNCATE=0
+    # without STATS or a rule; STATS=1 or DRYRUN=1 while SGLANG_CACHE_OBS is
+    # unset, since the observer writes their only output; BOUNDARY_TRUNCATE=0
     # without c, m, h or S4; SGLANG_CACHE_POLICY below with a key nothing set
-    # reads) and
-    # a requested rule that cannot act: kind p without m, h or S4, kind c
-    # with SGLANG_CACHE_POLICY_BOUNDARY_TRUNCATE=0 (these on every server, PD
-    # decode included), a cache without a tree core, --disable-radix-cache,
-    # S2/S4 without chunked prefill, S1 with --enable-session-radix-cache or
-    # with HiCache buffer mode or the external cache linker, S1 or S2/S4 on a
-    # tree without Mamba state, EXTRA_STATES_L3 on a server with no L3
-    # writer, any rule on an elastic-EP recover joiner
-    # (which cannot be checked against its serving peers; restart the whole
-    # server instead). With the policy on, ranks must also run the same tree
-    # core (Python or Rust) with the same cache-policy ABI version.
+    # reads) and a requested rule that cannot act: kind p without m, h or
+    # S4, kind c with SGLANG_CACHE_POLICY_BOUNDARY_TRUNCATE=0 (these on every
+    # server, PD decode included), a cache without a tree core,
+    # --disable-radix-cache, S2/S4 without chunked prefill, S1 with
+    # --enable-session-radix-cache or with HiCache buffer mode or the
+    # external cache linker, S1 or S2/S4 on a tree without Mamba state,
+    # EXTRA_STATES_L3 on a server with no L3 writer, any rule on an
+    # elastic-EP recover joiner (which cannot be checked against its serving
+    # peers; restart the whole server instead). With the policy on, ranks
+    # must also run the same tree core (Python or Rust) with the same
+    # cache-policy ABI version and the same SGLANG_CACHE_OBS.
     # A PD decode server, which never runs the rules (no prefill adder, no
     # extend), skips the other checks: it turns every requested rule off with
     # one warning, and the statistics with them unless
     # SGLANG_CACHE_POLICY_STATS=1 with SGLANG_CACHE_OBS=1 (without the
-    # observer they would write nothing there). A stats-only run on a cache
-    # without a tree core, or on a tree core without the statistics, stays
-    # off.
+    # observer they would write nothing there). This is the only case where
+    # STATS=1 without SGLANG_CACHE_OBS does not stop the server. A stats-only
+    # run on a cache without a tree core, or on a tree core without the
+    # statistics, stays off.
     SGLANG_CACHE_POLICY_STATS = EnvBool(False)
     # Policy parameters: inline JSON, "@/path.json", or a compact
     # key:value,key:value list (cache_policy.py, CachePolicyParams); empty
@@ -1104,7 +1105,8 @@ class Envs:
     # tree core with the rules, a tree with Mamba state, state_cost when
     # pin_cost_bonus is set, no --enable-session-radix-cache, and neither
     # HiCache buffer mode nor the external cache linker (they never issue the
-    # DRAM copy), or the server stops at startup. Without HiCache it pins only. Off: unchanged.
+    # DRAM copy), or the server stops at startup. Without HiCache it pins
+    # only. Off: unchanged.
     SGLANG_CACHE_POLICY_STATE_PIN = EnvBool(False)
     # Stage 2, S2: boundary states, a comma list of kinds:
     # c = cut a final extend at its branch point, so its state and the prompt

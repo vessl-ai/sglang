@@ -4,13 +4,14 @@ per-node reuse statistics (stage 1) and of the rules that act on them (stage
 
 The statistics only add output: with SGLANG_CACHE_POLICY_STATS=1 alone no
 cache decision changes. That output is the cache observer's
-(SGLANG_CACHE_OBS=1), so the statistics without a rule, and the dry run,
-stop the server at startup without it. The stage-2 rules change cache decisions: S1
-(SGLANG_CACHE_POLICY_STATE_PIN) pins the states of hot boundaries as an
-eviction class; S2 (SGLANG_CACHE_POLICY_BOUNDARY_STATES) and S4
-(SGLANG_CACHE_POLICY_MID_STATES) cut extends and publish extra states at
-structural boundaries and at fixed intervals, and boundary kind p keeps those
-states out of the per-path state cap. Every rank must make the same rule
+(SGLANG_CACHE_OBS=1), so SGLANG_CACHE_POLICY_STATS=1 and the dry run stop the
+server at startup while it is unset (a PD decode server with a rule turns the
+rules and the statistics off instead). The stage-2 rules change cache
+decisions: S1 (SGLANG_CACHE_POLICY_STATE_PIN) pins the states of hot
+boundaries as an eviction class; S2 (SGLANG_CACHE_POLICY_BOUNDARY_STATES)
+and S4 (SGLANG_CACHE_POLICY_MID_STATES) cut extends and publish extra states
+at structural boundaries and at fixed intervals, and boundary kind p keeps
+those states out of the per-path state cap. Every rank must make the same rule
 decisions, so the config is checked across ranks at startup
 (`CachePolicyRuntime.attach`).
 
@@ -139,10 +140,10 @@ class CachePolicyParams:
     # PIN_COST_BONUS_LIMIT). The defaults are starting points to tune: x_s
     # = 900 s should cover the typical gap before a long agentic session
     # returns; y_on = 4 decayed reuses marks a hot node, and y_off = 2 is
-    # that count after one half-life, a hysteresis of one half-life; f_on = 2 distinct continuations marks a
-    # shared boundary; state_pin_slots = 256 keeps the pins to a small share
-    # of a GPU Mamba pool; pin_period_s = 5 s keeps the recompute off the
-    # admission path.
+    # that count after one half-life, a hysteresis of one half-life; f_on =
+    # 2 distinct continuations marks a shared boundary; state_pin_slots =
+    # 256 keeps the pins to a small share of a GPU Mamba pool; pin_period_s
+    # = 5 s keeps the recompute off the admission path.
     x_s: float = 900.0
     y_off: float = 2.0
     f_off: int = 2
@@ -401,8 +402,9 @@ _STARTUP_REASONS = {
         "SGLANG_CACHE_POLICY_BOUNDARY_TRUNCATE=0), sets a switch that does "
         "nothing without another (EXTRA_STATES_L3 without m, h or S4; "
         "ROLE_TOKENS without m or h; DRYRUN without the statistics; "
-        "STATS without a rule, and DRYRUN, without SGLANG_CACHE_OBS=1, "
-        "their only output; BOUNDARY_TRUNCATE=0 without c, m, h or S4; "
+        "STATS=1 or DRYRUN=1 while SGLANG_CACHE_OBS is unset, since the "
+        "observer writes their only output (except STATS=1 with a rule on "
+        "a PD decode server); BOUNDARY_TRUNCATE=0 without c, m, h or S4; "
         "SGLANG_CACHE_POLICY without the statistics, or with a key whose "
         "only readers (S1, S4, the dry run, the cache observer) are off), "
         "runs a cache or server "
@@ -410,8 +412,8 @@ _STARTUP_REASONS = {
         "--disable-radix-cache, S2/S4 without chunked prefill, S1 with "
         "--enable-session-radix-cache, S1 with HiCache buffer mode or the "
         "external cache linker, S1 with pin_cost_bonus set but without "
-        "--radix-eviction-policy state_cost, EXTRA_STATES_L3 on a server with no L3 "
-        "writer), or is an elastic-EP recover joiner with a "
+        "--radix-eviction-policy state_cost, EXTRA_STATES_L3 on a server "
+        "with no L3 writer), or is an elastic-EP recover joiner with a "
         "rule requested; every rank must read the same, readable config, and "
         "a requested rule must be able to act"
     ),
@@ -532,7 +534,8 @@ def agree_across_ranks(
             "SGLANG_MAMBA_KEEP_FORK_STATES and SGLANG_HICACHE_GUARD_LOADED_SPAN "
             "unset); every rank must read the same SGLANG_CACHE_POLICY*, "
             "SGLANG_MAMBA_KEEP_FORK_STATES and SGLANG_HICACHE_GUARD_LOADED_SPAN "
-            "env, files and tokenizer, and, with the policy on, run the same "
+            "env, files and tokenizer, and, with the policy on, the same "
+            "SGLANG_CACHE_OBS, and run the same "
             "tree core (Python or Rust, see the 'Using the Python TreeCore' "
             "log line) with the same cache-policy ABI version "
             "(CACHE_POLICY_ABI)"
@@ -911,6 +914,9 @@ class CachePolicyRuntime:
                 "role_tokens": list(self.role_tokens or ()),
                 "s2_grid": self.s2_grid,
                 "s2_chunk": self.s2_chunk,
+                # Decides whether a release classifies the prompt tail it
+                # stamps into the tree (`on_release`).
+                "observer_on": self.observer_on,
                 **env_decision_switches(),
             },
         }
@@ -1096,7 +1102,9 @@ class CachePolicyRuntime:
         them and the cache observer (SGLANG_CACHE_OBS=1), their only output
         once no rule runs, is on. Requested statistics without the observer
         go too, and the same warning says so. Every other role stops at
-        startup where a rule cannot act (`_prepare`). A config that
+        startup where a rule cannot act (`_prepare`), and on
+        SGLANG_CACHE_POLICY_STATS=1 without the observer
+        (`_check_inert_switches`). A config that
         contradicts itself whatever the role (`_check_kind_combinations`)
         stops decode too, before this. Every decode rank has the same role
         and the same env, so every rank turns off the same."""
@@ -1140,16 +1148,20 @@ class CachePolicyRuntime:
             )
         )
 
-    def _check_inert_switches(self) -> None:
+    def _check_inert_switches(self, pd_decode: bool) -> None:
         """Switches that only modify another switch stop the server
         (`_StartupFailed`, STARTUP_CONFIG) when that other switch is unset,
-        and so do the statistics without a rule and the dry run while the
+        and so do SGLANG_CACHE_POLICY_STATS=1 and the dry run while the
         cache observer, their only output, is off, and SGLANG_CACHE_POLICY
-        keys whose readers are all off (`_inert_params`), on every role, PD decode included, and also when
-        the policy is off: such a switch does nothing, and an operator who
-        set it expects it to. From the switches as set, before anything
-        else in `_prepare`; nothing here applies while these switches are
-        unset."""
+        keys whose readers are all off (`_inert_params`). This holds on
+        every role, PD decode included, and also when the policy is off:
+        such a switch does nothing, and an operator who set it expects it
+        to. One exception: on a PD decode server (``pd_decode``) with a rule
+        requested, SGLANG_CACHE_POLICY_STATS=1 without the observer does not
+        stop; `_rules_off_on_decode` turns the rules and the statistics off
+        with one warning that says why. From the switches as set, before
+        anything else in `_prepare`; nothing here applies while these
+        switches are unset."""
         kinds = self.boundary_kinds
         extra = bool(kinds & {"m", "h"}) or self.mid_states
         inert = []
@@ -1171,11 +1183,16 @@ class CachePolicyRuntime:
                 "with the statistics, which are off (neither "
                 "SGLANG_CACHE_POLICY_STATS=1 nor a rule is set)"
             )
-        if self.stats_requested and not self.rules_requested and not self.observer_on:
+        # With a rule, the rule turns the statistics on by itself, so
+        # STATS=1 adds only the observer's output. A PD decode server turns
+        # the rules off instead (`_rules_off_on_decode`).
+        decode_downgrade = pd_decode and self.rules_requested
+        if self.stats_requested and not self.observer_on and not decode_downgrade:
             inert.append(
-                "SGLANG_CACHE_POLICY_STATS=1 without a rule writes the "
-                "statistics only through the cache observer "
-                "(SGLANG_CACHE_OBS=1), which is not set"
+                "SGLANG_CACHE_POLICY_STATS=1 writes the statistics only "
+                "through the cache observer (SGLANG_CACHE_OBS=1), which is "
+                "not set (a rule turns the statistics on by itself, without "
+                "SGLANG_CACHE_POLICY_STATS)"
             )
         if self.dryrun_requested and not self.observer_on:
             inert.append(
@@ -1286,9 +1303,11 @@ class CachePolicyRuntime:
         (`_check_inert_switches`, before anything else, also with the policy
         off), kind p without m, h or S4 and kind c without the cut
         (`_check_kind_combinations`); each stops every rank at startup on
-        every role. Then a PD decode server (``pd_decode``), which never runs
-        the code the rules need: it turns every requested rule off with one
-        warning (`_rules_off_on_decode`), the only downgrade. Then an
+        every role, except STATS=1 without the observer on a PD decode server
+        with a rule, which the downgrade below turns off. Then a PD decode
+        server (``pd_decode``), which never runs the code the rules need: it
+        turns every requested rule off with one warning
+        (`_rules_off_on_decode`), the only downgrade. Then an
         elastic-EP recover joiner (``recover_joiner``) with a rule still on
         stops: nothing can compare its config with its serving peers. Then
         whether the requested rules can act on this server. A rule the
@@ -1306,7 +1325,7 @@ class CachePolicyRuntime:
         for, and leaves a stats-only run off. Raises instead of returning
         False for anything that must stop the server; `attach` keeps it for
         the check."""
-        self._check_inert_switches()
+        self._check_inert_switches(pd_decode)
         if not self.stats_on:
             return False
         if self.rules_requested:
@@ -1382,10 +1401,13 @@ class CachePolicyRuntime:
         if self.observer_on:
             # The prompt-tail class a release stamps feeds only the observer's
             # output, so releases classify it only with the observer on
-            # (`on_release`). Every rank stamps it, so the ranks' trees stay
-            # the same, and reads the chat tokens for it here, once, instead
-            # of reading tokenizer.json on the serving path.
-            obs.special_ids()
+            # (`on_release`). Every rank stamps it, and the startup check
+            # makes every rank hold the same SGLANG_CACHE_OBS
+            # (`decision_config`), so the ranks' trees stay the same. Each
+            # rank reads the chat tokens for it here, once, instead of
+            # reading tokenizer.json on the serving path. Only the rank that
+            # writes the observer's lines warns about missing tokens.
+            obs.special_ids(quiet=not obs.writer())
         p = self.params
         _setup_call(
             tree_core.set_policy_params,

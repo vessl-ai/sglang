@@ -1180,6 +1180,33 @@ class TestParamsAgreement(CustomTestCase):
         self.assertEqual(len(seen_on), 3)
         self.assertEqual(len(seen_off), 3)
 
+    def test_ranks_that_disagree_on_the_cache_observer_stop_with_the_policy_on(
+        self,
+    ):
+        """With the policy on, SGLANG_CACHE_OBS decides whether a release
+        classifies the prompt tail it stamps into the tree, so it enters the
+        decision digest: two ranks with S1 that disagree on it stop at
+        startup. With the policy off it is not checked, as without the
+        policy."""
+        pin = {"SGLANG_CACHE_POLICY_STATE_PIN": "1"}
+        pin_obs = {**pin, "SGLANG_CACHE_OBS": "1"}
+        self.assertEqual(
+            _run_two_ranks([(pin_obs, False), (pin, False)], _startup_worker),
+            {0: "mismatch", 1: "mismatch"},
+        )
+        for env in (pin, pin_obs):
+            with self.subTest(same=env):
+                self.assertEqual(
+                    _run_two_ranks([(env, False), (env, False)], _startup_worker),
+                    {0: "on", 1: "on"},
+                )
+        self.assertEqual(
+            _run_two_ranks(
+                [({"SGLANG_CACHE_OBS": "1"}, False), ({}, False)], _startup_worker
+            ),
+            {0: "off", 1: "off"},
+        )
+
     def test_off_ranks_that_disagree_on_a_cache_switch_stop(self):
         """Two ranks with the policy off, one with
         SGLANG_MAMBA_KEEP_FORK_STATES=1, stop at startup."""
@@ -2200,13 +2227,15 @@ class TestParamsAgreement(CustomTestCase):
         """A switch whose only reader is off stops the server at startup on
         every role, PD decode included, also when the policy is otherwise
         off: EXTRA_STATES_L3 without m, h or S4, ROLE_TOKENS without m or h,
-        DRYRUN without the statistics, the statistics without a rule and
+        DRYRUN without the statistics, SGLANG_CACHE_POLICY_STATS=1 and
         DRYRUN without the cache observer (SGLANG_CACHE_OBS, their only
         output), BOUNDARY_TRUNCATE=0 without c, m, h or S4,
         SGLANG_CACHE_POLICY without the statistics or with a key whose
         readers (S1, S4, the dry run, the observer) are all off. With what it
         modifies set, it starts; with these switches unset nothing
-        changes."""
+        changes. SGLANG_CACHE_POLICY_STATS=1 with a rule and without the
+        observer stops every role but PD decode, which turns the rules and
+        the statistics off instead."""
         self.addCleanup(reset_cache_policy_for_test, False)
         # `_prepare` builds the observer from the env of a case.
         self.addCleanup(reset_cache_observer_for_test, False)
@@ -2235,7 +2264,7 @@ class TestParamsAgreement(CustomTestCase):
             "SGLANG_CACHE_POLICY_DRYRUN": ({"SGLANG_CACHE_POLICY_DRYRUN": "1"},),
             # The statistics alone, and the dry run, write only through the
             # cache observer.
-            "SGLANG_CACHE_POLICY_STATS=1 without a rule writes the statistics only through the cache observer (SGLANG_CACHE_OBS=1)": (
+            "SGLANG_CACHE_POLICY_STATS=1 writes the statistics only through the cache observer (SGLANG_CACHE_OBS=1)": (
                 {"SGLANG_CACHE_POLICY_STATS": "1"},
                 {
                     "SGLANG_CACHE_POLICY_STATS": "1",
@@ -2344,6 +2373,9 @@ class TestParamsAgreement(CustomTestCase):
             ),
             (stats, True, True),
             ({**stats, "SGLANG_CACHE_POLICY_DRYRUN": "1"}, True, True),
+            # STATS=1 with a rule and the observer: decode keeps the
+            # statistics when it turns the rule off.
+            ({**stats, "SGLANG_CACHE_POLICY_STATE_PIN": "1"}, True, True),
             (
                 {
                     "SGLANG_CACHE_POLICY_DRYRUN": "1",
@@ -2409,6 +2441,23 @@ class TestParamsAgreement(CustomTestCase):
             ({"SGLANG_CACHE_POLICY": ""}, False, False),
             ({}, False, False),
         )
+        # SGLANG_CACHE_POLICY_STATS=1 with a rule and without the observer: the
+        # rule turns the statistics on by itself, so the switch asks only for
+        # the observer's output, which is off. It stops every role but PD
+        # decode, which turns the rules and the statistics off with its one
+        # warning (`test_a_pd_decode_server_turns_off_rules_it_never_runs`).
+        stats_with_a_rule = (
+            {"SGLANG_CACHE_POLICY_STATS": "1", "SGLANG_CACHE_POLICY_STATE_PIN": "1"},
+            {"SGLANG_CACHE_POLICY_STATS": "1", "SGLANG_CACHE_POLICY_MID_STATES": "1"},
+            {
+                "SGLANG_CACHE_POLICY_STATS": "1",
+                "SGLANG_CACHE_POLICY_BOUNDARY_STATES": "c",
+            },
+        )
+        stats_inert = (
+            "SGLANG_CACHE_POLICY_STATS=1 writes the statistics only through "
+            "the cache observer (SGLANG_CACHE_OBS=1), which is not set"
+        )
 
         def attach(env, decode):
             # A server with L3, which EXTRA_STATES_L3 writes to, and the
@@ -2436,6 +2485,18 @@ class TestParamsAgreement(CustomTestCase):
                     self.assertEqual(
                         attach(env, decode), on_decode if decode else on_normal
                     )
+            for env in stats_with_a_rule:
+                with self.subTest(decode=decode, stats_with_a_rule=env):
+                    if decode:
+                        self.assertFalse(attach(env, decode))
+                        rt = get_cache_policy()
+                        self.assertFalse(rt.stats_on or rt.rules_requested)
+                    else:
+                        with self.assertRaises(RuntimeError) as ctx:
+                            attach(env, decode)
+                        msg = str(ctx.exception)
+                        self.assertIn(f"This rank: {stats_inert}", msg)
+                        self.assertFalse(get_cache_policy().enabled)
         # One rank with an inert switch stops the other too.
         self.assertEqual(
             _run_two_ranks(
@@ -2921,21 +2982,23 @@ class TestReleaseTail(CustomTestCase):
         self.addCleanup(reset_cache_policy_for_test, False)
         self.addCleanup(reset_cache_observer_for_test, False)
 
-    def _releases(self, backend, observer_on, ids, reads):
+    def _releases(self, backend, observer_on, ids, reads, writer=False):
         """S1 (a rule, which runs without the observer) on a real cache, on
-        a rank that does not write the observer's lines; tokenizer.json
-        reads are counted in ``reads``. The attach and two releases (A, C)
-        run inside the caller's log check. Returns the stamped classes."""
+        a rank that writes the observer's lines or not (``writer``);
+        tokenizer.json reads are counted in ``reads``. The attach and two
+        releases (A, C) run inside the caller's log check. Returns the
+        stamped classes."""
         obs = reset_cache_observer_for_test(observer_on)
-        obs._writer = False
+        obs._writer = writer
 
         def read_special_ids():
             reads.append(1)
             return dict(ids)
 
         with patch.object(cache_observer_module, "read_special_ids", read_special_ids):
+            # SGLANG_CACHE_POLICY_STATS unset: S1 turns the statistics on.
             rt = reset_cache_policy_for_test(
-                True, observer_on=observer_on, state_pin=True
+                False, observer_on=observer_on, state_pin=True
             )
             cache, allocator, pool = _build(backend)
             self.assertTrue(rt.attach(cache))
@@ -2966,15 +3029,23 @@ class TestReleaseTail(CustomTestCase):
 
     def test_a_tokenizer_without_the_glm_tokens_warns_once(self):
         """With the observer on and a tokenizer without the GLM chat tokens,
-        the CACHEOBS warning appears once (at startup), not per release."""
+        the CACHEOBS warning appears once (at startup), not per release, and
+        only on the rank that writes the observer's lines: every rank reads
+        the tokens, so a server with N ranks would log it N times."""
         for backend in BACKENDS:
-            with self.subTest(backend=backend):
+            with self.subTest(backend=backend, writer=True):
                 reads = []
                 with self.assertLogs(cache_observer_module.logger, "WARNING") as logs:
-                    stamped = self._releases(backend, True, {}, reads)
+                    stamped = self._releases(backend, True, {}, reads, writer=True)
                 self.assertEqual(len(reads), 1)
                 self.assertEqual(len(logs.records), 1, logs.output)
                 self.assertIn("CACHEOBS prompt tail", logs.output[0])
+                self.assertEqual(stamped, [0, 0])
+            with self.subTest(backend=backend, writer=False):
+                reads = []
+                with self.assertNoLogs(cache_observer_module.logger, "WARNING"):
+                    stamped = self._releases(backend, True, {}, reads)
+                self.assertEqual(len(reads), 1)
                 self.assertEqual(stamped, [0, 0])
 
 

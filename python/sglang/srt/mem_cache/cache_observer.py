@@ -275,7 +275,10 @@ class CacheObserver:
         self._last_use = np.zeros(pages, dtype=np.float64)
         self._uses = np.zeros(pages, dtype=np.int32)
 
-    def special_ids(self) -> dict[str, int]:
+    def special_ids(self, quiet: bool = False) -> dict[str, int]:
+        """The GLM chat token ids, read once and kept. Warns when some are
+        missing, unless ``quiet`` (a rank that does not write the
+        observer's lines, so the warning appears once per server)."""
         if self._special is not None:
             return self._special
         ids: dict[str, int] = {}
@@ -285,7 +288,7 @@ class CacheObserver:
         except Exception as e:  # observation only: never fail the engine
             why = repr(e)
         missing = [t for t in _ROLE_TOKENS + _TOOL_CALL_TOKENS if t not in ids]
-        if missing:
+        if missing and not quiet:
             logger.warning(
                 "CACHEOBS prompt tail and tool_call read GLM chat tokens; "
                 "missing %s%s, so they are null or partial for this model",
