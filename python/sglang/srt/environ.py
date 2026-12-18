@@ -1140,7 +1140,9 @@ class Envs:
     # cache or buffer mode, and the external cache linker). On without kind
     # m or h or S4, or on a server with no L3 writer (no
     # --hicache-storage-backend at startup and no external cache linker), the
-    # server stops at startup.
+    # server stops at startup. The L3 writer must be configured at startup:
+    # a storage backend attached later at runtime (the attach API,
+    # PUT /hicache/storage-backend) does not satisfy this check.
     SGLANG_CACHE_POLICY_EXTRA_STATES_L3 = EnvBool(False)
     SGLANG_HICACHE_FILE_BACKEND_STORAGE_DIR = EnvStr(None)
     # File-backend LRU eviction (opt-in; sizes accept SI/IEC suffixes, "0" disables).

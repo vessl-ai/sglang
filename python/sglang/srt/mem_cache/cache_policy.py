@@ -1625,7 +1625,9 @@ class CachePolicyRuntime:
         turning off, with the cause in this rank's error. So does
         SGLANG_CACHE_POLICY_EXTRA_STATES_L3=1 on a server with no L3 writer:
         it changes only what HiCache storage (cache or buffer mode) and the
-        external cache linker write to L3."""
+        external cache linker write to L3. The check sees only the writers
+        configured at startup; a storage backend attached later through the
+        runtime attach API does not count."""
         mamba = _mamba_component(tree_cache)
         if mamba is None:
             raise _StartupFailed(
@@ -1654,7 +1656,9 @@ class CachePolicyRuntime:
                     "has no L3 writer (no HiCache storage backend at startup, "
                     "--hicache-storage-backend, and no external cache "
                     "linker), so nothing reaches L3; start with one of them "
-                    "or unset it",
+                    "or unset it (a storage backend attached later through "
+                    "the runtime attach API does not satisfy this startup "
+                    "check)",
                 )
             )
         if self.boundary_kinds & {"m", "h"} and self.role_tokens is None:
