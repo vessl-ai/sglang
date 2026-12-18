@@ -131,7 +131,10 @@ def check_ready(model: torch.nn.Module) -> None:
             f"no MegaMoE weights, e.g. {missing[:3]}"
         )
     from sglang.srt.environ import envs
+    from sglang.srt.runtime_context import get_parallel
 
+    if get_parallel().tp_rank != 0:
+        return
     logger.info(
         "SGLANG_HC_GLM_MEGA_MOE applied: %d MoE layers run block-FP8 experts "
         "through DeepGEMM MegaMoE fp8xfp8 (%d built in this process), "
