@@ -65,6 +65,7 @@ from sglang.srt.managers.schedule_policy import (
     PrefillAdder,
     _PrefillAdmission,
 )
+from sglang.srt.mem_cache import cache_observer as cache_observer_module
 from sglang.srt.mem_cache import cache_policy as cache_policy_module
 from sglang.srt.mem_cache.base_prefix_cache import EvictParams, MatchPrefixParams
 from sglang.srt.mem_cache.buffer_mode.pipeline import (
@@ -375,12 +376,12 @@ def _reset_rt(stats, *args, role_tokens=None, **rules):
 
 def _rt(state_pin=True, **params):
     """A runtime with S1 and its thresholds. Without S1 only the keys the
-    statistics read are passed: a key that only S1 reads stops the server
-    at startup (`CachePolicyRuntime._check_inert_switches`)."""
+    cache observer reads are passed: a key that only S1 reads stops the
+    server at startup (`CachePolicyRuntime._check_inert_switches`)."""
     base = {"half_life_s": 600.0, "y_on": 2.0, "y_off": 1.0, "x_s": 900.0}
     base.update(params)
     if not state_pin:
-        base = {k: v for k, v in base.items() if "stats" in PARAM_READERS[k]}
+        base = {k: v for k, v in base.items() if "observer" in PARAM_READERS[k]}
     return reset_cache_policy_for_test(
         True, raw_params=json.dumps(base), state_pin=state_pin
     )
@@ -513,12 +514,13 @@ _POLICY_ENV = (
     "SGLANG_CACHE_POLICY_ROLE_TOKENS",
     "SGLANG_CACHE_POLICY_MID_STATES",
     "SGLANG_CACHE_POLICY_EXTRA_STATES_L3",
+    "SGLANG_CACHE_OBS",
 )
 
 
 def _policy_env(env):
-    """Set exactly ``env`` of the SGLANG_CACHE_POLICY* variables (the suite
-    may run with some of them set)."""
+    """Set exactly ``env`` of the SGLANG_CACHE_POLICY* variables and
+    SGLANG_CACHE_OBS (the suite may run with some of them set)."""
     for name in _POLICY_ENV:
         os.environ.pop(name, None)
     os.environ.update(env)
@@ -545,7 +547,9 @@ def _startup_worker(rank, rendezvous, arg_by_rank, out):
             os.path.join(tmp, f"params-{rank}.json"), os.path.join(tmp, "params.json")
         )
         _policy_env({k: v.format(dir=tmp) for k, v in env.items()})
+        # Both built from this case's env, as in a server process.
         cache_policy_module._RUNTIME = None
+        cache_observer_module._OBSERVER = None
         core = _fake_core(POLICY_METHODS)
         if raises:
 
@@ -1908,6 +1912,7 @@ class TestParamsAgreement(CustomTestCase):
         same error instead of waiting in the collective until the timeout."""
         good = {
             "SGLANG_CACHE_POLICY_STATS": "1",
+            "SGLANG_CACHE_OBS": "1",
             "SGLANG_CACHE_POLICY": "@{dir}/params.json",
         }
         missing = {**good, "SGLANG_CACHE_POLICY": "@{dir}/missing.json"}
@@ -2121,12 +2126,18 @@ class TestParamsAgreement(CustomTestCase):
         """A switch whose only reader is off stops the server at startup on
         every role, PD decode included, also when the policy is otherwise
         off: EXTRA_STATES_L3 without m, h or S4, ROLE_TOKENS without m or h,
-        DRYRUN without the statistics, BOUNDARY_TRUNCATE=0 without c, m, h
-        or S4, SGLANG_CACHE_POLICY without the statistics or with a key that
-        only an unset S1, S4 or dry run reads. With what it modifies set, it
-        starts; with these switches unset nothing changes."""
+        DRYRUN without the statistics, the statistics without a rule and
+        DRYRUN without the cache observer (SGLANG_CACHE_OBS, their only
+        output), BOUNDARY_TRUNCATE=0 without c, m, h or S4,
+        SGLANG_CACHE_POLICY without the statistics or with a key whose
+        readers (S1, S4, the dry run, the observer) are all off. With what it
+        modifies set, it starts; with these switches unset nothing
+        changes."""
         self.addCleanup(reset_cache_policy_for_test, False)
-        stats = {"SGLANG_CACHE_POLICY_STATS": "1"}
+        # `_prepare` builds the observer from the env of a case.
+        self.addCleanup(reset_cache_observer_for_test, False)
+        obs = {"SGLANG_CACHE_OBS": "1"}
+        stats = {"SGLANG_CACHE_POLICY_STATS": "1", **obs}
         # Keyed by the start of the error's detail.
         inert = {
             "SGLANG_CACHE_POLICY_EXTRA_STATES_L3": (
@@ -2148,6 +2159,26 @@ class TestParamsAgreement(CustomTestCase):
                 },
             ),
             "SGLANG_CACHE_POLICY_DRYRUN": ({"SGLANG_CACHE_POLICY_DRYRUN": "1"},),
+            # The statistics alone, and the dry run, write only through the
+            # cache observer.
+            "SGLANG_CACHE_POLICY_STATS=1 without a rule writes the statistics only through the cache observer (SGLANG_CACHE_OBS=1)": (
+                {"SGLANG_CACHE_POLICY_STATS": "1"},
+                {
+                    "SGLANG_CACHE_POLICY_STATS": "1",
+                    "SGLANG_CACHE_POLICY_DRYRUN": "1",
+                    "SGLANG_CACHE_POLICY": "snapshot_top_k:64",
+                },
+            ),
+            "SGLANG_CACHE_POLICY_DRYRUN=1 writes what the rules would do only through the cache observer (SGLANG_CACHE_OBS=1)": (
+                {
+                    "SGLANG_CACHE_POLICY_DRYRUN": "1",
+                    "SGLANG_CACHE_POLICY_STATE_PIN": "1",
+                },
+                {
+                    "SGLANG_CACHE_POLICY_DRYRUN": "1",
+                    "SGLANG_CACHE_POLICY_MID_STATES": "1",
+                },
+            ),
             "SGLANG_CACHE_POLICY_BOUNDARY_TRUNCATE": (
                 {"SGLANG_CACHE_POLICY_BOUNDARY_TRUNCATE": "0"},
                 {
@@ -2176,6 +2207,25 @@ class TestParamsAgreement(CustomTestCase):
                 {
                     "SGLANG_CACHE_POLICY_STATE_PIN": "1",
                     "SGLANG_CACHE_POLICY": "kv_pin_tokens_host:1",
+                },
+            ),
+            # Keys only the observer reads, with a rule and no observer.
+            "SGLANG_CACHE_POLICY sets gap_alpha, snapshot_top_k, read only with SGLANG_CACHE_OBS=1": (
+                {
+                    "SGLANG_CACHE_POLICY_STATE_PIN": "1",
+                    "SGLANG_CACHE_POLICY": "gap_alpha:0.5,snapshot_top_k:8",
+                },
+            ),
+            "SGLANG_CACHE_POLICY sets evicted_cap, read only with SGLANG_CACHE_OBS=1": (
+                {
+                    "SGLANG_CACHE_POLICY_MID_STATES": "1",
+                    "SGLANG_CACHE_POLICY": "evicted_cap:100",
+                },
+            ),
+            "SGLANG_CACHE_POLICY sets half_life_s, read only with SGLANG_CACHE_POLICY_STATE_PIN=1 (S1) or SGLANG_CACHE_OBS=1": (
+                {
+                    "SGLANG_CACHE_POLICY_MID_STATES": "1",
+                    "SGLANG_CACHE_POLICY": "half_life_s:30",
                 },
             ),
             "SGLANG_CACHE_POLICY sets s4_interval, read only with SGLANG_CACHE_POLICY_MID_STATES=1 (S4)": (
@@ -2217,15 +2267,13 @@ class TestParamsAgreement(CustomTestCase):
                 True,
                 False,
             ),
-            (
-                {"SGLANG_CACHE_POLICY_DRYRUN": "1", "SGLANG_CACHE_POLICY_STATS": "1"},
-                True,
-                True,
-            ),
+            (stats, True, True),
+            ({**stats, "SGLANG_CACHE_POLICY_DRYRUN": "1"}, True, True),
             (
                 {
                     "SGLANG_CACHE_POLICY_DRYRUN": "1",
                     "SGLANG_CACHE_POLICY_STATE_PIN": "1",
+                    **obs,
                 },
                 True,
                 False,
@@ -2263,6 +2311,15 @@ class TestParamsAgreement(CustomTestCase):
                 },
                 True,
                 True,
+            ),
+            # S1 reads half_life_s without the observer.
+            (
+                {
+                    "SGLANG_CACHE_POLICY_STATE_PIN": "1",
+                    "SGLANG_CACHE_POLICY": "half_life_s:30",
+                },
+                True,
+                False,
             ),
             (
                 {
@@ -2320,7 +2377,7 @@ class TestParamsAgreement(CustomTestCase):
             with self.subTest(key=key):
                 self.assertTrue(readers)
                 self.assertLessEqual(
-                    set(readers), {"stats", "dryrun", "state_pin", "mid_states"}
+                    set(readers), {"observer", "dryrun", "state_pin", "mid_states"}
                 )
 
     def test_s1_with_buffer_mode_or_the_linker_stops_at_startup(self):

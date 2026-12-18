@@ -3,7 +3,9 @@ per-node reuse statistics (stage 1) and of the rules that act on them (stage
 2).
 
 The statistics only add output: with SGLANG_CACHE_POLICY_STATS=1 alone no
-cache decision changes. The stage-2 rules change cache decisions: S1
+cache decision changes. That output is the cache observer's
+(SGLANG_CACHE_OBS=1), so the statistics without a rule, and the dry run,
+stop the server at startup without it. The stage-2 rules change cache decisions: S1
 (SGLANG_CACHE_POLICY_STATE_PIN) pins the states of hot boundaries as an
 eviction class; S2 (SGLANG_CACHE_POLICY_BOUNDARY_STATES) and S4
 (SGLANG_CACHE_POLICY_MID_STATES) cut extends and publish extra states at
@@ -283,17 +285,25 @@ def read_cache_policy_keys(raw: Optional[str]) -> dict[str, Any]:
 
 
 # What reads each SGLANG_CACHE_POLICY key while serving, for
-# `CachePolicyRuntime._check_inert_switches`: "stats" the statistics (on with
-# SGLANG_CACHE_POLICY_STATS=1 or any rule; `_prepare`, `summary_blocks`),
-# "dryrun" SGLANG_CACHE_POLICY_DRYRUN=1 (`summary_blocks`), "state_pin" S1
-# (`_apply_rules`, `tick`, the tree core's pin and path-cap code), "mid_states"
-# S4 (`_boundaries_of`, `_s4_budget_left`). Boundary kinds c, m, h and p read
-# no key. Every `CachePolicyParams` field is listed.
+# `CachePolicyRuntime._check_inert_switches`. A key takes effect when one of
+# its readers is on:
+# - "observer": the cache observer (SGLANG_CACHE_OBS=1), with the statistics
+#   on. The statistics have no output but the observer's lines (the req
+#   line's reuse block, the summary's nodestats and policy blocks,
+#   `summary_blocks`, and the eviction export they drain), and no rule reads
+#   these keys.
+# - "dryrun": SGLANG_CACHE_POLICY_DRYRUN=1 (`summary_blocks`). Its output is
+#   a block of the observer's summary, so it needs SGLANG_CACHE_OBS=1 too.
+# - "state_pin": S1 (`_apply_rules`, `tick`, the tree core's pin and
+#   path-cap code; half_life_s through the decayed counts S1 pins by).
+# - "mid_states": S4 (`_boundaries_of`, `_s4_budget_left`).
+# Boundary kinds c, m, h and p read no key. Every `CachePolicyParams` field
+# is listed.
 PARAM_READERS: dict[str, tuple[str, ...]] = {
-    "half_life_s": ("stats",),
-    "gap_alpha": ("stats",),
-    "snapshot_top_k": ("stats",),
-    "evicted_cap": ("stats",),
+    "half_life_s": ("state_pin", "observer"),
+    "gap_alpha": ("observer",),
+    "snapshot_top_k": ("observer",),
+    "evicted_cap": ("observer",),
     "y_on": ("state_pin", "dryrun"),
     "f_on": ("state_pin", "dryrun"),
     "state_pin_slots": ("state_pin", "dryrun"),
@@ -310,8 +320,9 @@ PARAM_READERS: dict[str, tuple[str, ...]] = {
     "s4_burst": ("mid_states",),
 }
 _READER_SWITCHES = {
+    "observer": "SGLANG_CACHE_OBS=1 (the only output of the statistics)",
     "state_pin": "SGLANG_CACHE_POLICY_STATE_PIN=1 (S1)",
-    "dryrun": "SGLANG_CACHE_POLICY_DRYRUN=1",
+    "dryrun": "SGLANG_CACHE_POLICY_DRYRUN=1 (with SGLANG_CACHE_OBS=1)",
     "mid_states": "SGLANG_CACHE_POLICY_MID_STATES=1 (S4)",
 }
 
@@ -376,9 +387,11 @@ _STARTUP_REASONS = {
         "SGLANG_CACHE_POLICY_BOUNDARY_TRUNCATE=0), sets a switch that does "
         "nothing without another (EXTRA_STATES_L3 without m, h or S4; "
         "ROLE_TOKENS without m or h; DRYRUN without the statistics; "
-        "BOUNDARY_TRUNCATE=0 without c, m, h or S4; SGLANG_CACHE_POLICY "
-        "without the statistics, or with a key that only S1, S4 or the dry "
-        "run reads while that switch is unset), runs a cache or server "
+        "STATS without a rule, and DRYRUN, without SGLANG_CACHE_OBS=1, "
+        "their only output; BOUNDARY_TRUNCATE=0 without c, m, h or S4; "
+        "SGLANG_CACHE_POLICY without the statistics, or with a key whose "
+        "only readers (S1, S4, the dry run, the cache observer) are off), "
+        "runs a cache or server "
         "option on which a requested rule cannot act (no tree core, "
         "--disable-radix-cache, S2/S4 without chunked prefill, S1 with "
         "--enable-session-radix-cache, S1 with HiCache buffer mode or the "
@@ -788,6 +801,7 @@ class CachePolicyRuntime:
         role_tokens: Optional[tuple[int, ...]] = None,
         mid_states: bool = False,
         extra_states_l3: bool = False,
+        observer_on: bool = False,
     ):
         kinds = frozenset(boundary_kinds)
         # The statistics as asked for (SGLANG_CACHE_POLICY_STATS). A rule
@@ -798,6 +812,10 @@ class CachePolicyRuntime:
         # (the fields below combine them with other switches).
         self.dryrun_requested = dryrun_on
         self.truncate_requested = boundary_truncate
+        # Whether the cache observer is on (SGLANG_CACHE_OBS=1): the
+        # statistics and the dry run write their output only through it. The
+        # env value, the same on every rank, not whether this rank writes.
+        self.observer_on = observer_on
         stats_on = stats_on or state_pin or bool(kinds) or mid_states
         self.stats_on = stats_on
         self.state_pin = state_pin
@@ -1097,8 +1115,9 @@ class CachePolicyRuntime:
     def _check_inert_switches(self) -> None:
         """Switches that only modify another switch stop the server
         (`_StartupFailed`, STARTUP_CONFIG) when that other switch is unset,
-        and so do SGLANG_CACHE_POLICY keys that only an unset switch reads
-        (`_inert_params`), on every role, PD decode included, and also when
+        and so do the statistics without a rule and the dry run while the
+        cache observer, their only output, is off, and SGLANG_CACHE_POLICY
+        keys whose readers are all off (`_inert_params`), on every role, PD decode included, and also when
         the policy is off: such a switch does nothing, and an operator who
         set it expects it to. From the switches as set, before anything
         else in `_prepare`; nothing here applies while these switches are
@@ -1124,6 +1143,18 @@ class CachePolicyRuntime:
                 "with the statistics, which are off (neither "
                 "SGLANG_CACHE_POLICY_STATS=1 nor a rule is set)"
             )
+        if self.stats_requested and not self.rules_requested and not self.observer_on:
+            inert.append(
+                "SGLANG_CACHE_POLICY_STATS=1 without a rule writes the "
+                "statistics only through the cache observer "
+                "(SGLANG_CACHE_OBS=1), which is not set"
+            )
+        if self.dryrun_requested and not self.observer_on:
+            inert.append(
+                "SGLANG_CACHE_POLICY_DRYRUN=1 writes what the rules would do "
+                "only through the cache observer (SGLANG_CACHE_OBS=1), which "
+                "is not set"
+            )
         if not self.truncate_requested and not self.boundary_states:
             inert.append(
                 "SGLANG_CACHE_POLICY_BOUNDARY_TRUNCATE=0 changes only how "
@@ -1143,8 +1174,8 @@ class CachePolicyRuntime:
     def _inert_params(self) -> list[str]:
         """What `_check_inert_switches` reports for SGLANG_CACHE_POLICY: set
         while the statistics are off (nothing reads any key), or setting a
-        key that only a switch which is not set reads (`PARAM_READERS`).
-        A key set to its default value counts as set."""
+        key whose readers (`PARAM_READERS`: a switch, or the cache observer)
+        are all off. A key set to its default value counts as set."""
         if not self.params_set:
             return []
         if not self.stats_on:
@@ -1154,8 +1185,8 @@ class CachePolicyRuntime:
                 "SGLANG_CACHE_POLICY_STATS=1 nor a rule is set)"
             ]
         on = {
-            "stats": True,
-            "dryrun": self.dryrun_on,
+            "observer": self.observer_on,
+            "dryrun": self.dryrun_on and self.observer_on,
             "state_pin": self.state_pin,
             "mid_states": self.mid_states,
         }
@@ -2119,6 +2150,7 @@ def _runtime_from_env() -> CachePolicyRuntime:
         role_tokens=parse_role_tokens(envs.SGLANG_CACHE_POLICY_ROLE_TOKENS.get()),
         mid_states=bool(envs.SGLANG_CACHE_POLICY_MID_STATES.get()),
         extra_states_l3=bool(envs.SGLANG_CACHE_POLICY_EXTRA_STATES_L3.get()),
+        observer_on=bool(envs.SGLANG_CACHE_OBS.get()),
     )
 
 
@@ -2126,9 +2158,15 @@ def reset_cache_policy_for_test(
     stats_on: bool,
     dryrun_on: bool = False,
     raw_params: Optional[str] = None,
+    observer_on: bool = True,
     **rules,
 ) -> CachePolicyRuntime:
+    """A fresh process runtime. ``observer_on`` (SGLANG_CACHE_OBS) defaults
+    to on, as on a server that writes the statistics; a test of what needs
+    the observer passes False."""
     global _RUNTIME, _STAMP_ON
-    _RUNTIME = CachePolicyRuntime(stats_on, dryrun_on, raw_params, **rules)
+    _RUNTIME = CachePolicyRuntime(
+        stats_on, dryrun_on, raw_params, observer_on=observer_on, **rules
+    )
     _STAMP_ON = _RUNTIME.stats_on
     return _RUNTIME

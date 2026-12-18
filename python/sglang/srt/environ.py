@@ -1054,8 +1054,10 @@ class Envs:
     # S4) call while serving (cache_policy.CORE_METHODS_*), stops every rank
     # with the same error. So does a switch that does nothing without another
     # (EXTRA_STATES_L3 without m, h or S4; ROLE_TOKENS without m or h; DRYRUN
-    # without STATS or a rule; BOUNDARY_TRUNCATE=0 without c, m, h or S4;
-    # SGLANG_CACHE_POLICY below with a key nothing set reads) and
+    # without STATS or a rule; STATS without a rule, and DRYRUN, without
+    # SGLANG_CACHE_OBS=1, which writes their only output; BOUNDARY_TRUNCATE=0
+    # without c, m, h or S4; SGLANG_CACHE_POLICY below with a key nothing set
+    # reads) and
     # a requested rule that cannot act: kind p without m, h or S4, kind c
     # with SGLANG_CACHE_POLICY_BOUNDARY_TRUNCATE=0 (these on every server, PD
     # decode included), a cache without a tree core, --disable-radix-cache,
@@ -1075,15 +1077,18 @@ class Envs:
     # key:value,key:value list (cache_policy.py, CachePolicyParams); empty
     # keeps the defaults. Read whenever set: a value that cannot be read
     # stops the server at startup, and so does a value set while the
-    # statistics are off, or a key that only an unset switch reads
-    # (cache_policy.PARAM_READERS: x_s, y_off, f_off, pin_period_s and
-    # pin_cost_bonus need STATE_PIN; kv_pin_tokens_device, kv_pin_tokens_host
-    # and s2_min_fanout need DRYRUN; y_on, f_on and state_pin_slots need
-    # STATE_PIN or DRYRUN; s4_* need MID_STATES).
+    # statistics are off, or a key whose readers are all off
+    # (cache_policy.PARAM_READERS: gap_alpha, snapshot_top_k and evicted_cap
+    # need SGLANG_CACHE_OBS; half_life_s needs STATE_PIN or SGLANG_CACHE_OBS;
+    # x_s, y_off, f_off, pin_period_s and pin_cost_bonus need STATE_PIN;
+    # kv_pin_tokens_device, kv_pin_tokens_host and s2_min_fanout need DRYRUN
+    # with SGLANG_CACHE_OBS; y_on, f_on and state_pin_slots need STATE_PIN or
+    # DRYRUN with SGLANG_CACHE_OBS; s4_* need MID_STATES).
     SGLANG_CACHE_POLICY = EnvStr("")
     # Also log what the stage-2/3 rules (S1 state pins, K1 KV pins, S2
     # boundary states) would do, as counts and digests; acts on nothing.
-    # Needs the statistics (SGLANG_CACHE_POLICY_STATS=1 or a rule), or the
+    # Needs the statistics (SGLANG_CACHE_POLICY_STATS=1 or a rule) and
+    # SGLANG_CACHE_OBS=1 (the summary block is its only output), or the
     # server stops at startup.
     SGLANG_CACHE_POLICY_DRYRUN = EnvBool(False)
     # Stage 2, S1: pin the states of hot boundaries (an eviction class, not a
