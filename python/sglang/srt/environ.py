@@ -1063,8 +1063,9 @@ class Envs:
     # SGLANG_CACHE_POLICY_STATS=1. A stats-only run on a cache without a tree
     # core, or on a tree core without the statistics, stays off.
     SGLANG_CACHE_POLICY_STATS = EnvBool(False)
-    # Policy parameters: inline JSON or "@/path.json" (cache_policy.py,
-    # CachePolicyParams); empty keeps the defaults.
+    # Policy parameters: inline JSON, "@/path.json", or a compact
+    # key:value,key:value list (cache_policy.py, CachePolicyParams); empty
+    # keeps the defaults.
     SGLANG_CACHE_POLICY = EnvStr("")
     # Also log what the stage-2/3 rules (S1 state pins, K1 KV pins, S2
     # boundary states) would do, as counts and digests; acts on nothing.
