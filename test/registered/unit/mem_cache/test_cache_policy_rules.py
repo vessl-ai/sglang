@@ -2336,9 +2336,11 @@ class TestParamsAgreement(CustomTestCase):
         )
 
         def attach(env, decode):
-            # A server with L3, which EXTRA_STATES_L3 writes to.
+            # A server with L3, which EXTRA_STATES_L3 writes to, and the
+            # state_cost Mamba walk, which reads pin_cost_bonus.
             cache = _cache_of("tree")
             cache.enable_storage = True
+            cache.components[MAMBA].state_cost = object()
             with patch.dict(os.environ):
                 _policy_env(env)
                 cache_policy_module._RUNTIME = None
@@ -2425,6 +2427,47 @@ class TestParamsAgreement(CustomTestCase):
                     with self.assertRaises(RuntimeError) as ctx:
                         rt.attach(cache)
                     self.assertIn("has no L3 writer", str(ctx.exception))
+
+    def test_pin_cost_bonus_without_state_cost_stops_at_startup(self):
+        """S1 adds pin_cost_bonus to a pinned state's eviction priority only
+        under --radix-eviction-policy state_cost; the default LRU Mamba walk
+        never reads it, so S1 with the key stops at startup there. Under
+        state_cost it starts, S1 without the key starts on the LRU walk, and
+        a PD decode server turns S1 off instead."""
+        self.addCleanup(reset_cache_policy_for_test, False)
+
+        def s1(raw, stats=True):
+            return reset_cache_policy_for_test(stats, raw_params=raw, state_pin=True)
+
+        with self.subTest(walk="lru"):
+            rt = s1("pin_cost_bonus:1e6")
+            with self.assertRaises(RuntimeError) as ctx:
+                rt.attach(_cache_of("tree"))
+            msg = str(ctx.exception)
+            self.assertIn("could not read its SGLANG_CACHE_POLICY", msg)
+            self.assertIn("This rank: SGLANG_CACHE_POLICY sets pin_cost_bonus", msg)
+            self.assertIn("--radix-eviction-policy state_cost", msg)
+            self.assertFalse(rt.enabled)
+        with self.subTest(walk="state_cost"):
+            cache = _cache_of("tree")
+            cache.components[MAMBA].state_cost = object()
+            self.assertTrue(s1("pin_cost_bonus:1e6").attach(cache))
+        with self.subTest(walk="lru", key="absent"):
+            self.assertTrue(s1("x_s:100").attach(_cache_of("tree")))
+        with self.subTest(walk="lru", role="decode"):
+            rt = s1("pin_cost_bonus:1e6", stats=False)
+            self.assertFalse(rt.attach(_cache_of("tree"), pd_decode=True))
+        # The real cache's Mamba component under the default LRU walk.
+        for backend in BACKENDS:
+            with self.subTest(backend=backend):
+                cache, _, _ = _build(backend)
+                self.assertIsNone(cache.components[MAMBA].state_cost)
+                with self.assertRaises(RuntimeError) as ctx:
+                    _rt(pin_cost_bonus=1e6).attach(cache)
+                self.assertIn(
+                    "This rank: SGLANG_CACHE_POLICY sets pin_cost_bonus",
+                    str(ctx.exception),
+                )
 
     def test_every_policy_parameter_names_what_reads_it(self):
         """The inert check of SGLANG_CACHE_POLICY knows what reads every

@@ -297,8 +297,10 @@ def read_cache_policy_keys(raw: Optional[str]) -> dict[str, Any]:
 # - "state_pin": S1 (`_apply_rules`, `tick`, the tree core's pin and
 #   path-cap code; half_life_s through the decayed counts S1 pins by).
 # - "mid_states": S4 (`_boundaries_of`, `_s4_budget_left`).
-# Boundary kinds c, m, h and p read no key. Every `CachePolicyParams` field
-# is listed.
+# Boundary kinds c, m, h and p read no key. pin_cost_bonus also needs
+# --radix-eviction-policy state_cost (only the state_cost Mamba walk reads
+# it), which the server's cache tells, so `_check_state_pin_inputs` checks
+# that. Every `CachePolicyParams` field is listed.
 PARAM_READERS: dict[str, tuple[str, ...]] = {
     "half_life_s": ("state_pin", "observer"),
     "gap_alpha": ("observer",),
@@ -395,7 +397,8 @@ _STARTUP_REASONS = {
         "option on which a requested rule cannot act (no tree core, "
         "--disable-radix-cache, S2/S4 without chunked prefill, S1 with "
         "--enable-session-radix-cache, S1 with HiCache buffer mode or the "
-        "external cache linker, EXTRA_STATES_L3 on a server with no L3 "
+        "external cache linker, S1 with pin_cost_bonus set but without "
+        "--radix-eviction-policy state_cost, EXTRA_STATES_L3 on a server with no L3 "
         "writer), or is an elastic-EP recover joiner with a "
         "rule requested; every rank must read the same, readable config, and "
         "a requested rule must be able to act"
@@ -1372,10 +1375,12 @@ class CachePolicyRuntime:
 
     def _check_state_pin_inputs(self, tree_cache, tree_core) -> None:
         """S1 inputs: a tree with Mamba state (S1 pins Mamba states, as
-        S2/S4 add them) and no session radix cache. With session references
+        S2/S4 add them), the state_cost Mamba walk when SGLANG_CACHE_POLICY
+        sets pin_cost_bonus (the default LRU walk never reads it), and no
+        session radix cache. With session references
         (Python tree core only; the Rust core refuses them) the device and
         host Mamba walks take the base path and evict pinned states like any
-        other, so S1 would run without protecting a pin. Either stops the
+        other, so S1 would run without protecting a pin. Each stops the
         server (`_StartupFailed`, STARTUP_CONFIG).
 
         S1 also backs up each pinned GPU-only state to DRAM
@@ -1385,12 +1390,27 @@ class CachePolicyRuntime:
         tier: S1 pins only, which is logged once here, and the tick does not
         count those states as missing a copy (``pin_dram_copy``)."""
         name = type(tree_cache).__name__
-        if _mamba_component(tree_cache) is None:
+        mamba = _mamba_component(tree_cache)
+        if mamba is None:
             raise _StartupFailed(
                 StartupFailure(
                     STARTUP_CONFIG,
                     "SGLANG_CACHE_POLICY_STATE_PIN (S1) pins Mamba states, but "
                     f"{name} holds no Mamba state; unset it for this model",
+                )
+            )
+        if (
+            "pin_cost_bonus" in self.params_keys
+            and getattr(mamba, "state_cost", None) is None
+        ):
+            raise _StartupFailed(
+                StartupFailure(
+                    STARTUP_CONFIG,
+                    "SGLANG_CACHE_POLICY sets pin_cost_bonus, which S1 adds to "
+                    "a pinned state's eviction priority only under "
+                    "--radix-eviction-policy state_cost, and this server runs "
+                    "the LRU Mamba eviction walk, which never reads it; run "
+                    "state_cost or drop the key",
                 )
             )
         if (

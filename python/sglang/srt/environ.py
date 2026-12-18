@@ -1081,7 +1081,8 @@ class Envs:
     # statistics are off, or a key whose readers are all off
     # (cache_policy.PARAM_READERS: gap_alpha, snapshot_top_k and evicted_cap
     # need SGLANG_CACHE_OBS; half_life_s needs STATE_PIN or SGLANG_CACHE_OBS;
-    # x_s, y_off, f_off, pin_period_s and pin_cost_bonus need STATE_PIN;
+    # x_s, y_off, f_off, pin_period_s and pin_cost_bonus need STATE_PIN, and
+    # pin_cost_bonus also --radix-eviction-policy state_cost;
     # kv_pin_tokens_device, kv_pin_tokens_host and s2_min_fanout need DRYRUN
     # with SGLANG_CACHE_OBS; y_on, f_on and state_pin_slots need STATE_PIN or
     # DRYRUN with SGLANG_CACHE_OBS; s4_* need MID_STATES).
@@ -1096,11 +1097,12 @@ class Envs:
     # lock: the Mamba walks take pinned states, lowest value first, only when
     # nothing else is left) and back up each pinned GPU-only state to DRAM.
     # Thresholds in SGLANG_CACHE_POLICY (x_s, y_on/y_off, f_on/f_off,
-    # state_pin_slots, pin_period_s). Turns the statistics on. Needs a tree
-    # core with the rules, a tree with Mamba state, no
-    # --enable-session-radix-cache, and neither HiCache buffer mode nor the
-    # external cache linker (they never issue the DRAM copy), or the server
-    # stops at startup. Without HiCache it pins only. Off: unchanged.
+    # state_pin_slots, pin_period_s; pin_cost_bonus under
+    # --radix-eviction-policy state_cost). Turns the statistics on. Needs a
+    # tree core with the rules, a tree with Mamba state, state_cost when
+    # pin_cost_bonus is set, no --enable-session-radix-cache, and neither
+    # HiCache buffer mode nor the external cache linker (they never issue the
+    # DRAM copy), or the server stops at startup. Without HiCache it pins only. Off: unchanged.
     SGLANG_CACHE_POLICY_STATE_PIN = EnvBool(False)
     # Stage 2, S2: boundary states, a comma list of kinds:
     # c = cut a final extend at its branch point, so its state and the prompt
