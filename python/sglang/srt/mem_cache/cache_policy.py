@@ -891,7 +891,8 @@ class CachePolicyRuntime:
         recover joiner, whose peers are already serving and take part in no
         startup collective (the scheduler passes no groups): it cannot be
         checked against them, so a requested rule stops it (`_prepare`), and
-        otherwise it logs its digest once for an operator to compare.
+        otherwise it logs its digest once at INFO for an operator to compare,
+        unless every switch is unset (``OFF_DIGEST``), when it logs nothing.
 
         Every rank takes part in the check, also one where the policy stays
         off (it offers `off_digest`: ``OFF_DIGEST`` unless a switch of
@@ -925,8 +926,10 @@ class CachePolicyRuntime:
                 # The switches outside the policy are env values too.
                 self.startup_failure = StartupFailure.of(STARTUP_CONFIG, e)
         failure = self.startup_failure
-        if failure is None and recover_joiner:
-            logger.warning(
+        # With every switch unset the digest is OFF_DIGEST and a joiner logs
+        # nothing, as without the policy.
+        if failure is None and recover_joiner and digest != OFF_DIGEST:
+            logger.info(
                 "Cache policy: this elastic-EP recover joiner skips the startup "
                 "agreement check (its peers are already serving); its decision "
                 "digest is %s (policy %s). Compare it with the digest the other "

@@ -39,6 +39,7 @@ import contextlib
 import dataclasses
 import inspect
 import json
+import logging
 import multiprocessing as mp
 import os
 import queue
@@ -1873,8 +1874,9 @@ class TestParamsAgreement(CustomTestCase):
         """An elastic-EP recover joiner takes part in no startup check (its
         peers are already serving), so nothing can compare its config with
         theirs: with a rule on it stops with a config error that says to
-        restart the whole server; otherwise it logs its digest once. A PD
-        decode joiner turns the rules off as every decode server does."""
+        restart the whole server; otherwise it logs its digest once at INFO,
+        and nothing when every switch is unset. A PD decode joiner turns the
+        rules off as every decode server does."""
         self.addCleanup(reset_cache_policy_for_test, False)
         logger_name = cache_policy_module.logger.name
         for name, rules in {
@@ -1896,23 +1898,46 @@ class TestParamsAgreement(CustomTestCase):
                 self.assertTrue(rt.attach(_cache_of("tree"), None))
                 # A PD decode joiner turns them off and logs its digest.
                 rt = _reset_rt(True, role_tokens=ROLES, **rules)
-                with self.assertLogs(logger_name, level="WARNING") as logs:
+                with self.assertLogs(logger_name, level="INFO") as logs:
                     self.assertTrue(
                         rt.attach(
                             _cache_of("tree"), None, pd_decode=True, recover_joiner=True
                         )
                     )
                 self.assertIn("recover joiner skips the startup", "\n".join(logs.output))
-        for name, stats in (("stats only", True), ("nothing", False)):
-            with self.subTest(rules=name):
+
+        def joiner_lines(records):
+            return [r for r in records if "recover joiner skips" in r.getMessage()]
+
+        names = ("SGLANG_MAMBA_KEEP_FORK_STATES", "SGLANG_HICACHE_GUARD_LOADED_SPAN")
+        unset = {name: "0" for name in names}
+        # The digest line is INFO, never WARNING: with the statistics on, and
+        # with the policy off but a cache switch outside it set.
+        for name, stats, env in (
+            ("stats only", True, unset),
+            ("policy off, cache switch set", False, {**unset, names[0]: "1"}),
+        ):
+            with self.subTest(rules=name), patch.dict(os.environ, env):
                 rt = reset_cache_policy_for_test(stats)
-                with self.assertLogs(logger_name, level="WARNING") as logs:
+                with self.assertLogs(logger_name, level="DEBUG") as logs:
                     on = rt.attach(_cache_of("tree"), None, recover_joiner=True)
                 self.assertEqual(on, stats)
                 digest = rt.decision_digest() if stats else off_digest()
-                joined = "\n".join(logs.output)
-                self.assertIn("recover joiner skips the startup agreement check", joined)
-                self.assertIn(f"decision digest is {digest[:16]}", joined)
+                self.assertNotEqual(digest, OFF_DIGEST)
+                lines = joiner_lines(logs.records)
+                self.assertEqual(len(lines), 1)
+                self.assertEqual(lines[0].levelno, logging.INFO)
+                self.assertIn(f"decision digest is {digest[:16]}", lines[0].getMessage())
+                self.assertFalse(
+                    [r for r in logs.records if r.levelno >= logging.WARNING]
+                )
+        # Every switch unset: the joiner logs nothing at all, as without the
+        # policy (no warning, no digest line).
+        with self.subTest(rules="nothing"), patch.dict(os.environ, unset):
+            rt = reset_cache_policy_for_test(False)
+            self.assertEqual(off_digest(), OFF_DIGEST)
+            with self.assertNoLogs(logger_name, level="DEBUG"):
+                self.assertFalse(rt.attach(_cache_of("tree"), None, recover_joiner=True))
 
     def test_a_switch_that_does_nothing_alone_stops_every_role(self):
         """A switch whose only reader is off stops the server at startup on
