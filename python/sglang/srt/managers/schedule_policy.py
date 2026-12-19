@@ -1139,15 +1139,16 @@ class PrefillAdder:
         self.rem_chunk_tokens = rem_chunk_tokens
         self.chunked_req_limit: Optional[int] = None
         self.dllm_config = dllm_config
+        self.mamba_page_aligned_chunks = bool(
+            tree_cache.supports_mamba() and tree_cache.supports_prefix_sharing()
+        )
         # Mamba checkpoints only land on page-aligned chunk ends.
         # Exact fill ends a chunk off the page grid; deterministic mode keeps chunk
         # ends on pages, which some batch-invariant kernels depend on.
         self.exact_chunk_fill = (
             _use_exact_chunk_fill()
             and dllm_config is None
-            and not (
-                tree_cache.supports_mamba() and tree_cache.supports_prefix_sharing()
-            )
+            and not self.mamba_page_aligned_chunks
             and not get_exec().deterministic.enable_deterministic_inference
         )
 
@@ -1773,19 +1774,36 @@ class PrefillAdder:
             )
             if _rem_tokens is None:
                 return req
-            if self.kv_shard_granule:
-                # Align the absolute boundary to keep pages within one scratch region.
+            # The chunk that finishes the prompt may stop anywhere: it starts on
+            # the page, so its Mamba checkpoints already land on it.
+            finishes_prompt = (
+                req.prefix_len + _rem_tokens >= len(req.full_untruncated_fill_ids)
+            )
+            mamba_granule = (
+                self.logical_page_size
+                if self.mamba_page_aligned_chunks and not finishes_prompt
+                else 0
+            )
+            # Sharded scratch (kv_shard_granule) and Mamba radix keys both
+            # need the boundary; when both apply, it must satisfy both.
+            continuation_granule = math.lcm(
+                self.kv_shard_granule or 1, mamba_granule or 1
+            )
+            if continuation_granule > 1:
+                # Align the absolute boundary for sharded scratch and Mamba radix keys.
                 prefix_len = req.prefix_len
                 floored = (
                     prefix_len + _rem_tokens
-                ) // self.kv_shard_granule * self.kv_shard_granule - prefix_len
+                ) // continuation_granule * continuation_granule - prefix_len
                 if floored > 0:
                     _rem_tokens = floored
                 elif _rem_tokens < self.rem_chunk_tokens:
                     # Memory holds less than one aligned step: wait for it.
                     return req
                 # Otherwise the chunk itself is shorter than one aligned step;
-                # take it unaligned to make progress.
+                # take it unaligned to make progress. The extend that follows
+                # then starts off the page, and the non-DCP Mamba tracker takes
+                # no checkpoint from it (`_mamba_radix_cache_v2_req_prepare_for_extend`).
 
         # A mid-chunk rank prefills this pass regardless of the delayer
         # verdict, so report prefillable=True and ignore the result.
