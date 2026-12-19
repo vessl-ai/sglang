@@ -1774,10 +1774,22 @@ class PrefillAdder:
             )
             if _rem_tokens is None:
                 return req
-            continuation_granule = self.kv_shard_granule or (
-                self.logical_page_size if self.mamba_page_aligned_chunks else 0
+            # The chunk that finishes the prompt may stop anywhere: it starts on
+            # the page, so its Mamba checkpoints already land on it.
+            finishes_prompt = (
+                req.prefix_len + _rem_tokens >= len(req.full_untruncated_fill_ids)
             )
-            if continuation_granule:
+            mamba_granule = (
+                self.logical_page_size
+                if self.mamba_page_aligned_chunks and not finishes_prompt
+                else 0
+            )
+            # Sharded scratch (kv_shard_granule) and Mamba radix keys both
+            # need the boundary; when both apply, it must satisfy both.
+            continuation_granule = math.lcm(
+                self.kv_shard_granule or 1, mamba_granule or 1
+            )
+            if continuation_granule > 1:
                 # Align the absolute boundary for sharded scratch and Mamba radix keys.
                 prefix_len = req.prefix_len
                 floored = (
@@ -1789,7 +1801,9 @@ class PrefillAdder:
                     # Memory holds less than one aligned step: wait for it.
                     return req
                 # Otherwise the chunk itself is shorter than one aligned step;
-                # take it unaligned to make progress.
+                # take it unaligned to make progress. The extend that follows
+                # then starts off the page, and the Mamba tracker takes no
+                # checkpoint from it (`_mamba_radix_cache_v2_req_prepare_for_extend`).
 
         # A mid-chunk rank prefills this pass regardless of the delayer
         # verdict, so report prefillable=True and ignore the result.

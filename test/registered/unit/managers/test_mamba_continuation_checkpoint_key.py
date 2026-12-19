@@ -137,10 +137,12 @@ def _mock_chunked_req(prompt_len: int) -> MagicMock:
     return req
 
 
-def _scheduler_chunk_ends(prompt_len: int) -> list:
+def _scheduler_chunk_ends(prompt_len: int, budgets=()) -> list:
     """Chunk ends `PrefillAdder.add_chunked_req` picks for one prompt prefilled
-    alone: a page-aligned first chunk, then continuations under a budget one
-    token short of a page multiple."""
+    alone: a page-aligned first chunk, then continuations whose chunk budgets
+    are ``budgets`` in turn and CONTINUATION_BUDGET after them (one token
+    short of a page multiple)."""
+    budgets = list(budgets)
     set_global_server_args_for_scheduler(ServerArgs(model_path="dummy"))
     tree_cache, allocator = _mock_tree_cache(), _mock_allocator()
     allocator.page_size = PAGE
@@ -157,7 +159,7 @@ def _scheduler_chunk_ends(prompt_len: int) -> list:
             running_batch=running,
             new_token_ratio=1.0,
             rem_input_tokens=1_000_000,
-            rem_chunk_tokens=CONTINUATION_BUDGET,
+            rem_chunk_tokens=budgets.pop(0) if budgets else CONTINUATION_BUDGET,
             num_mixed_decode_tokens=0,
             priority_scheduling_preemption_threshold=0,
         )
@@ -186,7 +188,9 @@ def _build(kv_size: int):
         "sglang.test.kits.unified_radix_cache.fixtures.get_device",
         return_value="cpu",
     ):
-        return build_fixture(cfg, mamba_cache_chunk_size=STATE_CHUNK)
+        # The cache chunk defaults to max(FLA chunk, page) = 256 here, as on a
+        # page-256 server; STATE_CHUNK (64) stays the kernel's state chunk.
+        return build_fixture(cfg)
 
 
 def _req(rid: str, tokens: list) -> Req:
@@ -260,40 +264,63 @@ def _prefill_into_tree(cache, allocator, pool, tokens, ends):
     return written, req
 
 
+def _served(shared: int, budgets=()):
+    """(chunk ends, key B reuses, token position of the state B is served or
+    None) for A = P + tail and B = P + 32 other tokens, P = ``shared`` tokens."""
+    a = list(range(1, shared + 1)) + list(range(10_000_000, 10_000_000 + TAIL))
+    b = a[:shared] + list(range(20_000_000, 20_000_032))
+    ends = _scheduler_chunk_ends(len(a), budgets)
+    cache, allocator, pool = _build(kv_size=len(a) + PAGE)
+    written, req_a = _prefill_into_tree(cache, allocator, pool, a, ends)
+    match = cache.match_prefix(
+        MatchPrefixParams(
+            # B is keyed the way A was inserted (extra key, salt).
+            key=RadixKey(
+                array("q", b),
+                req_a.extra_key,
+                is_bigram=cache.tree_core.is_eagle,
+                cache_salt=req_a.cache_salt,
+            )
+        )
+    )
+    if match.device_prefix_len == 0:
+        return ends, 0, None
+    slot = cache.tree_core.get_component_device_value(
+        match.best_match_node, ComponentType.MAMBA
+    )
+    return ends, match.device_prefix_len, written[int(slot.reshape(-1)[0])]
+
+
 class TestContinuationCheckpointMatchesKey(CustomTestCase):
     def test_shared_prefix_is_served_the_state_of_its_key(self):
         for shared in SHARED:
             with self.subTest(shared=shared):
-                a = list(range(1, shared + 1)) + list(
-                    range(10_000_000, 10_000_000 + TAIL)
-                )
-                b = a[:shared] + list(range(20_000_000, 20_000_032))
-                ends = _scheduler_chunk_ends(len(a))
-                cache, allocator, pool = _build(kv_size=len(a) + PAGE)
-                written, req_a = _prefill_into_tree(cache, allocator, pool, a, ends)
-
-                match = cache.match_prefix(
-                    MatchPrefixParams(
-                        # B is keyed the way A was inserted (extra key, salt).
-                        key=RadixKey(
-                            array("q", b),
-                            req_a.extra_key,
-                            is_bigram=cache.tree_core.is_eagle,
-                            cache_salt=req_a.cache_salt,
-                        )
-                    )
-                )
-                self.assertEqual(match.device_prefix_len, shared)
-                slot = cache.tree_core.get_component_device_value(
-                    match.best_match_node, ComponentType.MAMBA
-                )
-                served = written[int(slot.reshape(-1)[0])]
+                ends, key, served = _served(shared)
+                self.assertEqual(key, shared)
                 # Past the key, the state would have read A's own tail, which
                 # B does not share.
                 self.assertEqual(
                     served,
                     shared,
                     f"chunk ends {ends}: B reuses {shared} tokens but is served "
+                    f"a state that covers {served}",
+                )
+
+    def test_chunk_shorter_than_a_page_never_files_a_state_past_its_key(self):
+        """A chunk budget shorter than the way to the next page boundary (a
+        mixed batch's decode tokens, or a chunked prefill size below the page)
+        is taken unaligned rather than waited on, so the next extend starts off
+        the page. No checkpoint of it may reach the tree: the state B is served
+        must cover exactly B's reused key."""
+        for shared in (16384, 24576, 32768):
+            with self.subTest(shared=shared):
+                ends, key, served = _served(shared, budgets=(200,))
+                self.assertNotEqual(ends[1] % PAGE, 0, ends)
+                self.assertGreater(key, 0)
+                self.assertEqual(
+                    served,
+                    key,
+                    f"chunk ends {ends}: B reuses {key} tokens but is served "
                     f"a state that covers {served}",
                 )
 

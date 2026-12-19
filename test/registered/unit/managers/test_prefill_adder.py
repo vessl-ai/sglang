@@ -540,6 +540,31 @@ class TestPrefillAdder(CustomTestCase):
                     if mamba and sharing:
                         self.assertEqual(req.extend_end % 64, 0)
 
+    def test_mamba_chunk_that_finishes_the_prompt_is_not_floored(self):
+        """The page floor of a Mamba continuation is for a cut chunk only: the
+        chunk that finishes the prompt starts on the page, so it ends off the
+        page in one pass instead of leaving a page remainder or waiting."""
+        cases = (
+            # (page, chunk budget, available, prefix, remaining)
+            (256, 8191, 1_000_000, 8192, 8000),  # floor would take 7936
+            (64, 256, 40, 64, 30),  # floor would be 0: used to wait
+        )
+        for page, chunk, available, prefix, remaining in cases:
+            with self.subTest(page=page, chunk=chunk, remaining=remaining):
+                self.mock_tree_cache.supports_mamba.return_value = True
+                self.mock_tree_cache.supports_prefix_sharing.return_value = True
+                self.mock_token_allocator.available_size.return_value = available
+                adder = self.create_adder(
+                    self.create_running_batch(), page_size=page, rem_chunk_tokens=chunk
+                )
+                req = self.create_shared_req("mamba-last")
+                req.prefix_len = prefix
+                req.full_untruncated_fill_ids = list(range(prefix + remaining))
+                self.assertIsNone(adder.add_chunked_req(req))
+                self.assertFalse(adder.chunked_req_waits)
+                self.assertEqual(req.extend_len, remaining)
+                self.assertNotEqual(req.extend_end % page, 0)
+
     def test_encoder_replay_rows_share_the_chunk(self):
         # A hit's replay rows run in the same step as its extend, so both must
         # fit the chunk: the MegaMoE token cap is sized from it.
