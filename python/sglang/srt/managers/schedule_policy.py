@@ -1802,8 +1802,8 @@ class PrefillAdder:
                     return req
                 # Otherwise the chunk itself is shorter than one aligned step;
                 # take it unaligned to make progress. The extend that follows
-                # then starts off the page, and the Mamba tracker takes no
-                # checkpoint from it (`_mamba_radix_cache_v2_req_prepare_for_extend`).
+                # then starts off the page, and the non-DCP Mamba tracker takes
+                # no checkpoint from it (`_mamba_radix_cache_v2_req_prepare_for_extend`).
 
         # A mid-chunk rank prefills this pass regardless of the delayer
         # verdict, so report prefillable=True and ignore the result.

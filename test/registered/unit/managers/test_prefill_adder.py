@@ -468,6 +468,24 @@ class TestPrefillAdder(CustomTestCase):
                 else:
                     self.assertEqual(req.extend_len, expected)
 
+    def test_sharded_mamba_continuation_aligns_to_both_granules(self):
+        """KV sharding (granule 16) and Mamba prefix sharing (page 64) together:
+        a cut continuation ends on a boundary both accept, their lcm (64)."""
+        self.mock_tree_cache.supports_mamba.return_value = True
+        self.mock_tree_cache.supports_prefix_sharing.return_value = True
+        self.mock_token_allocator.available_size.return_value = 100_000
+        adder = self.create_adder(
+            self.create_running_batch(), page_size=64, rem_chunk_tokens=100
+        )
+        adder.kv_shard_granule = 16
+        req = self.create_shared_req("sharded-mamba")
+        req.prefix_len = 64
+        req.full_untruncated_fill_ids = list(range(1000))
+        self.assertIs(adder.add_chunked_req(req), req)
+        # The sharding granule alone would stop at 160, off the 64 page.
+        self.assertEqual(req.extend_end, 128)
+        self.assertEqual(req.extend_end % 64, 0)
+
     def test_exact_chunk_fill_keeps_mamba_chunks_page_aligned(self):
         # A Mamba checkpoint only lands on a page-aligned chunk end, so an
         # off-grid chunk leaves the rest of the prompt uncacheable. Without
