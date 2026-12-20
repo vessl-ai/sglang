@@ -4340,7 +4340,8 @@ class TestBoundaryTruncation(CustomTestCase):
     def test_the_final_extend_is_cut_once_per_pass(self):
         """The cut waits for the end of admission: every request is admitted
         whole, then the first one that crosses a position is cut, and the
-        others count the busy skip."""
+        others count the slot the cut took (not a chunked request's busy
+        skip)."""
         adder = self._adder()
         first = self._req("first", 300, ((128, "h"),))
         adder.add_one_req(first, has_chunked_req=False, truncation_align_size=None)
@@ -4358,11 +4359,77 @@ class TestBoundaryTruncation(CustomTestCase):
         self.assertIs(adder.new_chunked_req, first)
         self.assertEqual(first.policy_picked, {128: "h"})
         self.assertEqual(self.rt.counters["s2_truncations_h"], 1)
-        self.assertEqual(self.rt.counters["s2_skipped_chunk_busy_h"], 1)
+        self.assertEqual(self.rt.counters["s2_skipped_slot_used_by_cut_h"], 1)
+        self.assertEqual(self.rt.counters["s2_skipped_chunk_busy_h"], 0)
+        self.assertEqual(self.rt.counters["s2_cut_tokens_removed_h"], 300 - 128)
+        self.assertEqual(second.policy_s2_skip, "s2_skipped_slot_used_by_cut_h")
         # The logged input tokens follow the cut.
         self.assertEqual(adder.log_input_tokens, 128 + 100 + 200)
+        self.assertEqual(adder.reprocessed_log_input_tokens, 0)
         # Nothing is left to cut.
         self.assertIsNone(adder.cut_after_admission(has_chunked_req=False))
+
+    def test_a_cut_of_a_retracted_request_follows_in_the_reprocessed_tokens(self):
+        """A retracted request's extend is logged twice, as input and as
+        reprocessed input (`_update_prefill_budget`); a cut takes the removed
+        tokens off both. A request that was not retracted leaves the
+        reprocessed tokens alone."""
+        adder = self._adder()
+        first = self._req("retracted", 300, ((128, "h"),))
+        first.retracted_stain = True
+        adder.add_one_req(first, has_chunked_req=False, truncation_align_size=None)
+        other = self._req("fresh", 100, ())
+        adder.add_one_req(other, has_chunked_req=False, truncation_align_size=None)
+        self.assertEqual(
+            (adder.log_input_tokens, adder.reprocessed_log_input_tokens),
+            (300 + 100, 300),
+        )
+        self.assertIs(adder.cut_after_admission(has_chunked_req=False), first)
+        self.assertEqual(first.extend_len, 128)
+        self.assertEqual(
+            (adder.log_input_tokens, adder.reprocessed_log_input_tokens),
+            (128 + 100, 128),
+        )
+        self.assertEqual(self.rt.counters["s2_cut_tokens_removed_h"], 300 - 128)
+
+    def test_the_cut_tokens_and_the_slot_skip_are_counted_per_kind(self):
+        """``s2_cut_tokens_removed_<kind>`` adds up the tokens each cut
+        removes, per kind of the position cut at, across passes. A candidate
+        after a cut counts ``s2_skipped_slot_used_by_cut_<kind>``, with the
+        kind of its own first position; a pass whose slot a chunked request
+        holds counts only the busy skip and removes nothing."""
+        adder = self._adder()
+        h_req = self._req("h", 300, ((128, "h"),))
+        adder.add_one_req(h_req, has_chunked_req=False, truncation_align_size=None)
+        later = self._req("later", 200, ((64, "m"),))
+        adder.add_one_req(later, has_chunked_req=False, truncation_align_size=None)
+        self.assertIs(adder.cut_after_admission(has_chunked_req=False), h_req)
+        self.assertEqual(self.rt.counters["s2_cut_tokens_removed_h"], 172)
+        self.assertEqual(self.rt.counters["s2_skipped_slot_used_by_cut_m"], 1)
+        self.assertEqual(later.extend_len, 200)
+        # A later pass cuts at m: the m tokens add up apart from the h ones.
+        adder = self._adder()
+        m_req = self._req("m", 400, ((96, "m"),))
+        adder.add_one_req(m_req, has_chunked_req=False, truncation_align_size=None)
+        after = self._req("after", 200, ((32, "h"),))
+        adder.add_one_req(after, has_chunked_req=False, truncation_align_size=None)
+        self.assertIs(adder.cut_after_admission(has_chunked_req=False), m_req)
+        self.assertEqual(self.rt.counters["s2_cut_tokens_removed_m"], 400 - 96)
+        self.assertEqual(self.rt.counters["s2_cut_tokens_removed_h"], 172)
+        self.assertEqual(self.rt.counters["s2_skipped_slot_used_by_cut_h"], 1)
+        self.assertEqual(self.rt.counters["s2_skipped_slot_used_by_cut_m"], 1)
+        self.assertEqual(self.rt.counters["s2_truncations_m"], 1)
+        self.assertEqual(self.rt.counters["s2_skipped_chunk_busy_h"], 0)
+        self.assertEqual(self.rt.counters["s2_skipped_chunk_busy_m"], 0)
+        # A pass with a chunked request: the busy skip only, nothing removed.
+        self.rt.counters.clear()
+        adder = self._adder()
+        busy = self._req("busy", 300, ((128, "h"),))
+        adder.add_one_req(busy, has_chunked_req=True, truncation_align_size=None)
+        self.assertIsNone(adder.cut_after_admission(has_chunked_req=True))
+        self.assertEqual(self.rt.counters["s2_skipped_chunk_busy_h"], 1)
+        self.assertEqual(self.rt.counters["s2_skipped_slot_used_by_cut_h"], 0)
+        self.assertEqual(self.rt.counters["s2_cut_tokens_removed_h"], 0)
 
     def test_a_request_that_needs_a_chunk_goes_before_a_cut(self):
         """A cut taken while admitting held the pass's one chunked slot, so
@@ -4385,6 +4452,8 @@ class TestBoundaryTruncation(CustomTestCase):
         self.assertIs(adder.new_chunked_req, big)
         self.assertEqual(self.rt.counters["s2_truncations_h"], 0)
         self.assertEqual(self.rt.counters["s2_skipped_chunk_busy_h"], 1)
+        self.assertEqual(self.rt.counters["s2_skipped_slot_used_by_cut_h"], 0)
+        self.assertEqual(self.rt.counters["s2_cut_tokens_removed_h"], 0)
         self.assertEqual(getattr(first, "policy_picked", None) or {}, {})
         # The scheduler's own pass: the long request becomes the chunked
         # request beside the whole one; with no long request, the cut runs.
@@ -4436,10 +4505,15 @@ class TestBoundaryTruncation(CustomTestCase):
         # Its last chunk joins whole; the cut comes after admission.
         self.assertIsNone(adder.add_chunked_req(req))
         self.assertEqual(req.extend_end, 300)
+        self.assertEqual(adder.log_input_tokens, 100)
         self.assertIs(adder.cut_after_admission(has_chunked_req=False), req)
         self.assertEqual((req.prefix_len, req.extend_end), (200, 256))
         self.assertIs(adder.new_chunked_req, req)
         self.assertEqual(self.rt.counters["s2_truncations_s"], 1)
+        # The logged input tokens (`#new-token`) follow the cut chunk.
+        self.assertEqual(adder.log_input_tokens, 56)
+        self.assertEqual(adder.reprocessed_log_input_tokens, 0)
+        self.assertEqual(self.rt.counters["s2_cut_tokens_removed_s"], 44)
 
     def test_a_continuation_cut_keeps_the_chunk_alignment(self):
         """The continuing request's cut keeps the scheduler's
@@ -4606,6 +4680,10 @@ class TestBoundaryTruncation(CustomTestCase):
                     self.assertEqual(list(s.chunked_reqs), [resumed])
                     self.assertEqual(list(s.prefill_launched_reqs), [short])
                     self.assertEqual(self.rt.counters["s2_truncations_h"], 1)
+                    # `#new-token`: the resumed request's cut chunk, not
+                    # its whole last chunk, beside the short request.
+                    self.assertEqual(adder.log_input_tokens, 56 + 40)
+                    self.assertEqual(self.rt.counters["s2_cut_tokens_removed_h"], 44)
 
     def test_off_refuses_a_second_new_chunked_request(self):
         """The guard that keeps one new chunked request per

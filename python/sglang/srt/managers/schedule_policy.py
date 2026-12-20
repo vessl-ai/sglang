@@ -2547,14 +2547,19 @@ class PrefillAdder:
         one chunked request can be tracked, so a pass that has one
         (``has_chunked_req``: the resumed request is unfinished, or
         `new_chunked_req`: a request needed a chunk) cuts nothing, and each
-        candidate counts ``s2_skipped_chunk_busy``. A cut never takes the
-        chunked slot from a request that needs a chunk: such a request
-        joins the pass first, and the request a cut would have shortened
-        runs whole.
+        candidate counts ``s2_skipped_chunk_busy``. After a cut, the
+        candidates left count ``s2_skipped_slot_used_by_cut`` instead. A cut
+        never takes the chunked slot in that pass from a request that needs
+        a chunk: such a request joins the pass first, and the request a cut
+        would have shortened runs whole. (The cut request's remainder can
+        still hold the slot in a later pass, when it does not fit there as
+        one chunk.)
 
         Shortening an admitted extend keeps every budget check of the pass
         valid. The budgets stay charged for the whole extend, since nothing
         is admitted after this; only the logged input tokens follow the cut.
+        The pass can so run below its token budget while requests wait; the
+        tokens a cut removes are counted as ``s2_cut_tokens_removed``.
         Returns the cut request, which `new_chunked_req` then names."""
         candidates, self.s2_cut_candidates = self.s2_cut_candidates, []
         if self.dllm_config is not None or not candidates:
@@ -2562,26 +2567,34 @@ class PrefillAdder:
         policy = get_cache_policy()
         if not policy.s2_truncate_allowed(self.rem_chunk_tokens):
             return None
-        cut_req = None
-        for req, aligns in candidates:
+        busy = has_chunked_req or self.new_chunked_req is not None
+        for i, (req, aligns) in enumerate(candidates):
             cut = policy.truncate_extend(
-                req,
-                req.prefix_len,
-                req.extend_len,
-                aligns,
-                busy=has_chunked_req or self.new_chunked_req is not None,
+                req, req.prefix_len, req.extend_len, aligns, busy=busy
             )
             if cut is None:
                 continue
             removed = req.extend_len - cut.extend_len
             req.extend_end = req.prefix_len + cut.extend_len
             policy.commit_cut(req, cut)
+            policy.count(f"s2_cut_tokens_removed_{cut.kind}", removed)
             self.log_input_tokens -= removed
             if req.retracted_stain:
                 self.reprocessed_log_input_tokens -= removed
-            # The candidates after it find the slot taken.
-            self.new_chunked_req = cut_req = req
-        return cut_req
+            self.new_chunked_req = req
+            # One chunked slot per pass, and the cut took it: the candidates
+            # after it are counted apart from a chunked request taking it.
+            for later_req, later_aligns in candidates[i + 1 :]:
+                policy.truncate_extend(
+                    later_req,
+                    later_req.prefix_len,
+                    later_req.extend_len,
+                    later_aligns,
+                    busy=True,
+                    busy_reason="s2_skipped_slot_used_by_cut",
+                )
+            return req
+        return None
 
     def preempt_to_schedule(self, req: Req, request_retirer: RequestRetirer) -> bool:
         """

@@ -1875,16 +1875,25 @@ class CachePolicyRuntime:
         return False
 
     def truncate_extend(
-        self, req, prefix_len: int, extend_len: int, aligns, busy: bool
+        self,
+        req,
+        prefix_len: int,
+        extend_len: int,
+        aligns,
+        busy: bool,
+        busy_reason: str = "s2_skipped_chunk_busy",
     ) -> Optional[S2Cut]:
         """Voluntary truncation: the cut that ends this final extend at its
         first position (c, m, h or S4), or None. The adder asks only once
         admission is over (`PrefillAdder.cut_after_admission`), so a cut
-        never takes the one chunked slot from a request that needs a chunk.
-        Refused (counted once per request and reason) when the pass has a
-        chunked request (``busy``: only one unfinished chunked request can
-        be tracked) or when the cut would leave the grids. Records nothing;
-        the adder calls `commit_cut` once it shortens the extend."""
+        never takes the one chunked slot in that pass from a request that
+        needs a chunk. Refused (counted once per request and reason) when the
+        pass's chunked slot is taken (``busy``: only one unfinished chunked
+        request can be tracked; counted as ``busy_reason``, by default a
+        chunked request of the pass, ``s2_skipped_slot_used_by_cut`` when an
+        earlier cut of the pass took it) or when the cut would leave the
+        grids. Records nothing; the adder calls `commit_cut` once it
+        shortens the extend."""
         if not self.boundary_truncate:
             return None
         cands = self._candidates(req, prefix_len, prefix_len + extend_len)
@@ -1894,7 +1903,7 @@ class CachePolicyRuntime:
         cut = b - prefix_len
         reason = None
         if busy:
-            reason = "s2_skipped_chunk_busy"
+            reason = busy_reason
         elif cut % self.s2_grid or any(a and cut % a for a in aligns):
             reason = "s2_skipped_unaligned"
         if reason is not None:
