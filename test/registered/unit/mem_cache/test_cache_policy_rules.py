@@ -4338,45 +4338,94 @@ class TestBoundaryTruncation(CustomTestCase):
         return req
 
     def test_the_final_extend_is_cut_once_per_pass(self):
+        """The cut waits for the end of admission: every request is admitted
+        whole, then the first one that crosses a position is cut, and the
+        others count the busy skip."""
         adder = self._adder()
         first = self._req("first", 300, ((128, "h"),))
         adder.add_one_req(first, has_chunked_req=False, truncation_align_size=None)
-        self.assertEqual(first.extend_len, 128)
-        self.assertIs(adder.new_chunked_req, first)
-        self.assertTrue(adder.s2_truncated_this_pass)
-        self.assertEqual(self.rt.counters["s2_truncations_h"], 1)
-        # A later request that fits whole is still admitted whole ...
+        self.assertEqual(first.extend_len, 300)
+        self.assertIsNone(adder.new_chunked_req)
         small = self._req("small", 100, ())
         adder.add_one_req(small, has_chunked_req=False, truncation_align_size=None)
-        self.assertEqual(small.extend_len, 100)
-        # ... one that needs a chunk is refused (one chunked request only),
-        big = self._req("big", 2000, ())
-        self.assertEqual(
-            adder.add_one_req(big, has_chunked_req=False, truncation_align_size=None),
-            AddReqResult.OTHER,
-        )
-        self.assertIs(adder.new_chunked_req, first)
-        # ... and a second boundary is not cut in this pass.
         second = self._req("second", 200, ((64, "h"),))
         adder.add_one_req(second, has_chunked_req=False, truncation_align_size=None)
-        self.assertEqual(second.extend_len, 200)
+        self.assertEqual(self.rt.counters["s2_truncations_h"], 0)
+        self.assertIs(adder.cut_after_admission(has_chunked_req=False), first)
+        self.assertEqual(
+            (first.extend_len, small.extend_len, second.extend_len), (128, 100, 200)
+        )
+        self.assertIs(adder.new_chunked_req, first)
+        self.assertEqual(first.policy_picked, {128: "h"})
+        self.assertEqual(self.rt.counters["s2_truncations_h"], 1)
         self.assertEqual(self.rt.counters["s2_skipped_chunk_busy_h"], 1)
+        # The logged input tokens follow the cut.
+        self.assertEqual(adder.log_input_tokens, 128 + 100 + 200)
+        # Nothing is left to cut.
+        self.assertIsNone(adder.cut_after_admission(has_chunked_req=False))
+
+    def test_a_request_that_needs_a_chunk_goes_before_a_cut(self):
+        """A cut taken while admitting held the pass's one chunked slot, so
+        the next request that needed a chunk was refused (OTHER) and ended
+        admission: the pass ran short of its chunk budget and long prompts
+        waited behind every cut. A request that needs a chunk now takes the
+        slot in the same pass, and the request a cut would have shortened
+        runs whole."""
+        adder = self._adder()
+        first = self._req("first", 300, ((128, "h"),))
+        adder.add_one_req(first, has_chunked_req=False, truncation_align_size=None)
+        big = self._req("big", 2000, ())
+        adder.add_one_req(big, has_chunked_req=False, truncation_align_size=None)
+        self.assertEqual(adder.can_run_list, [first, big])
+        self.assertIs(adder.new_chunked_req, big)
+        # The pass is full: the chunk takes all the budget the first left.
+        self.assertEqual(first.extend_len + big.extend_len, 1000)
+        self.assertIsNone(adder.cut_after_admission(has_chunked_req=False))
+        self.assertEqual(first.extend_len, 300)
+        self.assertIs(adder.new_chunked_req, big)
+        self.assertEqual(self.rt.counters["s2_truncations_h"], 0)
+        self.assertEqual(self.rt.counters["s2_skipped_chunk_busy_h"], 1)
+        self.assertEqual(getattr(first, "policy_picked", None) or {}, {})
+        # The scheduler's own pass: the long request becomes the chunked
+        # request beside the whole one; with no long request, the cut runs.
+        for waiting in ("long", "short"):
+            with self.subTest(waiting=waiting):
+                self.rt.counters.clear()
+                adder = self._adder()
+                first = self._req(f"first{waiting}", 300, ((128, "h"),))
+                other = self._req(waiting, 2000 if waiting == "long" else 40, ())
+                batch, s = self._scheduler_pass(adder, None, [first, other])
+                self.assertEqual(batch, [first, other])
+                self.assertEqual(list(s.waiting_queue), [])
+                if waiting == "long":
+                    self.assertEqual(first.extend_end, 300)
+                    self.assertEqual(list(s.chunked_reqs), [other])
+                    self.assertEqual(list(s.prefill_launched_reqs), [first])
+                    self.assertEqual(self.rt.counters["s2_truncations_h"], 0)
+                else:
+                    self.assertEqual(first.extend_end, 128)
+                    self.assertEqual(list(s.chunked_reqs), [first])
+                    self.assertEqual(list(s.prefill_launched_reqs), [other])
+                    self.assertEqual(self.rt.counters["s2_truncations_h"], 1)
 
     def test_no_cut_beside_a_chunked_request_off_grid_or_when_off(self):
         adder = self._adder()
         req = self._req("busy", 300, ((128, "h"),))
         adder.add_one_req(req, has_chunked_req=True, truncation_align_size=None)
+        self.assertIsNone(adder.cut_after_admission(has_chunked_req=True))
         self.assertEqual(req.extend_len, 300)
         self.assertEqual(self.rt.counters["s2_skipped_chunk_busy_h"], 1)
         adder = self._adder()
         req = self._req("align", 300, ((128, "h"),))
         adder.add_one_req(req, has_chunked_req=False, truncation_align_size=96)
+        self.assertIsNone(adder.cut_after_admission(has_chunked_req=False))
         self.assertEqual(req.extend_len, 300)
         self.assertEqual(self.rt.counters["s2_skipped_unaligned_h"], 1)
         self.rt.boundary_truncate = False
         adder = self._adder()
         req = self._req("off", 300, ((128, "h"),))
         adder.add_one_req(req, has_chunked_req=False, truncation_align_size=None)
+        self.assertIsNone(adder.cut_after_admission(has_chunked_req=False))
         self.assertEqual(req.extend_len, 300)
         self.assertIsNone(adder.new_chunked_req)
 
@@ -4384,8 +4433,12 @@ class TestBoundaryTruncation(CustomTestCase):
         adder = self._adder()
         req = self._req("cont", 300, ((256, "s"),))
         req.prefix_len = 200
-        self.assertIs(adder.add_chunked_req(req), req)
+        # Its last chunk joins whole; the cut comes after admission.
+        self.assertIsNone(adder.add_chunked_req(req))
+        self.assertEqual(req.extend_end, 300)
+        self.assertIs(adder.cut_after_admission(has_chunked_req=False), req)
         self.assertEqual((req.prefix_len, req.extend_end), (200, 256))
+        self.assertIs(adder.new_chunked_req, req)
         self.assertEqual(self.rt.counters["s2_truncations_s"], 1)
 
     def test_a_continuation_cut_keeps_the_chunk_alignment(self):
@@ -4394,7 +4447,7 @@ class TestBoundaryTruncation(CustomTestCase):
         starts at the cut. A cut off the alignment is skipped and counted;
         the scheduler hands the adder its alignment before add_chunked_req."""
         cases = (
-            # (align, returned unfinished, extend_end, cut, skipped)
+            # (align, cut after admission, extend_end, cut, skipped)
             (8, True, 256, 1, 0),  # 56 tokens, a multiple of 8
             (16, False, 300, 0, 1),  # 56 % 16 = 8: no cut, the last chunk runs
         )
@@ -4405,12 +4458,15 @@ class TestBoundaryTruncation(CustomTestCase):
                 req = self._req(f"align{align}", 300, ((256, "h"),))
                 req.prefix_len = 200
                 adder.continuation_align_size = align
-                result = adder.add_chunked_req(req)
-                self.assertIs(result, req if unfinished else None)
+                self.assertIsNone(adder.add_chunked_req(req))
+                self.assertIs(
+                    adder.cut_after_admission(has_chunked_req=False),
+                    req if unfinished else None,
+                )
                 self.assertEqual(req.extend_end, end)
                 self.assertEqual(self.rt.counters["s2_truncations_h"], cut)
                 self.assertEqual(self.rt.counters["s2_skipped_unaligned_h"], skipped)
-                self.assertEqual(adder.s2_truncated_this_pass, bool(cut))
+                self.assertIs(adder.new_chunked_req, req if cut else None)
                 self.assertEqual(
                     getattr(req, "policy_picked", None) or {}, {256: "h"} if cut else {}
                 )
@@ -4426,7 +4482,7 @@ class TestBoundaryTruncation(CustomTestCase):
         """One `Scheduler._get_new_batch_prefill_raw` pass on the scaffold of
         managers/test_scheduler_held_row_admission.py, with ``adder`` (a real
         PrefillAdder) as the pass's adder, ``resumed`` between two chunks
-        and ``waiting`` queued. Returns the batch's requests and the
+        (or None) and ``waiting`` queued. Returns the batch's requests and the
         scheduler."""
         from sglang.srt.managers.scheduler import Scheduler
         from sglang.srt.managers.scheduler_components.request_list import (
@@ -4437,7 +4493,7 @@ class TestBoundaryTruncation(CustomTestCase):
         )
         from sglang.srt.runtime_context import get_context
 
-        for req in (resumed, *waiting):
+        for req in (r for r in (resumed, *waiting) if r is not None):
             # A fresh request double is in no list yet (lists are joined only
             # through `move`, below).
             req.configure_mock(
@@ -4450,7 +4506,8 @@ class TestBoundaryTruncation(CustomTestCase):
         s.waiting_queue = IndexedReqList(ListKind.WAITING)
         move(waiting, s.waiting_queue)
         s.chunked_reqs = IndexedReqList(ListKind.CHUNKED)
-        move([resumed], s.chunked_reqs)
+        if resumed is not None:
+            move([resumed], s.chunked_reqs)
         s.min_free_slots_delayer = None
         s.invariant_checker = MagicMock()
         s.policy = MagicMock(
@@ -4514,38 +4571,41 @@ class TestBoundaryTruncation(CustomTestCase):
         return built.exception.args[0], s
 
     def test_the_scheduler_keeps_a_cut_continuation_chunked(self):
-        """The scheduler's own pass with a resumed chunked
-        request that S2 cuts. add_chunked_req returns it, so it stays in
-        chunked_reqs (not launched as a finished prefill), the waiting loop
-        sees a chunked request (a request that fits whole joins, one that
-        needs a chunk waits), and no new chunked request is taken, so the
-        `assert self.chunked_req is None` before taking one is not reached.
-        Uncut, the resumed request's last chunk runs and the long request
-        becomes the new chunked request."""
-        for cut in (True, False):
-            with self.subTest(cut=cut):
+        """The scheduler's own pass with a resumed chunked request whose last
+        chunk crosses a position. With a long request waiting, the long
+        request takes the chunked slot and the resumed request's last chunk
+        runs whole. With only a short request waiting, the resumed request
+        is cut once admission is over: it moves back to chunked_reqs (not
+        launched as a finished prefill), as `new_chunked_req`, while the
+        `assert self.chunked_req is None` before taking one holds."""
+        for waiting in ("long", "short"):
+            with self.subTest(waiting=waiting):
                 self.rt.counters.clear()
                 adder = self._adder()
-                resumed = self._req(f"cont{cut}", 300, ((256, "h"),) if cut else ())
+                resumed = self._req(f"cont{waiting}", 300, ((256, "h"),))
                 resumed.prefix_len = 200
-                short = self._req(f"short{cut}", 40, ())
-                long = self._req(f"long{cut}", 2000, ())
-                batch, s = self._scheduler_pass(adder, resumed, [short, long])
-                if cut:
-                    self.assertEqual(batch, [resumed, short])
-                    self.assertEqual(resumed.extend_end, 256)
-                    self.assertEqual(self.rt.counters["s2_truncations_h"], 1)
-                    self.assertIsNone(adder.new_chunked_req)
-                    self.assertEqual(list(s.chunked_reqs), [resumed])
-                    self.assertEqual(list(s.prefill_launched_reqs), [short])
-                    self.assertEqual(list(s.waiting_queue), [long])
-                else:
+                short = self._req(f"short{waiting}", 40, ())
+                queue = [short]
+                if waiting == "long":
+                    long = self._req("long", 2000, ())
+                    queue.append(long)
+                batch, s = self._scheduler_pass(adder, resumed, queue)
+                self.assertEqual(list(s.waiting_queue), [])
+                if waiting == "long":
                     self.assertEqual(batch, [resumed, short, long])
                     self.assertEqual(resumed.extend_end, 300)
                     self.assertIs(adder.new_chunked_req, long)
                     self.assertEqual(list(s.chunked_reqs), [long])
                     self.assertEqual(list(s.prefill_launched_reqs), [resumed, short])
-                    self.assertEqual(list(s.waiting_queue), [])
+                    self.assertEqual(self.rt.counters["s2_truncations_h"], 0)
+                    self.assertEqual(self.rt.counters["s2_skipped_chunk_busy_h"], 1)
+                else:
+                    self.assertEqual(batch, [resumed, short])
+                    self.assertEqual(resumed.extend_end, 256)
+                    self.assertIs(adder.new_chunked_req, resumed)
+                    self.assertEqual(list(s.chunked_reqs), [resumed])
+                    self.assertEqual(list(s.prefill_launched_reqs), [short])
+                    self.assertEqual(self.rt.counters["s2_truncations_h"], 1)
 
     def test_off_refuses_a_second_new_chunked_request(self):
         """The guard that keeps one new chunked request per
@@ -4574,7 +4634,6 @@ class TestBoundaryTruncation(CustomTestCase):
         )
         self.assertEqual(first.extend_len, 256)
         self.assertIs(adder.new_chunked_req, first)
-        self.assertFalse(adder.s2_truncated_this_pass)
         self.assertEqual(adder.rem_chunk_tokens, 1000 - 256)
         second = self._req("second", 2000, ())
         self.assertEqual(
@@ -4597,45 +4656,47 @@ class TestBoundaryTruncation(CustomTestCase):
         req = self._req("branch", 300, ())
         req.mamba_branching_seqlen = 96
         adder.add_one_req(req, has_chunked_req=False, truncation_align_size=None)
+        self.assertIs(adder.cut_after_admission(has_chunked_req=False), req)
         self.assertEqual(req.extend_len, 96)
         self.assertIs(adder.new_chunked_req, req)
         self.assertEqual(self.rt.counters["s2_truncations_c"], 1)
 
     def test_no_cut_without_chunked_prefill(self):
-        """Without chunked prefill (rem_chunk_tokens None) a
-        cut would make a chunked request whose next pass sizes its chunk from
-        None and raises in the scheduler. Neither cut site cuts."""
+        """Without chunked prefill (rem_chunk_tokens None) a cut would make a
+        chunked request whose next pass sizes its chunk from None and raises
+        in the scheduler. No extend is cut, a resumed request's last chunk
+        included."""
         adder = self._adder(rem_chunk_tokens=None)
         req = self._req("nochunk", 300, ((128, "h"),))
         req.mamba_branching_seqlen = 96
         adder.add_one_req(req, has_chunked_req=False, truncation_align_size=None)
+        self.assertIsNone(adder.cut_after_admission(has_chunked_req=False))
         self.assertEqual(req.extend_len, 300)
         self.assertIsNone(adder.new_chunked_req)
-        self.assertFalse(adder.s2_truncated_this_pass)
         self.assertTrue(self.rt._warned_no_chunking)
         self.assertFalse(self.rt.s2_truncate_allowed(None))
         self.assertTrue(self.rt.s2_truncate_allowed(1000))
-        # The continuation site: the budget is stubbed past the None it
-        # cannot size (no chunked request exists without chunked prefill).
+        # A resumed request: the budget is stubbed past the None it cannot
+        # size (no chunked request exists without chunked prefill).
         adder = self._adder(rem_chunk_tokens=None)
         adder.memory_budget.available_chunk_tokens = lambda limit: 1000
         cont = self._req("cont", 300, ((256, "s"),))
         cont.prefix_len = 200
         self.assertIsNone(adder.add_chunked_req(cont))
+        self.assertIsNone(adder.cut_after_admission(has_chunked_req=False))
         self.assertEqual((cont.prefix_len, cont.extend_end), (200, 300))
         self.assertEqual(self.rt.counters["s2_truncations_s"], 0)
 
-    def test_a_load_that_exposes_more_keeps_the_cut_at_its_position(self):
-        """A load-back that delivers more FULL than promised
-        shifts the extend's start. The cut still ends at its position, or at
-        the next one inside when the load covered it; with none inside, the
-        request keeps the cut length and stays chunked, counted as no cut
-        (and no other request is chunked beside it)."""
+    def test_a_load_that_exposes_more_moves_the_cut_past_it(self):
+        """A load-back that delivers more FULL than promised shifts the
+        extend's start. The cut, taken after admission, ends at the first
+        position past the loaded prefix; with none left inside, the request
+        runs whole and is not chunked."""
         cases = (
             # (delivered, bounds, expected (prefix, extend_end), cut kind)
             (96, ((128, "h"),), (96, 128), "h"),
             (160, ((128, "h"), (192, "m")), (160, 192), "m"),
-            (160, ((128, "h"),), (160, 224), None),
+            (160, ((128, "h"),), (160, 300), None),
         )
         for delivered, bounds, expected, kind in cases:
             with self.subTest(delivered=delivered, bounds=bounds):
@@ -4653,68 +4714,33 @@ class TestBoundaryTruncation(CustomTestCase):
                 adder.add_one_req(
                     req, has_chunked_req=False, truncation_align_size=None
                 )
+                adder.cut_after_admission(has_chunked_req=False)
                 self.assertEqual(adder.can_run_list, [req])
                 self.assertEqual((req.prefix_len, req.extend_end), expected)
                 for k in "hm":
                     self.assertEqual(
                         self.rt.counters[f"s2_truncations_{k}"], int(k == kind)
                     )
-                # Only the committed position is picked: the first proposal
-                # (at 128) is not, when the load moved the cut.
                 self.assertEqual(
                     getattr(req, "policy_picked", None) or {},
                     {expected[1]: kind} if kind else {},
                 )
-                self.assertEqual(adder.s2_truncated_this_pass, kind is not None)
-                self.assertIs(adder.new_chunked_req, req)
-
-    def test_a_moved_cut_leaves_no_room_for_a_second_chunked_request(self):
-        """The load moved the cut past every position,
-        so the request stays chunked at the cut length without marking the
-        pass, and the pass's chunk budget stays open. A following long
-        request of the pass must not be chunked too: it would replace
-        new_chunked_req, and the first request's non-final chunk would run
-        as its last."""
-        adder = self._adder()
-        req = self._req("moved", 300, ((128, "h"),))
-        req.host_hit_length = 64
-        req.needs_host_load_back.return_value = True
-        req.best_match_node = MagicMock()
-        req.kv.cache_protected_len = 0
-        adder.tree_cache.init_load_back.side_effect = lambda params: (
-            160,
-            req.last_node,
-        )
-        adder.add_one_req(req, has_chunked_req=False, truncation_align_size=None)
-        self.assertEqual((req.prefix_len, req.extend_end), (160, 224))
-        self.assertIs(adder.new_chunked_req, req)
-        self.assertFalse(adder.s2_truncated_this_pass)
-        self.assertNotEqual(adder.budget_state(), AddReqResult.OTHER)
-        # A long request: refused, not chunked.
-        big = self._req("big", 2000, ())
-        self.assertEqual(
-            adder.add_one_req(big, has_chunked_req=False, truncation_align_size=None),
-            AddReqResult.OTHER,
-        )
-        self.assertIs(adder.new_chunked_req, req)
-        self.assertEqual(adder.can_run_list, [req])
-        # One that fits whole is still admitted whole.
-        small = self._req("small", 100, ())
-        adder.add_one_req(small, has_chunked_req=False, truncation_align_size=None)
-        self.assertEqual(small.extend_len, 100)
-        self.assertIs(adder.new_chunked_req, req)
+                self.assertIs(adder.new_chunked_req, req if kind else None)
 
     def test_a_rejected_admission_picks_nothing(self):
-        """A cut proposed while choosing the shape of
-        an admission that is then rejected leaves no pick and spends no S4
-        state; the S4 state is spent once, when the cut is committed."""
+        """A request whose admission is rejected is no cut candidate: it
+        leaves no pick and spends no S4 state. The S4 state is spent once,
+        when the cut is committed after admission."""
         self.rt.mid_states = True
         self.rt.boundary_states = True
         self.rt.params = dataclasses.replace(self.rt.params, s4_burst=1.0)
 
         def run(reject):
             self.rt.counters.clear()
-            self.rt._s4_clock = None  # a full bucket (1 state)
+            # A full bucket (1 state), filled now: a rejected request is no
+            # cut candidate, so nothing below may touch the bucket.
+            self.rt._s4_clock = None
+            self.rt._s4_budget_left()
             adder = self._adder()
             req = self._req(f"s4{reject}", 300, ((128, "s"),))
             if reject == "delayer":
@@ -4731,6 +4757,7 @@ class TestBoundaryTruncation(CustomTestCase):
             result = adder.add_one_req(
                 req, has_chunked_req=False, truncation_align_size=None
             )
+            adder.cut_after_admission(has_chunked_req=False)
             return adder, req, result
 
         for reject in ("delayer", "tile", "load_back"):
@@ -4750,9 +4777,8 @@ class TestBoundaryTruncation(CustomTestCase):
             self.assertEqual(self.rt.counters["s2_truncations_s"], 1)
 
     def test_a_waiting_continuation_counts_no_cut(self):
-        """A continuation cut whose chunk then finds no room
-        waits; nothing is counted, the pass is not marked and the pick is
-        taken back."""
+        """A continuation whose last chunk finds no room waits; it is no cut
+        candidate: nothing is counted and nothing is picked."""
         adder = self._adder()
         adder._request_slot_reserve_for_req = lambda req, extend_input_len=None: 1
         adder.memory_budget.can_allocate_prefill = lambda **kwargs: False
@@ -4761,7 +4787,7 @@ class TestBoundaryTruncation(CustomTestCase):
         self.assertIs(adder.add_chunked_req(req), req)
         self.assertNotIn(req, adder.can_run_list)
         self.assertTrue(adder.chunked_req_waits)
-        self.assertFalse(adder.s2_truncated_this_pass)
+        self.assertIsNone(adder.cut_after_admission(has_chunked_req=True))
         self.assertEqual(self.rt.counters["s2_truncations_s"], 0)
         self.assertNotIn(256, getattr(req, "policy_picked", None) or {})
 
@@ -4824,10 +4850,12 @@ class TestBoundaryEndToEnd(CustomTestCase):
             )
             if chunked:
                 adder.add_chunked_req(req)
+                adder.cut_after_admission(has_chunked_req=False)
             else:
                 adder.add_one_req(
                     req, has_chunked_req=False, truncation_align_size=None
                 )
+                adder.cut_after_admission(has_chunked_req=False)
                 cut = req.extend_end < len(S2_PROMPT)
                 self.assertIs(adder.new_chunked_req, req if cut else None)
             self.assertEqual(adder.can_run_list, [req])

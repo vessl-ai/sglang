@@ -5335,6 +5335,12 @@ class Scheduler(
         if mamba_allocator is not None:
             mamba_allocator.alloc_group_end()
 
+        # S2/S4 (cache policy): a voluntary cut only now, so it never takes the
+        # one chunked slot from a request that needs a chunk. A cut resumed
+        # request becomes `new_chunked_req` and moves back to chunked_reqs.
+        if get_cache_policy().s2_truncate_on:
+            adder.cut_after_admission(has_chunked_req=self.chunked_req is not None)
+
         # Update waiting queue
         can_run_list: List[Req] = adder.can_run_list
         if len(can_run_list) == 0:

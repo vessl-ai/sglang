@@ -1122,8 +1122,10 @@ class Envs:
     SGLANG_CACHE_POLICY_BOUNDARY_STATES = EnvStr("")
     # S2/S4: a position inside a request's final extend may cut the extend
     # there (one more scheduling round for that request; at most one cut per
-    # pass and never beside another chunked request). Kinds c, m, h and S4
-    # need chunked prefill whatever this is, or the server stops at startup.
+    # pass, taken after admission and only when no request of the pass is
+    # chunked, so a request that needs a chunk always goes first). Kinds c,
+    # m, h and S4 need chunked prefill whatever this is, or the server stops
+    # at startup.
     # 0: positions are taken only where an extend already crosses them; kind
     # c, which publishes only by the cut, then stops the server at startup,
     # and so does 0 without kind c, m, h or S4.
