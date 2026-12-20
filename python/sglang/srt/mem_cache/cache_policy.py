@@ -1420,13 +1420,13 @@ class CachePolicyRuntime:
         self, req, prefix_len: int, extend_len: int, aligns, busy: bool
     ) -> Optional[S2Cut]:
         """Voluntary truncation: the cut that ends this final extend at its
-        first position (c, m, h or S4), or None. Refused (counted once per
-        request and reason) when another chunked request exists or was made
-        in this pass (only one unfinished chunked request can be tracked) or
-        when the cut would leave the grids. Records nothing: an admission
-        rejected after this, or a shape chosen again, leaves no pick and
-        spends no S4 state; the adder calls `commit_cut` once the request
-        runs with the cut."""
+        first position (c, m, h or S4), or None. The adder asks only once
+        admission is over (`PrefillAdder.cut_after_admission`), so a cut
+        never takes the one chunked slot from a request that needs a chunk.
+        Refused (counted once per request and reason) when the pass has a
+        chunked request (``busy``: only one unfinished chunked request can
+        be tracked) or when the cut would leave the grids. Records nothing;
+        the adder calls `commit_cut` once it shortens the extend."""
         if not self.boundary_truncate:
             return None
         cands = self._candidates(req, prefix_len, prefix_len + extend_len)
