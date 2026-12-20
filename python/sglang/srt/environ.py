@@ -912,6 +912,30 @@ class Envs:
     # Under overlap, publish decode KV destinations one iteration later instead of
     # reading them back inline; False restores the inline publish.
     SGLANG_ENABLE_DISAGG_DECODE_DEFERRED_PUBLISH = EnvBool(True)
+    # Prefill (mooncake, early allocation): tell decode when prefill fails a
+    # request (bootstrap timeout, abort, transfer failure), and answer decode
+    # metadata that arrives later for a failed room with Failed, so decode frees
+    # the pre-allocated KV at once instead of after its waiting timeout. Failed
+    # rooms are remembered for the TTL below (seconds, > 0), at most MAX_ENTRIES
+    # (> 0) of them. No wire format change. Best effort: with
+    # SGLANG_DISAGGREGATION_DEFERRED_DECODE_KV_RELEASE off, no notice to the
+    # decode endpoints prefill already knows (abort, bootstrap timeout, a
+    # failure found by poll or reported by another rank) is sent while the
+    # room has a send handed to the transfer worker and not finished, since
+    # decode would free pages the write still reaches. Decode then waits for
+    # its timeout unless the transfer's own conclusion tells it; an abort in
+    # that state, reported with this option off, is not. Startup logs a
+    # warning for that combination.
+    # Assumes a room number is not reused within the TTL: decode metadata that
+    # arrives before its sender for a room still in the table is answered
+    # Failed. The smg router draws a fresh random room per attempt (63 bits
+    # over HTTP, 31 over gRPC), retries included, and decode rebootstrap reuses
+    # a room only for a request that succeeded, so apart from a random
+    # collision only clients that pick their own room numbers and repeat one
+    # within the TTL can hit this.
+    SGLANG_DISAGGREGATION_NOTIFY_DECODE_ON_PREFILL_FAILURE = EnvBool(False)
+    SGLANG_DISAGGREGATION_FAILED_ROOM_TTL = EnvFloat(1800.0)
+    SGLANG_DISAGGREGATION_FAILED_ROOM_MAX_ENTRIES = EnvInt(65536)
 
     # ===================================================================
     # Distributed and model-parallel runtime
