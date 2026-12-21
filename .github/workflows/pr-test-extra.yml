@@ -66,18 +66,12 @@ permissions:
   statuses: read
 
 jobs:
-  ci-requested:
-    uses: ./.github/workflows/pr-ci-requested.yml
-    with:
-      extra-label: run-ci-nv-extra
-
   # =============================================== check changes ====================================================
   check-changes:
     # PR runs: nothing from the PR checkout runs until the gate approved this commit.
-    needs: [ci-requested, call-gate]
+    needs: call-gate
     if: >-
-      always() && !cancelled() && needs.ci-requested.outputs.requested == 'true'
-      && (needs.call-gate.result == 'skipped'
+      always() && !cancelled() && (needs.call-gate.result == 'skipped'
       || needs.call-gate.result == 'success' && needs.call-gate.outputs.opted-in != 'false')
     uses: ./.github/workflows/_pr-test-check-changes.yml
     with:
@@ -94,8 +88,7 @@ jobs:
   # consumes no runner.
   # Live labels and approval from the API: a rerun after /run-extra-ci must see them.
   call-gate:
-    needs: ci-requested
-    if: github.event_name != 'schedule' && needs.ci-requested.outputs.requested == 'true'
+    if: github.event_name != 'schedule'
     uses: ./.github/workflows/pr-gate.yml
     with:
       require-label: run-ci-nv-extra
@@ -106,7 +99,6 @@ jobs:
   sgl-kernel-build-wheels:
     needs: [check-changes, call-gate]
     if: |
-      github.event_name == 'workflow_dispatch' &&
       needs.check-changes.result == 'success' &&
       (needs.call-gate.result == 'success' || needs.call-gate.result == 'skipped') &&
       needs.check-changes.outputs.sgl_kernel == 'true'
@@ -172,8 +164,7 @@ jobs:
 
   simulator-test-gpu:
     needs: [check-changes, call-gate, sgl-kernel-build-wheels, rust-ext-build]
-    # if: ${{ !failure() && !cancelled() && needs.check-changes.result == 'success' && (needs.call-gate.result == 'success' || needs.call-gate.result == 'skipped') && needs.call-gate.outputs.opted-in != 'false' }}
-    if: ${{ github.event_name == 'workflow_dispatch' && !failure() && !cancelled() && needs.check-changes.result == 'success' && (needs.call-gate.result == 'success' || needs.call-gate.result == 'skipped') && needs.call-gate.outputs.opted-in != 'false' }}
+    if: ${{ !failure() && !cancelled() && needs.check-changes.result == 'success' && (needs.call-gate.result == 'success' || needs.call-gate.result == 'skipped') && needs.call-gate.outputs.opted-in != 'false' }}
     uses: ./.github/workflows/_pr-test-simulator-gpu.yml
     with:
       check_changes: ${{ toJson(needs.check-changes.outputs) }}
@@ -185,8 +176,7 @@ jobs:
   extra-test:
     name: ${{ matrix.stage }}-test-${{ matrix.runner_config }}
     needs: [check-changes, call-gate, sgl-kernel-build-wheels, rust-ext-build, sgl-router-build, sgl-router-build-aarch64]
-    # if: ${{ !failure() && !cancelled() && needs.check-changes.result == 'success' && (needs.call-gate.result == 'success' || needs.call-gate.result == 'skipped') && needs.call-gate.outputs.opted-in != 'false' }}
-    if: ${{ github.event_name == 'workflow_dispatch' && !failure() && !cancelled() && needs.check-changes.result == 'success' && (needs.call-gate.result == 'success' || needs.call-gate.result == 'skipped') && needs.call-gate.outputs.opted-in != 'false' }}
+    if: ${{ !failure() && !cancelled() && needs.check-changes.result == 'success' && (needs.call-gate.result == 'success' || needs.call-gate.result == 'skipped') && needs.call-gate.outputs.opted-in != 'false' }}
     strategy:
       fail-fast: false
       matrix:
@@ -239,7 +229,6 @@ jobs:
   pr-test-extra-finish:
     needs:
       [
-        ci-requested,
         check-changes,
         call-gate,
         sgl-kernel-build-wheels,
@@ -250,7 +239,7 @@ jobs:
         simulator-test-gpu,
         extra-test,
       ]
-    if: always() && needs.ci-requested.outputs.requested != 'false' && needs.call-gate.outputs.opted-in != 'false'
+    if: always() && needs.call-gate.outputs.opted-in != 'false'
     runs-on: ubuntu-latest
     steps:
       - name: Check all dependent job statuses
