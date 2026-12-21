@@ -91,6 +91,7 @@ from sglang.srt.layers.quantization.kvfp4_tensor import E2M1_VALUES
 from sglang.srt.layers.quantization.marlin_utils_fp8 import (
     check_lora_marlin_fp8_moe_layer,
     prepare_fp8_layer_for_marlin,
+    prepare_sm80_dsv4_fp8_weight,
     repack_moe_fp8_layer_for_marlin,
 )
 from sglang.srt.layers.quantization.mxfp8_block_convert import (
@@ -564,10 +565,18 @@ class Fp8LinearMethod(LinearMethodBase):
         # For GPUs that lack FP8 hardware support, we can leverage the Marlin
         # kernel for fast weight-only FP8 quantization
         self.use_marlin = False
+        self.use_sm80_dsv4_marlin = False
         if _is_cuda:
             force_marlin = envs.SGLANG_FORCE_FP8_MARLIN.get()
             auto_enable = can_auto_enable_marlin_fp8()
             self.use_marlin = force_marlin or auto_enable
+            self.use_sm80_dsv4_marlin = (
+                auto_enable
+                and isinstance(quant_config, Fp8Config)
+                and quant_config.is_dsv4_fp4_experts
+                and quant_config.scale_fmt == "ue8m0"
+                and quant_config.weight_block_size == [32, 32]
+            )
 
         self.use_mxfp8 = getattr(self.quant_config, "use_mxfp8", False)
         self.block_quant = (
@@ -1485,9 +1494,11 @@ class Fp8LinearMethod(LinearMethodBase):
         if self.use_marlin:
             if self.block_quant:
                 layer.weight_block_size = self.weight_block_size
-            prepare_fp8_layer_for_marlin(layer, not self.block_quant)
             # Activations not quantized for marlin.
             del layer.input_scale
+            if self.use_sm80_dsv4_marlin and prepare_sm80_dsv4_fp8_weight(layer):
+                return
+            prepare_fp8_layer_for_marlin(layer, not self.block_quant)
 
     def apply(
         self,
@@ -1495,6 +1506,12 @@ class Fp8LinearMethod(LinearMethodBase):
         x: torch.Tensor,
         bias: Optional[torch.Tensor] = None,
     ) -> torch.Tensor:
+        if getattr(layer, "_sm80_bf16_dequant", False):
+            return torch.nn.functional.linear(x, layer.weight, bias)
+        _w16 = getattr(layer, "_r2_w_bf16", None)
+        if _w16 is not None and x.numel() // x.shape[-1] >= layer._r2_bf16_min_tokens:
+            # [C1 hybrid] prefill-sized chunks: cuBLAS bf16 GEMM on the exact dequantised copy; decode keeps Marlin W8A16.
+            return torch.nn.functional.linear(x, _w16, bias)
         if self.use_marlin:
             return torch.ops.sglang.apply_fp8_marlin_linear(
                 input=x,

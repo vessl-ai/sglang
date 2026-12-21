@@ -3,6 +3,7 @@ from __future__ import annotations
 import concurrent.futures
 import functools
 import logging
+import os
 import time
 from array import array
 from contextlib import contextmanager, nullcontext
@@ -75,6 +76,7 @@ from sglang.srt.layers.attention.dsv4.dsv41_sparse import (
     DeepseekV41Indexer,
 )
 from sglang.srt.layers.attention.dsv4.indexer import C4Indexer
+from sglang.srt.layers.attention.dsv4.sm80_compat import is_sm80_dsv4
 from sglang.srt.layers.attention.graph_utils import (
     pad_with_zero_rows,
     real_rows_scope,
@@ -989,6 +991,16 @@ bcg_deepseek_v4_exit_late_layer_tail = eager_on_graph(
 )
 
 
+def _sm80_decode_real_heads() -> bool:
+    import os as _os_r3
+
+    return (
+        _os_r3.environ.get("SGLANG_SM80_DECODE_REAL_HEADS", "0").lower()
+        in ("1", "true")
+        and envs.SGLANG_SM120_FLASHMLA_BACKEND.get() == "triton"
+    )
+
+
 class MqaAttentionBase(nn.Module):
     # Class-level defaults for subclasses that read them without running __init__.
     wo_a_fp8: bool = False
@@ -1226,7 +1238,10 @@ class MqaAttentionBase(nn.Module):
             if not is_npu_arch35():
                 return self.n_local_heads
 
-        if get_platform().is_sm120:
+        if get_platform().is_sm120 or is_sm80_dsv4():
+            # [0015] SM80 Triton decode takes any head count; the 64-head zero pad only serves FlashMLA's h_q specialization.
+            if is_sm80_dsv4() and _sm80_decode_real_heads():
+                return self.n_local_heads
             # Prefill already accepts the native per-rank query width.
             if num_tokens > SM120_DECODE_MAX_TOKENS:
                 return self.n_local_heads
@@ -3405,25 +3420,30 @@ class DeepseekV4DecoderLayerBase(nn.Module):
         # The original FP32 parameters stay intact for small rows and invariant mode.
         self._hc_attn_tf32_parts = self._hc_ffn_tf32_parts = None
         self._hc_attn_bf16_parts = self._hc_ffn_bf16_parts = None
+        # [C2] SM80: the bf16x3 compensated projection is plain tl.dot (no DeepGEMM), opt-in via SGLANG_R2_MHC_STATS_BF16X3.
+        _r2_mhc_sm80 = is_sm80_dsv4() and os.environ.get(
+            "SGLANG_R2_MHC_STATS_BF16X3", "0"
+        ).lower() in ("1", "true")
         if (
             self.hc_pre_from_prev_sublayer
             and (
                 get_platform().is_sm100
                 or get_platform().is_sm90
                 or get_platform().is_sm120
+                or _r2_mhc_sm80
             )
             and self.hc_attn_fn.shape == (24, 20480)
-            and envs.SGLANG_OPT_DEEPGEMM_HC_PRENORM.get()
+            and (envs.SGLANG_OPT_DEEPGEMM_HC_PRENORM.get() or _r2_mhc_sm80)
             and getattr(self.config, "model_type", None) == "deepseek_v41"
             and not is_batch_invariant_mode_enabled()
         ):
             from sglang.kernels.ops.layernorm.mhc import split_bf16_hc_weight
 
-            if get_platform().is_sm90 or get_platform().is_sm120:
+            if get_platform().is_sm90 or get_platform().is_sm120 or _r2_mhc_sm80:
                 # Hopper's compensated projection does not require DeepGEMM.
                 # SM120 takes the same pure-Triton route: the tf32 branch below
                 # is less accurate on this card, and it builds parts at every
-                # row count.
+                # row count. SM80 takes it opt-in.
                 self._hc_attn_bf16_parts = split_bf16_hc_weight(self.hc_attn_fn.data)
                 self._hc_ffn_bf16_parts = split_bf16_hc_weight(self.hc_ffn_fn.data)
             else:

@@ -82,6 +82,11 @@ from sglang.srt.layers.attention.dsv4.metadata import (
     maybe_copy_inplace,
 )
 from sglang.srt.layers.attention.dsv4.online_c128_mtp import OnlineC128MTPController
+from sglang.srt.layers.attention.dsv4.sm80_compat import (
+    is_sm80_dsv4,
+    sm80_sparse_prefill_union_g,
+    sm80_sparse_prefill_ws,
+)
 from sglang.srt.layers.attention.dsv4.sparse_prefill_utils import (
     SparsePrefillChunkCache,
     SparsePrefillKVBuffer,
@@ -260,7 +265,7 @@ def _pad_last_dim(x: T, multiples_of: int = PAGE_INDEX_ALIGNED_SIZE) -> T:
 
 
 def _create_flashmla_metadata():
-    if get_platform().is_sm120 or _is_xpu:
+    if get_platform().is_sm120 or is_sm80_dsv4() or _is_xpu:
         return None
     from sglang.kernels.ops.attention.flash_mla_interface import get_mla_metadata
 
@@ -3105,6 +3110,7 @@ class DeepseekV4AttnBackend(
             and forward_batch.forward_mode.is_extend_without_speculative()
             and (not cp_active or cp_sparse_prefill)
             and not get_platform().is_sm120
+            and (not is_sm80_dsv4() or sm80_sparse_prefill_ws())
             and self.forward_metadata.late_layer_tail is None
             and (
                 cp_sparse_prefill
@@ -4549,6 +4555,7 @@ class DeepseekV4AttnBackend(
                     use_cutedsl_h16=_use_dsv4_cutedsl_h16_forward(
                         self.dsv4_prefill_backend, forward_batch
                     ),
+                    real_heads=layer.tp_q_head_num,
                 )
 
             if cos_sin_cache is not None:
@@ -4599,7 +4606,7 @@ class DeepseekV4AttnBackend(
                     extra_topk_lengths,
                 )
 
-            if get_platform().is_sm120:
+            if get_platform().is_sm120 or is_sm80_dsv4():
                 from sglang.kernels.ops.attention.flash_mla_sm120 import (
                     SM120_DECODE_MAX_TOKENS,
                     flash_mla_with_kvcache_sm120,
@@ -4681,9 +4688,21 @@ class DeepseekV4AttnBackend(
         attn_sink: torch.Tensor,
         cos_sin_cache: Optional[torch.Tensor] = None,
         use_cutedsl_h16: bool = False,
+        real_heads: Optional[int] = None,
     ) -> Union[torch.Tensor, Tuple[torch.Tensor, torch.Tensor]]:
         """Gathers each request's SWA window and c4/c128 cache into a flat bf16
         workspace that flash_mla_sparse_fwd reads through per-query rebased indices."""
+        use_sm80_ws = sm80_sparse_prefill_ws()
+        if use_sm80_ws:
+            from sglang.kernels.ops.attention.sm80_sparse_prefill_ws import (
+                dequantize_k_cache_paged_sm80 as _dequant_paged,
+            )
+            from sglang.kernels.ops.attention.sm80_sparse_prefill_ws import (
+                sparse_mla_prefill_sm80,
+            )
+        else:
+            _dequant_paged = dequantize_k_cache_paged_dsv4
+
         # q is (b, 1, h_q, d_qk); flash_mla_sparse_fwd takes (s_q, h_q, d_qk).
         q_flat = q.squeeze(1)
 
@@ -4750,7 +4769,7 @@ class DeepseekV4AttnBackend(
                 or layer_id == source_key[0]
                 or gather.dequantized_source != source_key
             ):
-                dequantize_k_cache_paged_dsv4(
+                _dequant_paged(
                     extra_k_cache,
                     flat_token_ids,
                     page_size=extra_page_size,
@@ -4759,7 +4778,7 @@ class DeepseekV4AttnBackend(
                 )
                 if source_key is not None:
                     gather.dequantized_source = source_key
-        dequantize_k_cache_paged_dsv4(
+        _dequant_paged(
             token_to_kv_pool.get_swa_key_buffer_radix(layer_id),
             cache.swa_token_ids,
             page_size=cache.swa_page_size,
@@ -4778,6 +4797,23 @@ class DeepseekV4AttnBackend(
                 attn_sink=attn_sink,
                 topk_length=combined_lens,
             )
+
+        if use_sm80_ws:
+            # The 64-head padding is for the SM90 kernel; compute the real heads
+            # only, and pad back to the padded width for N <= 64 like the SM120 path.
+            rh = real_heads or q_flat.shape[1]
+            o, _ = sparse_mla_prefill_sm80(
+                q_flat[:, :rh],
+                kv,
+                combined_indices,
+                self.softmax_scale,
+                attn_sink.reshape(-1)[:rh],
+                combined_lens,
+                union_g=sm80_sparse_prefill_union_g(),
+            )
+            if q_flat.shape[1] > rh and q_flat.shape[0] <= 64:
+                o = F.pad(o, (0, 0, 0, q_flat.shape[1] - rh))
+            return o
 
         if use_cutedsl_h16:
             from sglang.kernels.ops.attention.dsv4.cute_sparse_mla_h16 import (
