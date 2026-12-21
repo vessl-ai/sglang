@@ -729,6 +729,12 @@ RUN python3 /usr/local/bin/sglang-check-base-deps \
     --pyproject /sgl-workspace/sglang/python/pyproject.toml \
     --extras "${BUILD_TYPE}"
 
+# Flax 0.10.0 ships an uncompiled Rust example alongside the Python package.
+RUN site=$(python3 -c 'import sysconfig; print(sysconfig.get_path("purelib"))') \
+    && if [ -d "$site/flax-0.10.0.dist-info" ] && [ -f "$site/flaxlib/src/lib.rs" ]; then \
+        rm -r "$site/flaxlib"; \
+    fi
+
 # Omit the vulnerable EFA counter sampler bundled with both Nsight tools.
 RUN find /opt/nvidia -type f -path '/opt/nvidia/nsight-*/plugins/efa_metrics/nic_sampler' -print -delete
 
