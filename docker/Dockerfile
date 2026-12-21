@@ -723,6 +723,9 @@ RUN python3 /usr/local/bin/sglang-check-base-deps \
     --pyproject /sgl-workspace/sglang/python/pyproject.toml \
     --extras "${BUILD_TYPE}"
 
+# Omit the vulnerable EFA counter sampler bundled with both Nsight tools.
+RUN find /opt/nvidia -type f -path '/opt/nvidia/nsight-*/plugins/efa_metrics/nic_sampler' -print -delete
+
 # Set workspace directory
 WORKDIR /sgl-workspace/sglang
 
