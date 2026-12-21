@@ -40,13 +40,8 @@ concurrency:
   cancel-in-progress: ${{ github.event_name != 'workflow_call' }}
 
 jobs:
-  ci-requested:
-    uses: ./.github/workflows/pr-ci-requested.yml
-
   # ==================== Check Changes ==================== #
   check-changes:
-    needs: ci-requested
-    if: needs.ci-requested.outputs.requested == 'true'
     runs-on: ubuntu-latest
     outputs:
       changes_exist: ${{ steps.filter.outputs.main_package == 'true' || steps.filter.outputs.multimodal_gen == 'true' || steps.run-mode.outputs.run_all_tests == 'true'}}
@@ -126,7 +121,6 @@ jobs:
     secrets: inherit
 
   set-image-config:
-    needs: check-changes
     runs-on: ubuntu-latest
     outputs:
       CANN_image_a3: ${{ steps.set-vars.outputs.CANN_image_a3 }}
@@ -401,12 +395,8 @@ jobs:
         extra-a-test-npu-cov,
         recommend-tests-from-coverage,
       ]
-    # if: >-
-    #   ${{ !failure() && !cancelled() &&
-    #   (inputs.coverage_mode == true || needs.check-changes.outputs.multimodal_gen == 'true') &&
-    #   needs.recommend-tests-from-coverage.outputs.should_run_multimodal_gen_test_1_npu_a3 != 'false' }}
     if: >-
-      ${{ github.event_name == 'workflow_dispatch' && !failure() && !cancelled() &&
+      ${{ !failure() && !cancelled() &&
       (inputs.coverage_mode == true || needs.check-changes.outputs.multimodal_gen == 'true') &&
       needs.pr-gate-extra.outputs.opted-in != 'false' &&
       (inputs.coverage_mode == true ||
@@ -552,12 +542,8 @@ jobs:
         extra-a-test-npu-cov,
         recommend-tests-from-coverage,
       ]
-    # if: >-
-    #   ${{ !failure() && !cancelled() &&
-    #   (inputs.coverage_mode == true || needs.check-changes.outputs.multimodal_gen == 'true') &&
-    #   needs.recommend-tests-from-coverage.outputs.should_run_multimodal_gen_test_4_npu_a3 != 'false' }}
     if: >-
-      ${{ github.event_name == 'workflow_dispatch' && !failure() && !cancelled() &&
+      ${{ !failure() && !cancelled() &&
       (inputs.coverage_mode == true || needs.check-changes.outputs.multimodal_gen == 'true') &&
       needs.pr-gate-extra.outputs.opted-in != 'false' &&
       (inputs.coverage_mode == true ||
@@ -1396,10 +1382,9 @@ jobs:
   pr-test-npu-finish:
     needs:
       [
-        ci-requested,
-        check-changes,
         pr-gate,
         pr-gate-extra,
+        check-changes,
 
         extra-a-test-npu,
         extra-a-test-npu-cov,
@@ -1420,7 +1405,7 @@ jobs:
 
         setup-covstub,
       ]
-    if: always() && needs.ci-requested.outputs.requested != 'false' && (needs.pr-gate.outputs.opted-in != 'false' || needs.pr-gate-extra.outputs.opted-in != 'false')
+    if: always() && (needs.pr-gate.outputs.opted-in != 'false' || needs.pr-gate-extra.outputs.opted-in != 'false')
     runs-on: ubuntu-latest
     steps:
       - name: Check all dependent job statuses
