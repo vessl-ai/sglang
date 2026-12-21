@@ -187,6 +187,10 @@ mod python {
     }
 
     pub fn register(parent: &Bound<'_, PyModule>) -> PyResult<()> {
+        if let Ok(pil) = parent.py().import("PIL") {
+            let version: String = pil.getattr("__version__")?.extract()?;
+            resize::PILLOW_13.get_or_init(|| version.starts_with("13."));
+        }
         let m = PyModule::new(parent.py(), "common")?;
         m.add_function(wrap_pyfunction!(resize_rgb, &m)?)?;
         m.add_function(wrap_pyfunction!(scaled_dims, &m)?)?;

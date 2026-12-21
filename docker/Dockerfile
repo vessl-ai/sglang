@@ -573,7 +573,7 @@ COPY docker/configs/opt/.gitconfig /opt/sglang/.gitconfig
 COPY docker/configs/.zshrc /root/.zshrc
 
 # Fix Trivy-reported CVEs
-# pip:             urllib3 (CVE-2025-43859), pillow (CVE-2026-25990)
+# pip:             urllib3 (CVE-2025-43859)
 # binutils family: CVE-2025-{1147,1148,3198,5244,5245,7545,7546,8225,11082,11083,11412,11413,11414,11494,11839,11840}
 # libgnutls30t64:  CVE-2025-{9820,14831}
 # libpam:          CVE-2024-10963
@@ -581,9 +581,12 @@ COPY docker/configs/.zshrc /root/.zshrc
 # libtasn1-6:      CVE-2025-13151
 # dpkg:            CVE-2025-6297
 RUN --mount=type=cache,target=/root/.cache/uv \
-    uv pip install --upgrade "urllib3>=2.6.3" "pillow>=12.1.1"
+    uv pip install --upgrade "urllib3>=2.6.3"
 RUN --mount=type=cache,target=/var/cache/apt,id=framework-apt \
     apt-get update && apt-get install -y --only-upgrade \
+    apt libapt-pkg6.0t64 login passwd \
+    dbus dbus-bin dbus-daemon dbus-session-bus-common dbus-system-bus-common dbus-user-session libdbus-1-3 \
+    libc-bin libc-dev-bin libc6 libc6-dev locales \
     binutils binutils-common binutils-x86-64-linux-gnu libbinutils \
     libctf0 libctf-nobfd0 libgprofng0 libsframe1 \
     libgnutls30t64 \

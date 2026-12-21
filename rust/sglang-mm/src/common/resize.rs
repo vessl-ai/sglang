@@ -1,5 +1,9 @@
 use super::par;
 
+// The standalone Rust server and older Python wheels use Pillow 12's pass order.
+#[cfg(feature = "python")]
+pub(super) static PILLOW_13: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+
 /// PIL's `PRECISION_BITS` for 8-bit images: weights quantized to i32.
 const PIL_PRECISION_BITS: u32 = 32 - 8 - 2;
 
@@ -13,7 +17,7 @@ pub enum Filter {
 }
 
 /// A resampler reproduced bit-exactly. Both share PIL's geometry, kernels and
-/// per-pass u8 rounding, and differ only in how the weights are quantized.
+/// per-pass u8 rounding, but differ in weight precision and pass order.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum Resample {
     /// PIL `Image.resize`, i32 weights.
@@ -236,6 +240,17 @@ fn resize_passes(
     // Per-axis coefficients — and, under `AtenU8`, a per-axis precision.
     let coeffs = |in_size, out_size| precompute_coeffs(in_size, out_size, resample);
     match (out_w != w, out_h != h) {
+        // Pillow 13 shrinks height first when it saves more than twice as many
+        // rows as columns. Rounding between passes makes the order observable.
+        #[cfg(feature = "python")]
+        (true, true)
+            if matches!(resample, Resample::Pil(_))
+                && PILLOW_13.get() == Some(&true)
+                && h.saturating_sub(out_h) > 2 * w.saturating_sub(out_w) =>
+        {
+            let tmp = resample_vertical(src, w, out_h, &coeffs(h, out_h));
+            resample_horizontal(&tmp, out_h, w, out_w, &coeffs(w, out_w))
+        }
         (true, true) => {
             let tmp = resample_horizontal(src, h, w, out_w, &coeffs(w, out_w));
             resample_vertical(&tmp, out_w, out_h, &coeffs(h, out_h))
