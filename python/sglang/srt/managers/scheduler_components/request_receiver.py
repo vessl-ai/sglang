@@ -41,6 +41,7 @@ from sglang.srt.managers.scheduler_components.shm_tag_exchange import (
     ShmTagExchange,
     get_shm_exchange,
 )
+from sglang.srt.mem_cache.cache_policy import stamp_cache_ts
 from sglang.srt.multimodal.mm_input_validation import MultimodalInputValidator
 from sglang.srt.observability.scheduler_stage_metrics import (
     SCHEDULER_STAGE_RECV_REQUESTS,
@@ -144,6 +145,8 @@ class SchedulerRequestReceiver:
         # Drawn on the first stage's leader, before any other rank sees the requests.
         if recv_reqs is not None and get_parallel().pp_rank == 0:
             _draw_filler_seeds(recv_reqs)
+        # Rank-identical cache-policy clock: stamp once here, before broadcast.
+        stamp_cache_ts(recv_reqs)
 
         if self.input_blocker is not None:
             recv_reqs = self.input_blocker.handle(recv_reqs)

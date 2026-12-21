@@ -759,6 +759,8 @@ class BufferModePipeline:
         for pool, keys in intents:
             if pool in pending:
                 continue
+            if self._withholds_state(node_id, pool):
+                continue
             intent_tokens = len(keys) * page_size
             if (
                 span not in self._queued_span_refs
@@ -790,6 +792,16 @@ class BufferModePipeline:
             self.pending_write_queue.append(intent)
             self.inflight_backup_pools.setdefault(node_id, set()).add(pool)
             self._retain_queued_span(intent)
+
+    def _withholds_state(self, node_id: NodeId, pool: PoolName) -> bool:
+        """Cache policy: a Mamba intent of an extra S2/S4 state is not written
+        with SGLANG_CACHE_POLICY_EXTRA_STATES_L3=0, as in
+        `UnifiedRadixCache.write_backup_storage`; the node's KV intent is."""
+        if pool != PoolName.MAMBA:
+            return False
+        from sglang.srt.mem_cache.cache_policy import get_cache_policy
+
+        return get_cache_policy().skip_l3_state(self._cache.tree_core, node_id)
 
     def _backup_oversize(self, kv_tokens: int, aux_xfers: list[PoolTransfer]) -> bool:
         """True if any pool's staging need exceeds that pool's write-usable
@@ -954,6 +966,11 @@ class BufferModePipeline:
             node_id = snapshot.node_id
             state = states[node_id]
             intent_tokens = len(intent.keys) * self._cache.page_size
+            if self._withholds_state(node_id, intent.pool):
+                # Marked after its intent was queued (the checkpoint insert
+                # queues before it marks): nothing of this pool to write.
+                self._drop_queue_head(intent_tokens, dropped=False)
+                continue
             if not self._backup_parent_covered(state, node_id):
                 # Cascade a dropped parent down the chain rather than creating
                 # a permanent storage hole.

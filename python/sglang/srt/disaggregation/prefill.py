@@ -959,6 +959,7 @@ class SchedulerDisaggregationPrefillMixin:
         self._process_hicache_events(
             should_retry_storage_prefetch=should_retry_storage_prefetch
         )
+        self._tick_cache_policy()
         if self.enable_hicache_storage:
             self.yield_storage_prefetch()
 

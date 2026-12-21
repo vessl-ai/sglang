@@ -1347,6 +1347,11 @@ class TokenizedGenerateReqInput(BaseReq, kw_only=True):
     token_ids_logprob_rows: Optional[List[List[int]]] = None
     # Internal: the scheduler overwrites it on receipt; see Req.filler_seed.
     filler_seed: Optional[int] = None
+    # Cache-policy clock stamp (time.monotonic() on attention-TP rank 0, set
+    # just before the request is broadcast to the other ranks), so
+    # every rank reads the same value. A defaulted tail field: None unless
+    # SGLANG_CACHE_POLICY_STATS=1.
+    cache_ts: Optional[float] = None
 
     def wrap_pickle_fields(self):
         self.mm_inputs = wrap_object_fields_as_pickle(self.mm_inputs)
