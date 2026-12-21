@@ -64,6 +64,7 @@ from sglang.srt.mem_cache.buffer_mode.storage_existence_cache import (
     default_belief_policy,
 )
 from sglang.srt.mem_cache.cache_observer import get_cache_observer
+from sglang.srt.mem_cache.cache_policy import get_cache_policy
 from sglang.srt.mem_cache.capacity import owner_rows_ready
 from sglang.srt.mem_cache.common import RetractionBackup
 from sglang.srt.mem_cache.hicache_storage import (
@@ -88,6 +89,10 @@ from sglang.srt.mem_cache.kv.plan import (
     TREE_WINDOW,
 )
 from sglang.srt.mem_cache.memory_pool import MHATokenToKVPool
+from sglang.srt.mem_cache.pool_host.shared_host_kv import (
+    SharedHostKVState,
+    shared_host_kv_state,
+)
 from sglang.srt.mem_cache.radix_cache import RadixKey
 from sglang.srt.mem_cache.storage_events import StorageEventReducer, page_rows
 from sglang.srt.mem_cache.storage_key_binding import storage_key_to_event_hashes
@@ -818,6 +823,18 @@ class UnifiedRadixCache(BasePrefixCache):
             is_bigram=self.tree_core.is_eagle,
         ).page_aligned(self.page_size)
         return self.linker.skip_offload_prefix(len(skip_key))
+
+    def _linker_withhold_extra_state(self, req: Req, cache_len: int, is_finished: bool):
+        # Cache policy: the insert offloads its new nodes before
+        # `on_checkpoint_insert` marks an extra S2/S4 state, so name the
+        # checkpoint's end for the linker to leave that state out of L3.
+        if (
+            self.linker is None
+            or is_finished
+            or not get_cache_policy().extra_state_pending(req, cache_len)
+        ):
+            return nullcontext()
+        return self.linker.withhold_state_at(cache_len)
 
     def supports_fast_match_prefix(self) -> bool:
         return self.tree_core.supports_fast_match_prefix()
@@ -1884,7 +1901,10 @@ class UnifiedRadixCache(BasePrefixCache):
         if reuse_existing_mamba:
             insert_params.allow_missing_mamba = True
         try:
-            with self._linker_offload_skip_prefix(req, token_ids):
+            with (
+                self._linker_offload_skip_prefix(req, token_ids),
+                self._linker_withhold_extra_state(req, page_aligned_len, is_finished),
+            ):
                 result = self.insert(insert_params)
         finally:
             if reuse_existing_mamba:
@@ -1969,6 +1989,20 @@ class UnifiedRadixCache(BasePrefixCache):
         # Update req fields
         req.kv.protect_prefix(len(new_indices))
         req.last_node = new_last_node
+        if (
+            req.mamba_branching_seqlen is not None
+            and page_aligned_len == req.mamba_branching_seqlen
+            and get_cache_observer().enabled
+        ):
+            get_cache_observer().on_fork_publish(
+                req, self, new_last_node, page_aligned_len
+            )
+        if not is_finished:
+            # S2/S4 (cache policy): count and mark a boundary or mid state this
+            # checkpoint published (no-op unless a rule is on).
+            get_cache_policy().on_checkpoint_insert(
+                req, self, new_last_node, page_aligned_len, bool(result.mamba_exist)
+            )
 
         # cleanup
         for comp in self._components_tuple:
@@ -2547,7 +2581,9 @@ class UnifiedRadixCache(BasePrefixCache):
             updated_node_ids,
         )
 
-    def _finish_write_through_ack(self, ack_id: int) -> None:
+    def _finish_write_through_ack(
+        self, ack_id: int, back_up_late_states: bool = False
+    ) -> None:
         if self.buffer_pipeline is not None:
             self.buffer_pipeline.finish_backup_ack(ack_id)
             return
@@ -2558,11 +2594,109 @@ class UnifiedRadixCache(BasePrefixCache):
         self.tree_core.finish_write_through(publish_node_ids, ack_id)
         if lock_params is not None:
             self.dec_lock_ref(lock_node_id, lock_params)
+        late_state_nodes = set()
+        if back_up_late_states and lock_params is not None:
+            late_state_nodes = self._back_up_late_mamba_states(publish_node_ids)
         if self.enable_storage:
             # Back up each fragment: after a split, lock_node only holds the
             # suffix; the prefix fragment must be persisted as well.
             for node_id in publish_node_ids:
-                self.write_backup_storage(node_id)
+                # A node with a late state goes to L3 when that copy is acked.
+                if node_id not in late_state_nodes:
+                    self.write_backup_storage(node_id)
+
+    def _back_up_late_mamba_states(self, node_ids: list[NodeId]) -> set[NodeId]:
+        """SGLANG_MAMBA_KEEP_FORK_STATES: back up the Mamba states the tree took
+        while these nodes' write-through was pending.
+
+        An insert backs up a new state on an existing node only when the node
+        is already backed up and not pending (`should_backup_after_insert_`).
+        A fork state taken at a node split off a fresh leaf misses both, and
+        nothing retries it, so it stays GPU-only and never reaches L3. Every
+        rank finishes the same acks in the same order over the same tree, so
+        the backups issued here are rank-identical.
+        """
+        if (
+            not envs.SGLANG_MAMBA_KEEP_FORK_STATES.get()
+            or not self.supports_mamba()
+            or self.linker is not None
+        ):
+            return set()
+        tree_core = self.tree_core
+        mamba = ComponentType.MAMBA
+        backed_up = set()
+        for node_id in node_ids:
+            if (
+                tree_core.get_component_device_value(node_id, mamba) is None
+                or tree_core.get_component_device_value(node_id, BASE_COMPONENT_TYPE)
+                is None
+                or not tree_core.is_backuped(node_id)
+                or any(
+                    node_id in pending.publish_node_ids
+                    for pending in self.ongoing_write_through.values()
+                )
+            ):
+                continue
+            _, comp_xfers = tree_core.build_backup_spec(node_id)
+            if mamba not in comp_xfers:
+                continue  # the state already has a host copy
+            self._execute_and_commit_kv_backup(BackupKV(node_ids=[node_id]))
+            if node_id in self.ongoing_write_through:
+                backed_up.add(node_id)
+                get_cache_observer().count("late_state_backup")
+        return backed_up
+
+    def policy_back_up_pinned_states(
+        self, node_ids: list[NodeId]
+    ) -> tuple[int, int, int]:
+        """S1 (cache policy): give each pinned GPU-only Mamba state a DRAM copy
+        through the backup call an insert uses (as the fork-state backup at a
+        write-through ack does, SGLANG_MAMBA_KEEP_FORK_STATES). Returns
+        (issued, pending, failed): pending = the node's KV is not in DRAM yet
+        or its write-through is in flight (its ack, with
+        SGLANG_MAMBA_KEEP_FORK_STATES=1, carries the state) or the cache backs
+        up only at eviction (write-back); failed = no copy could be issued (no
+        host pool, or the write found no room). Every rank runs it at the same
+        step over the same tree, so the backups match."""
+        n = len(node_ids)
+        if (
+            self.cache_controller is None
+            or self.buffer_pipeline is not None
+            or self.linker is not None
+            or not self.supports_mamba()
+        ):
+            return 0, 0, n
+        if self.is_write_back:
+            return 0, n, 0
+        tree_core = self.tree_core
+        state = self.slot_id(TREE_STATE)
+        issued = pending = failed = 0
+        for node_id in node_ids:
+            # A backup can evict host leaves to make room; skip a node gone since.
+            if tree_core.policy_pin_flags(node_id) is None:
+                continue
+            if tree_core.get_component_device_value(node_id, state) is None:
+                continue
+            if (
+                tree_core.get_component_device_value(node_id, BASE_COMPONENT_TYPE)
+                is None
+                or not tree_core.is_backuped(node_id)
+                or any(
+                    node_id in pending_wt.publish_node_ids
+                    for pending_wt in self.ongoing_write_through.values()
+                )
+            ):
+                pending += 1
+                continue
+            _, comp_xfers = tree_core.build_backup_spec(node_id)
+            if state not in comp_xfers:
+                continue  # the state already has a host copy
+            self._execute_and_commit_kv_backup(BackupKV(node_ids=[node_id]))
+            if node_id in self.ongoing_write_through:
+                issued += 1
+            else:
+                failed += 1
+        return issued, pending, failed
 
     def load_back(
         self,
@@ -2781,15 +2915,24 @@ class UnifiedRadixCache(BasePrefixCache):
         if spec is None:
             return
 
+        comp_xfers = spec.comp_xfers
+        if ComponentType.MAMBA in comp_xfers and get_cache_policy().skip_l3_state(
+            self.tree_core, node_id
+        ):
+            # Cache policy: an extra S2/S4 state stays in GPU/DRAM; the node's KV
+            # still goes to L3.
+            comp_xfers = {
+                ct: x for ct, x in comp_xfers.items() if ct != ComponentType.MAMBA
+            }
         kv_xfer = PoolTransfer(
             name=PoolName.KV,
             host_indices=spec.host_value,
             keys=spec.hash_value,
         )
         sidecar_xfers = self._build_sidecar_transfers(
-            CacheTransferPhase.BACKUP_STORAGE, kv_xfer, spec.comp_xfers
+            CacheTransferPhase.BACKUP_STORAGE, kv_xfer, comp_xfers
         )
-        aux_xfers = [x for xfers in spec.comp_xfers.values() for x in xfers]
+        aux_xfers = [x for xfers in comp_xfers.values() for x in xfers]
         aux_xfers.extend(sidecar_xfers)
 
         # Passed only when this shard publishes, keeping every other call shape.
@@ -3214,7 +3357,12 @@ class UnifiedRadixCache(BasePrefixCache):
         insertion order). The admission polls retire per request, so a rank
         that left the loop earlier than its peers (#30760) is caught here, in
         the same tick on every rank, instead of hanging in a vote of a
-        different length. Fits int64: 42-bit digest * 1000003 + crc32."""
+        different length. Fits int64: 42-bit digest * 1000003 + crc32.
+
+        With SGLANG_HICACHE_SHARED_HOST_KV it also covers the host KV
+        allocator's alloc/free order (``SharedHostKVState.combine_digest``),
+        and the value is a non-negative 62-bit hash of both, plus bit 62 when
+        this rank found a torn read (``SharedHostKVState.raise_if_torn``)."""
         digest = self.tree_core.write_back_duplicate_reclaim_digest
         if (
             self.enable_storage
@@ -3225,7 +3373,16 @@ class UnifiedRadixCache(BasePrefixCache):
                 f"{handle.rid}\0{handle.attempt_id}" for handle in self.ongoing_prefetch
             )
             digest = digest * 1000003 + zlib.crc32(live.encode()) + 1
+        shared_host_kv = self._shared_host_kv()
+        if shared_host_kv is not None:
+            # The ranks share one host KV buffer, so their host allocators must
+            # also have handed out the same slots in the same order.
+            digest = shared_host_kv.combine_digest(digest)
         return digest
+
+    def _shared_host_kv(self) -> Optional[SharedHostKVState]:
+        """SharedHostKVState when SGLANG_HICACHE_SHARED_HOST_KV is on, else None."""
+        return shared_host_kv_state(self.cache_controller)
 
     def has_ongoing_prefetch(self, handle: CacheRequestHandle) -> bool:
         return handle in self.ongoing_prefetch
@@ -4684,6 +4841,13 @@ class UnifiedRadixCache(BasePrefixCache):
         else:
             write_acks = self._count_ready_acks(cc.ack_write_queue)
             load_acks = self._count_ready_acks(cc.ack_load_queue)
+            shared_host_kv = self._shared_host_kv()
+            if shared_host_kv is not None:
+                # Before the counts leave this rank: mark the writer's finished
+                # backups complete, check this rank's finished loads.
+                shared_host_kv.on_ready_counts(
+                    cc.ack_write_queue, write_acks, cc.ack_load_queue, load_acks
+                )
             storage_queue_sizes = (
                 (
                     cc.prefetch_hit_queue.qsize(),
@@ -4698,6 +4862,10 @@ class UnifiedRadixCache(BasePrefixCache):
 
         # Piggybacked TP check: [digest, -digest] MIN-reduces to [min, -max],
         # equal iff reclaim victim order and live prefetch set matched on every rank.
+        # With SGLANG_HICACHE_SHARED_HOST_KV the digest also covers the host KV
+        # allocation order, and bit 62 marks a torn read on the rank that found
+        # one (see _hicache_sync_digest), so raise_if_torn reads the largest
+        # digest before the equality check.
         digest = self._hicache_sync_digest()
         # Publishing backends add a 0/1 column, 0 when this rank's events are due;
         # its MIN is 0 iff any rank is due, so all ranks enter the same drain.
@@ -4724,6 +4892,18 @@ class UnifiedRadixCache(BasePrefixCache):
             # takes the gloo reduce below.
             if len(values) <= exchange.width:
                 rows = exchange.allgather(values)
+                shared_host_kv = self._shared_host_kv()
+                if shared_host_kv is not None:
+                    shared_host_kv.raise_if_torn(
+                        max((row[-1] << 32) | row[-2] for row in rows)
+                    )
+                if shared_host_kv is not None and not all(
+                    row[-2:] == rows[0][-2:] for row in rows
+                ):
+                    shared_host_kv.raise_digest_mismatch(
+                        "per-rank sync digests "
+                        + str([(row[-1] << 32) | row[-2] for row in rows])
+                    )
                 assert all(row[-2:] == rows[0][-2:] for row in rows), (
                     "write_back duplicate-reclaim victims or live storage "
                     "prefetches diverged across TP ranks"
@@ -4750,6 +4930,17 @@ class UnifiedRadixCache(BasePrefixCache):
             self._all_reduce(ready_counts, torch.distributed.ReduceOp.MIN)
 
         count_values = list(map(int, ready_counts.tolist()))
+        shared_host_kv = self._shared_host_kv()
+        if shared_host_kv is not None:
+            # -count_values[-1] is the largest digest of the step.
+            shared_host_kv.raise_if_torn(-count_values[-1])
+        if shared_host_kv is not None and not (
+            digest == count_values[-2] and digest == -count_values[-1]
+        ):
+            shared_host_kv.raise_digest_mismatch(
+                f"local sync digest {digest}, min {count_values[-2]}, "
+                f"max {-count_values[-1]}"
+            )
         assert digest == count_values[-2] and digest == -count_values[-1], (
             "write_back duplicate-reclaim victims or live storage prefetches "
             "diverged across PP/TP ranks"
@@ -4922,6 +5113,12 @@ class UnifiedRadixCache(BasePrefixCache):
             return
 
         if finish_count is None:
+            # The shared host KV protocol updates its generation words at the
+            # count sync of _sync_hicache_ready_counts, which this one skips.
+            assert self._shared_host_kv() is None, (
+                "writing_check without finish_count bypasses the shared host KV "
+                "sync; pass the counts from _sync_hicache_ready_counts"
+            )
             # Every rank must enter the all_reduce below; ongoing_write_through can
             # diverge across ranks (e.g. write_backup returning 0 on a subset).
             finish_count = 0
@@ -4938,7 +5135,7 @@ class UnifiedRadixCache(BasePrefixCache):
             ack = cc.ack_write_queue.pop(0)
             ack.finish_event.synchronize()
             for ack_id in ack.node_ids:
-                self._finish_write_through_ack(ack_id)
+                self._finish_write_through_ack(ack_id, back_up_late_states=True)
             self._log_write_ack_metrics(ack)
             finish_count -= 1
 
@@ -4963,6 +5160,12 @@ class UnifiedRadixCache(BasePrefixCache):
         if cc is None:
             return
         if finish_count is None:
+            # Same as writing_check: this sync carries no allocation digest and
+            # checks no generation words.
+            assert self._shared_host_kv() is None, (
+                "loading_check without finish_count bypasses the shared host KV "
+                "sync; pass the counts from _sync_hicache_ready_counts"
+            )
             # Every rank must enter the all_reduce below; ongoing_load_back can
             # diverge across ranks.
             finish_count = 0

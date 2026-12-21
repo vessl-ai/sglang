@@ -33,6 +33,10 @@ from sglang.srt.mem_cache.pool_host.common import (
     get_storage_page_align,
     make_kernel_ptr_table,
 )
+from sglang.srt.mem_cache.pool_host.shared_host_kv import (
+    host_pool_log_size,
+    is_shared_host_pool,
+)
 from sglang.srt.platforms import current_platform
 from sglang.srt.utils import is_cuda, is_hip, is_xpu
 
@@ -180,13 +184,15 @@ class DSAIndexerPoolHost(HostKVCache):
                 f"Requesting {allocation_bytes / 1e9:.2f} GB but only have "
                 f"{available_bytes / 1e9:.2f} GB free."
             )
+        log_bytes, shared_note = host_pool_log_size(self, allocation_bytes)
         draft_layer_num = self.layer_num - self.target_layer_num
         if draft_layer_num > 0:
             logger.info(
-                "Allocating %.2f GB host memory for DSA indexer (layout=%s), "
+                "Allocating %.2f GB host memory%s for DSA indexer (layout=%s), "
                 "packed MTP layers: "
                 "target_layers=%d, draft_layers=%d, total_layers=%d.",
-                allocation_bytes / 1e9,
+                log_bytes / 1e9,
+                shared_note,
                 self.layout,
                 self.target_layer_num,
                 draft_layer_num,
@@ -194,8 +200,9 @@ class DSAIndexerPoolHost(HostKVCache):
             )
         else:
             logger.info(
-                "Allocating %.2f GB host memory for DSA indexer (layout=%s).",
-                allocation_bytes / 1e9,
+                "Allocating %.2f GB host memory%s for DSA indexer (layout=%s).",
+                log_bytes / 1e9,
+                shared_note,
                 self.layout,
             )
         self.init_kv_buffer()
@@ -253,6 +260,17 @@ class DSAIndexerPoolHost(HostKVCache):
         return self._device_to_host_layer[layer_id]
 
     def init_kv_buffer(self):
+        if is_shared_host_pool(self):
+            # Shared host KV: the ranks compare this before mapping one buffer.
+            self.allocator.layout_tag = (
+                "indexer",
+                type(self).__name__,
+                self.layout,
+                self.page_size,
+                self.layer_num,
+                self.indexer_page_num,
+                self.indexer_page_stride_size,
+            )
         alloc_func = ALLOC_MEMORY_FUNCS[self._buffer_device.type]
         self.index_k_device_ptrs = torch.tensor(
             [x.data_ptr() for x in self.packed_device_index_buffers],

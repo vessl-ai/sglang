@@ -62,6 +62,7 @@ from sglang.srt.mem_cache.base_prefix_cache import (
     TreeLock,
 )
 from sglang.srt.mem_cache.cache_observer import get_cache_observer
+from sglang.srt.mem_cache.cache_policy import get_cache_policy
 from sglang.srt.mem_cache.common import RetractionBackup, match_kv_cache
 from sglang.srt.multimodal.cache.digest import structured_digest
 from sglang.srt.observability.metrics_collector import SchedulerMetricsCollector
@@ -576,6 +577,16 @@ class Req(ReqDllmMixin):
         # Device/host prefix used to plan the latest L3 lookup. Admission uses
         # it to detect newly exposed storage demand after queue-time eviction.
         self.storage_prefetch_last_match_len: Optional[int] = None
+        # End of the L3-loaded span when SGLANG_HICACHE_GUARD_LOADED_SPAN raised
+        # the lookup match above to it; read once by the admission shrink check.
+        self.storage_prefetch_guarded_end: Optional[int] = None
+        # Cache-policy statistics: the node the last match's KV walk
+        # ended on, whether this request's admission was credited (once, even
+        # across retraction), and that credit for the observer.
+        self.policy_match: Optional[int] = None
+        self.policy_match_len: Optional[int] = None
+        self.policy_admitted = False
+        self.policy_admission: Optional[tuple] = None
         # Logical-page KV sharding: rotation base of the chain this request
         # extends (owner of position-page P is (base + P) % shard_size).
         # Refreshed at every sharded alloc — read through last_node, or drawn
@@ -1166,7 +1177,8 @@ class Req(ReqDllmMixin):
                 max_prefix_len=key_limit,
             )
             self.mamba_branching_seqlen = match_result.mamba_branching_seqlen
-            get_cache_observer().on_match(self, match_result)
+            get_cache_observer().on_match(self, match_result, tree_cache)
+            get_cache_policy().on_match(self, match_result)
             if match_result.cache_protected_len is None:
                 self.kv.protect_prefix(self.prefix_len)
 

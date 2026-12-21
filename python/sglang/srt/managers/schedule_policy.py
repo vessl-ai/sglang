@@ -79,6 +79,7 @@ from sglang.srt.mem_cache.base_prefix_cache import (
     MatchPrefixParams,
     zero_match_result,
 )
+from sglang.srt.mem_cache.cache_policy import get_cache_policy
 from sglang.srt.mem_cache.capacity import capacity_decision, create_prefill_budget
 from sglang.srt.mem_cache.common import (
     match_kv_cache,
@@ -1138,6 +1139,10 @@ class PrefillAdder:
         self.rem_input_tokens = rem_input_tokens - num_mixed_decode_tokens
         self.rem_chunk_tokens = rem_chunk_tokens
         self.chunked_req_limit: Optional[int] = None
+        # The scheduler's chunk alignment, which an S2/S4 cut of the continuing
+        # chunked request keeps; set by the scheduler like
+        # chunked_req_limit. The new-admission cuts get it from add_one_req.
+        self.continuation_align_size: Optional[int] = None
         self.dllm_config = dllm_config
         # Mamba checkpoints only land on page-aligned chunk ends.
         # Exact fill ends a chunk off the page grid; deterministic mode keeps chunk
@@ -1166,6 +1171,10 @@ class PrefillAdder:
         self.can_run_list = []
         self.preempt_list = []
         self.new_chunked_req = None
+        # S2/S4 (cache policy): the final extends this pass admitted whole, each
+        # with the alignments a cut of it keeps; `cut_after_admission` may cut
+        # one of them once admission is over.
+        self.s2_cut_candidates: list[tuple[Req, tuple]] = []
         # The unfinished chunked request could not run this pass; only one is
         # tracked, and others would take its room, so none is admitted.
         self.chunked_req_waits = False
@@ -1859,6 +1868,21 @@ class PrefillAdder:
             raise RuntimeError("chunked request exceeds the sharded assembly scratch")
         req.extend_end = req.prefix_len + new_len
         self.can_run_list.append(req)
+        if not truncated:
+            # Its last chunk: the next chunk would start at a cut, so a cut
+            # keeps the scheduler's chunk alignment too (deterministic
+            # inference tiles, DSA kpool).
+            self.s2_cut_candidates.append(
+                (
+                    req,
+                    (
+                        self.continuation_align_size,
+                        self.page_size,
+                        self.mamba_chunk_grid,
+                        self.kv_shard_granule,
+                    ),
+                )
+            )
         self._update_prefill_budget(
             prefix_tokens,
             req.extend_len,
@@ -2310,6 +2334,13 @@ class PrefillAdder:
                     return AddReqResult.OTHER
 
             self._commit_prefill_admission(req, admission, state_slots)
+            if not admission.is_chunked:
+                self.s2_cut_candidates.append(
+                    (
+                        req,
+                        (truncation_align_size, self.page_size, self.mamba_chunk_grid),
+                    )
+                )
 
         # This verdict controls the next candidate, not the committed request.
         return self.budget_state()
@@ -2391,9 +2422,16 @@ class PrefillAdder:
                 return AddReqResult.OTHER
             max_new_tokens = 0
         elif chunk_tokens_limit is not None and chunk_fit_tokens > chunk_tokens_limit:
-            if has_chunked_req:
+            if has_chunked_req or self.new_chunked_req is not None:
                 # Only one unfinished chunked request can be tracked; a
-                # continuation cut short by memory leaves chunk budget to spare.
+                # continuation cut short by memory leaves chunk budget to
+                # spare. The `new_chunked_req` term is not behind a
+                # cache-policy switch: with every switch unset it also
+                # refuses a second request that needs chunking after a
+                # request of this pass was chunked below `rem_chunk_tokens`.
+                # The base would chunk it and overwrite `new_chunked_req`, and
+                # the scheduler would then run the first request's unfinished
+                # prompt as its last chunk; refused, it waits for the next pass.
                 return AddReqResult.OTHER
             if self.exact_chunk_fill:
                 # Take the remainder verbatim so the batch hits exactly
@@ -2462,6 +2500,8 @@ class PrefillAdder:
         req.extend_end = admission.prefix_len + admission.extend_len
         req.lock = self.tree_cache.lock(req.last_node)
         self.can_run_list.append(req)
+        # The reuse event of the cache-policy statistics, once per request.
+        get_cache_policy().on_admit(req)
         if admission.is_chunked:
             self.new_chunked_req = req
         self._update_prefill_budget(
@@ -2496,6 +2536,65 @@ class PrefillAdder:
             admitted_chunk_limit=admission.chunk_limit,
         )
         self._account_prefill_cache_admission(req, admission.prefix_len)
+
+    def cut_after_admission(self, has_chunked_req: bool) -> Optional[Req]:
+        """S2/S4 (cache policy): the voluntary cut, once admission is over.
+
+        Ends the first admitted final extend (the resumed request's last
+        chunk or a request admitted whole, in admission order) that crosses
+        a position (c, m, h or S4) there, so the request becomes the pass's
+        unfinished chunked request and its chunk publishes that state. Only
+        one chunked request can be tracked, so a pass that has one
+        (``has_chunked_req``: the resumed request is unfinished, or
+        `new_chunked_req`: a request needed a chunk) cuts nothing, and each
+        candidate counts ``s2_skipped_chunk_busy``. After a cut, the
+        candidates left count ``s2_skipped_slot_used_by_cut`` instead. A cut
+        never takes the chunked slot in that pass from a request that needs
+        a chunk: such a request joins the pass first, and the request a cut
+        would have shortened runs whole. (The cut request's remainder can
+        still hold the slot in a later pass, when it does not fit there as
+        one chunk.)
+
+        Shortening an admitted extend keeps every budget check of the pass
+        valid. The budgets stay charged for the whole extend, since nothing
+        is admitted after this; only the logged input tokens follow the cut.
+        The pass can so run below its token budget while requests wait; the
+        tokens a cut removes are counted as ``s2_cut_tokens_removed``.
+        Returns the cut request, which `new_chunked_req` then names."""
+        candidates, self.s2_cut_candidates = self.s2_cut_candidates, []
+        if self.dllm_config is not None or not candidates:
+            return None
+        policy = get_cache_policy()
+        if not policy.s2_truncate_allowed(self.rem_chunk_tokens):
+            return None
+        busy = has_chunked_req or self.new_chunked_req is not None
+        for i, (req, aligns) in enumerate(candidates):
+            cut = policy.truncate_extend(
+                req, req.prefix_len, req.extend_len, aligns, busy=busy
+            )
+            if cut is None:
+                continue
+            removed = req.extend_len - cut.extend_len
+            req.extend_end = req.prefix_len + cut.extend_len
+            policy.commit_cut(req, cut)
+            policy.count(f"s2_cut_tokens_removed_{cut.kind}", removed)
+            self.log_input_tokens -= removed
+            if req.retracted_stain:
+                self.reprocessed_log_input_tokens -= removed
+            self.new_chunked_req = req
+            # One chunked slot per pass, and the cut took it: the candidates
+            # after it are counted apart from a chunked request taking it.
+            for later_req, later_aligns in candidates[i + 1 :]:
+                policy.truncate_extend(
+                    later_req,
+                    later_req.prefix_len,
+                    later_req.extend_len,
+                    later_aligns,
+                    busy=True,
+                    busy_reason="s2_skipped_slot_used_by_cut",
+                )
+            return req
+        return None
 
     def preempt_to_schedule(self, req: Req, request_retirer: RequestRetirer) -> bool:
         """

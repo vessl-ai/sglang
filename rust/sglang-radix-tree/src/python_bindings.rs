@@ -1013,6 +1013,43 @@ impl HostEvictionResultBinding {
 }
 
 type TreePathNodeInfoTuple = (NodeId, NodeId, usize, usize, Option<usize>, usize);
+/// (candidates, pinned, newly, unpinned, need_host node ids, without_host,
+/// digest).
+type PolicyPinTuple = (u32, u32, u32, u32, Vec<NodeId>, u32, u64);
+/// (anchor, depth, credited, continues, fanout_seen, reuse_count, decayed,
+/// gap_since_end, end_tail, class, distinct).
+type PolicyAdmissionTuple = (
+    NodeId,
+    u32,
+    u32,
+    bool,
+    u16,
+    u32,
+    f64,
+    Option<f64>,
+    u8,
+    u8,
+    bool,
+);
+/// (depth, len, reuse_last_ts, reuse_decayed, reuse_gap_ewma, reuse_count,
+/// fanout_seen, class, end_tail, end_ts, probe_ts).
+type PolicyStatsTuple = (u32, usize, f64, f64, f64, u32, u16, u8, u8, f64, f64);
+/// (node, component, device_tokens, host_tokens, depth, len, reuse_count,
+/// value_now, reuse_gap_ewma, idle_s, fanout_seen, class).
+type PolicyEvictedTuple = (
+    NodeId,
+    u8,
+    usize,
+    usize,
+    u32,
+    usize,
+    u32,
+    f64,
+    f64,
+    f64,
+    u16,
+    u8,
+);
 
 /// The generic UnifiedTreeCore adapter the per-key-type pyclasses delegate to;
 /// the Mutex makes the Send-only core satisfy pyclass's Sync bound.
@@ -1992,6 +2029,188 @@ macro_rules! tree_core_methods {
             fn dfs_weight_order(&self, py: Python<'_>, node_ids: Vec<NodeId>) -> PyResult<Vec<usize>> {
                 py.detach(|| self.core().dfs_weight_order(&node_ids))
                     .map_err(node_access_error)
+            }
+
+            // ---- Placement-policy statistics (stage 1) ----
+
+            fn set_policy_params(
+                &self,
+                py: Python<'_>,
+                enabled: bool,
+                export_evictions: bool,
+                half_life_s: f64,
+                gap_alpha: f64,
+                evicted_cap: usize,
+            ) -> PyResult<()> {
+                if !(half_life_s > 0.0) || !(0.0..=1.0).contains(&gap_alpha) {
+                    return Err(PyValueError::new_err(format!(
+                        "invalid policy params: half_life_s={half_life_s}, gap_alpha={gap_alpha}"
+                    )));
+                }
+                self.core_attached(py).set_policy_params(
+                    enabled,
+                    export_evictions,
+                    half_life_s,
+                    gap_alpha,
+                    evicted_cap,
+                );
+                Ok(())
+            }
+
+            fn set_policy_clock(&self, py: Python<'_>, now: f64) -> f64 {
+                self.core_attached(py).set_policy_clock(now)
+            }
+
+            fn record_policy_admission(
+                &self,
+                py: Python<'_>,
+                last_visited: Option<NodeId>,
+                fallback: NodeId,
+                key_len: usize,
+                continuation: Option<(usize, Vec<i64>)>,
+            ) -> Option<PolicyAdmissionTuple> {
+                let continuation = continuation
+                    .as_ref()
+                    .map(|(pos, token_ids)| (*pos, token_ids.as_slice()));
+                self.core_attached(py)
+                    .record_policy_admission(last_visited, fallback, key_len, continuation)
+                    .map(|r| {
+                        (
+                            r.anchor,
+                            r.depth,
+                            r.credited,
+                            r.continues,
+                            r.fanout_seen,
+                            r.reuse_count,
+                            r.decayed,
+                            r.gap_since_end,
+                            r.end_tail,
+                            r.class,
+                            r.distinct,
+                        )
+                    })
+            }
+
+            fn record_policy_release(&self, py: Python<'_>, node_id: NodeId, tail: u8) -> bool {
+                self.core_attached(py).record_policy_release(node_id, tail)
+            }
+
+            fn policy_stats_of(&self, py: Python<'_>, node_id: NodeId) -> Option<PolicyStatsTuple> {
+                self.core_attached(py).policy_stats_of(node_id)
+            }
+
+            fn policy_stats_snapshot(&self, py: Python<'_>, top_k: usize) -> crate::cache_policy::Snapshot {
+                py.detach(|| self.core().policy_stats_snapshot(top_k))
+            }
+
+            fn take_policy_evicted_stats(&self, py: Python<'_>) -> (Vec<PolicyEvictedTuple>, u64) {
+                let (rows, dropped) = self.core_attached(py).take_policy_evicted_stats();
+                let rows = rows
+                    .into_iter()
+                    .map(|r| {
+                        (
+                            r.node_id,
+                            component_type_to_u8(r.component_type),
+                            r.device_tokens,
+                            r.host_tokens,
+                            r.depth,
+                            r.len,
+                            r.reuse_count,
+                            r.value_now,
+                            r.reuse_gap_ewma,
+                            r.idle_s,
+                            r.fanout_seen,
+                            r.class,
+                        )
+                    })
+                    .collect();
+                (rows, dropped)
+            }
+
+            fn policy_dryrun(
+                &self,
+                py: Python<'_>,
+                y_on: f64,
+                f_on: u16,
+                state_pin_slots: usize,
+                kv_pin_tokens_device: usize,
+                kv_pin_tokens_host: usize,
+                s2_min_fanout: u16,
+            ) -> Vec<u64> {
+                let params = crate::cache_policy::PolicyDryRunParams {
+                    y_on,
+                    f_on,
+                    state_pin_slots,
+                    kv_pin_tokens_device,
+                    kv_pin_tokens_host,
+                    s2_min_fanout,
+                };
+                py.detach(|| self.core().policy_dryrun(&params))
+            }
+
+            #[allow(clippy::too_many_arguments)]
+            fn set_policy_rules(
+                &self,
+                py: Python<'_>,
+                state_pin: bool,
+                boundary_states: bool,
+                x_s: f64,
+                y_on: f64,
+                y_off: f64,
+                f_on: u16,
+                f_off: u16,
+                state_pin_slots: usize,
+                pin_cost_bonus: f64,
+            ) -> PyResult<()> {
+                if !(x_s >= 0.0)
+                    || !(0.0..=y_on).contains(&y_off)
+                    || f_off < 1
+                    || f_off > f_on
+                    || !(pin_cost_bonus >= 0.0)
+                {
+                    return Err(PyValueError::new_err(format!(
+                        "invalid policy rules: x_s={x_s} y_on={y_on} y_off={y_off} \
+                         f_on={f_on} f_off={f_off} pin_cost_bonus={pin_cost_bonus}"
+                    )));
+                }
+                self.core_attached(py)
+                    .set_policy_rules(crate::cache_policy::PolicyRules {
+                        state_pin,
+                        boundary_states,
+                        x_s,
+                        y_on,
+                        y_off,
+                        f_on,
+                        f_off,
+                        state_pin_slots,
+                        pin_cost_bonus,
+                    });
+                Ok(())
+            }
+
+            fn policy_recompute_state_pins(&self, py: Python<'_>) -> PolicyPinTuple {
+                let r = self.core_attached(py).policy_recompute_state_pins();
+                (
+                    r.candidates,
+                    r.pinned,
+                    r.newly,
+                    r.unpinned,
+                    r.need_host,
+                    r.without_host,
+                    r.digest,
+                )
+            }
+
+            fn policy_rule_counters(&self, py: Python<'_>) -> Vec<u64> {
+                self.core_attached(py).policy_rule_counters()
+            }
+
+            fn policy_pin_flags(&self, py: Python<'_>, node_id: NodeId) -> Option<u8> {
+                self.core_attached(py).policy_pin_flags(node_id)
+            }
+
+            fn policy_mark_boundary(&self, py: Python<'_>, node_id: NodeId) -> bool {
+                self.core_attached(py).policy_mark_boundary(node_id)
             }
 
             /// Commit each component's HiCache transfers; returns the new cache actions.
@@ -3429,6 +3648,146 @@ macro_rules! tree_core_binding {
                 catch_native_panic(|| self.inner.dfs_weight_order(py, node_ids))
             }
 
+            /// Turn the placement-policy statistics on or off.
+            fn set_policy_params(
+                &self,
+                py: Python<'_>,
+                enabled: bool,
+                export_evictions: bool,
+                half_life_s: f64,
+                gap_alpha: f64,
+                evicted_cap: usize,
+            ) -> PyResult<()> {
+                catch_native_panic(|| {
+                    self.inner.set_policy_params(
+                        py,
+                        enabled,
+                        export_evictions,
+                        half_life_s,
+                        gap_alpha,
+                        evicted_cap,
+                    )
+                })
+            }
+
+            /// Advance the cache clock (never backwards); returns the clock.
+            fn set_policy_clock(&self, py: Python<'_>, now: f64) -> PyResult<f64> {
+                catch_native_panic(|| Ok(self.inner.set_policy_clock(py, now)))
+            }
+
+            /// Credit one admitted request's matched KV path; once per request.
+            /// `continuation`: (the match's KV hit length, the prompt's token ids
+            /// from there, one page plus one token) to tell continuations apart.
+            #[pyo3(signature = (last_visited, fallback, key_len, continuation = None))]
+            fn record_policy_admission(
+                &self,
+                py: Python<'_>,
+                last_visited: Option<NodeId>,
+                fallback: NodeId,
+                key_len: usize,
+                continuation: Option<(usize, Vec<i64>)>,
+            ) -> PyResult<Option<PolicyAdmissionTuple>> {
+                catch_native_panic(|| {
+                    Ok(self.inner.record_policy_admission(
+                        py,
+                        last_visited,
+                        fallback,
+                        key_len,
+                        continuation,
+                    ))
+                })
+            }
+
+            /// Stamp the node a finished request's release insert ended on:
+            /// the end of the inserted span, not the prompt end.
+            fn record_policy_release(&self, py: Python<'_>, node_id: NodeId, tail: u8) -> PyResult<bool> {
+                catch_native_panic(|| Ok(self.inner.record_policy_release(py, node_id, tail)))
+            }
+
+            fn policy_stats_of(&self, py: Python<'_>, node_id: NodeId) -> PyResult<Option<PolicyStatsTuple>> {
+                catch_native_panic(|| Ok(self.inner.policy_stats_of(py, node_id)))
+            }
+
+            fn policy_stats_snapshot(&self, py: Python<'_>, top_k: usize) -> PyResult<crate::cache_policy::Snapshot> {
+                catch_native_panic(|| Ok(self.inner.policy_stats_snapshot(py, top_k)))
+            }
+
+            fn take_policy_evicted_stats(&self, py: Python<'_>) -> PyResult<(Vec<PolicyEvictedTuple>, u64)> {
+                catch_native_panic(|| Ok(self.inner.take_policy_evicted_stats(py)))
+            }
+
+            fn policy_dryrun(
+                &self,
+                py: Python<'_>,
+                y_on: f64,
+                f_on: u16,
+                state_pin_slots: usize,
+                kv_pin_tokens_device: usize,
+                kv_pin_tokens_host: usize,
+                s2_min_fanout: u16,
+            ) -> PyResult<Vec<u64>> {
+                catch_native_panic(|| {
+                    Ok(self.inner.policy_dryrun(
+                        py,
+                        y_on,
+                        f_on,
+                        state_pin_slots,
+                        kv_pin_tokens_device,
+                        kv_pin_tokens_host,
+                        s2_min_fanout,
+                    ))
+                })
+            }
+
+            /// Stage-2 rules (S1 pins, S2 boundary path-cap exemption).
+            #[allow(clippy::too_many_arguments)]
+            fn set_policy_rules(
+                &self,
+                py: Python<'_>,
+                state_pin: bool,
+                boundary_states: bool,
+                x_s: f64,
+                y_on: f64,
+                y_off: f64,
+                f_on: u16,
+                f_off: u16,
+                state_pin_slots: usize,
+                pin_cost_bonus: f64,
+            ) -> PyResult<()> {
+                catch_native_panic(|| {
+                    self.inner.set_policy_rules(
+                        py,
+                        state_pin,
+                        boundary_states,
+                        x_s,
+                        y_on,
+                        y_off,
+                        f_on,
+                        f_off,
+                        state_pin_slots,
+                        pin_cost_bonus,
+                    )
+                })
+            }
+
+            /// S1: recompute the pin set; (candidates, pinned, newly,
+            /// unpinned, need_host node ids, without_host, digest).
+            fn policy_recompute_state_pins(&self, py: Python<'_>) -> PyResult<PolicyPinTuple> {
+                catch_native_panic(|| Ok(self.inner.policy_recompute_state_pins(py)))
+            }
+
+            fn policy_rule_counters(&self, py: Python<'_>) -> PyResult<Vec<u64>> {
+                catch_native_panic(|| Ok(self.inner.policy_rule_counters(py)))
+            }
+
+            fn policy_pin_flags(&self, py: Python<'_>, node_id: NodeId) -> PyResult<Option<u8>> {
+                catch_native_panic(|| Ok(self.inner.policy_pin_flags(py, node_id)))
+            }
+
+            fn policy_mark_boundary(&self, py: Python<'_>, node_id: NodeId) -> PyResult<bool> {
+                catch_native_panic(|| Ok(self.inner.policy_mark_boundary(py, node_id)))
+            }
+
             /// Commit each component's HiCache transfers; returns the new cache actions.
             #[pyo3(signature = (node_id, phase, comp_xfers, insert_result = None, pool_storage_result = None))]
             fn commit_hicache_transfers(
@@ -4235,6 +4594,7 @@ fn register_mem_cache_module(m: &Bound<'_, PyModule>) -> PyResult<()> {
     m.add_class::<HostEvictionResultBinding>()?;
     m.add_class::<RustUnifiedTreeCoreBinding>()?;
     m.add_class::<RustBigramUnifiedTreeCoreBinding>()?;
+    m.add("CACHE_POLICY_ABI", crate::cache_policy::CACHE_POLICY_ABI)?;
     Ok(())
 }
 

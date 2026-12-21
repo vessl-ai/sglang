@@ -16,6 +16,7 @@ from sglang.srt.mem_cache.base_prefix_cache import (
     MatchPrefixParams,
     MatchResult,
 )
+from sglang.srt.mem_cache.cache_policy import get_cache_policy
 from sglang.srt.mem_cache.evict_policy import StateCostStrategy
 from sglang.srt.mem_cache.hicache_storage import (
     PoolHitPolicy,
@@ -492,6 +493,8 @@ class MambaComponent(TreeComponent):
                 continue
             if node in self.tree_core.evictable_device_leaves:
                 continue
+            if self.tree_core.policy.cap_exempt(node):
+                continue
             free_host = (
                 cd.host_value is not None
                 and host_freeable
@@ -576,6 +579,8 @@ class MambaComponent(TreeComponent):
             self._evict_device_cursor = self.tree_core.lru_lists[
                 self.component_type
             ].get_lru_no_lock()
+        self.tree_core.policy.walk_skipped = False
+        self.tree_core.policy.walk_pass2 = None
 
     def _evict_device_next_node(
         self,
@@ -599,12 +604,55 @@ class MambaComponent(TreeComponent):
         ct = self.component_type
         lru = self.tree_core.lru_lists[ct]
         enabled = self.tree_core.enable_session_radix_cache
+        policy = self.tree_core.policy
+        if policy.walk_pass2 is not None:
+            # S1 pass 2: only pinned states are left; lowest value first.
+            if tracker[ct] >= self._evict_device_request_cnt:
+                return None
+            x, policy.walk_pass2 = policy.next_pinned(
+                self.tree_core._node_arena,
+                policy.walk_pass2,
+                lambda n: (
+                    lru.in_list(n)
+                    and n.component_data[ct].value is not None
+                    and n.component_data[ct].lock_ref == 0
+                ),
+            )
+            if x is None:
+                return None
+            policy.counters["pin_forced_evictions"] += 1
+            if x in self.tree_core.evictable_device_leaves:
+                return x.id
+            return self._evict_internal_state(
+                x, tracker, device_frees, host_frees, cache_actions
+            )
         if self._evict_device_cursor is not None and not lru.in_list(
             self._evict_device_cursor
         ):
             self._evict_device_cursor = (
                 lru.cursor_next() if enabled else lru.get_lru_no_lock()
             )
+        if policy.rules.state_pin and not enabled:
+            # S1 pass 1: step past pinned states without evicting them.
+            while (
+                self._evict_device_cursor is not None
+                and tracker[ct] < self._evict_device_request_cnt
+                and lru.in_list(self._evict_device_cursor)
+                and policy.state_pinned(self._evict_device_cursor)
+            ):
+                policy.walk_skipped = True
+                self._evict_device_cursor = lru.get_prev_no_lock(
+                    self._evict_device_cursor
+                )
+            if (
+                self._evict_device_cursor is None
+                and policy.walk_skipped
+                and tracker[ct] < self._evict_device_request_cnt
+            ):
+                policy.walk_pass2 = len(policy.pinned)
+                return self._evict_device_next_node(
+                    tracker, device_frees, host_frees, cache_actions
+                )
         if (
             tracker[ct] >= self._evict_device_request_cnt
             or self._evict_device_cursor is None
@@ -706,9 +754,17 @@ class MambaComponent(TreeComponent):
 
     def _cost_priority(self, node: UnifiedTreeNode) -> float:
         metadata = node.component_data[self.component_type].metadata
-        return metadata.get("cost_stamp", self._cost_watermark) + metadata.get(
-            "cost_gain", 0.0
+        return (
+            metadata.get("cost_stamp", self._cost_watermark)
+            + metadata.get("cost_gain", 0.0)
+            + self._cost_pin_bonus(node)
         )
+
+    def _cost_pin_bonus(self, node: UnifiedTreeNode) -> float:
+        """S1: a pinned state's priority rises by a finite bonus, so it leaves
+        after every unpinned state (fail-safe, never a lock)."""
+        policy = self.tree_core.policy
+        return policy.rules.pin_cost_bonus if policy.state_pinned(node) else 0.0
 
     def _cost_refresh_gain(self, node: UnifiedTreeNode) -> float:
         """Recompute the prefill to rebuild ``node`` from the nearest shallower
@@ -755,7 +811,11 @@ class MambaComponent(TreeComponent):
             if current > priority:
                 heapq.heappush(heap, (current, node_id, node))
                 continue
-            self._cost_watermark = max(self._cost_watermark, current)
+            # The watermark follows the state's own priority, not the bonus.
+            bonus = self._cost_pin_bonus(node)
+            if bonus > 0.0:
+                self.tree_core.policy.counters["pin_forced_evictions"] += 1
+            self._cost_watermark = max(self._cost_watermark, current - bonus)
             return node
         return None
 
@@ -980,10 +1040,27 @@ class MambaComponent(TreeComponent):
         branching_seqlen = req.mamba_branching_seqlen
         if branching_seqlen is not None and checkpoint_len == branching_seqlen:
             return False
+        # S2 (cache policy): a structural boundary state is published too.
+        if get_cache_policy().is_boundary(req, checkpoint_len):
+            return False
         return not (
             get_disagg().disaggregation_mode == "prefill"
             and token_ids_len >= len(req.origin_input_ids)
         )
+
+    @staticmethod
+    def _checkpoint_found_no_slot(req: Req, cache_len: int) -> None:
+        """A running request's checkpoint at ``cache_len`` publishes nothing
+        (no free state slot, or no source slot for a host-only copy): an
+        S2/S4 position picked there (by `_defers_checkpoint`, a committed cut
+        or a tracked position) gives its S4 state back
+        (`CachePolicyRuntime.on_no_slot`). Only a position already picked: not
+        `is_boundary`, which would pick (and spend, then refund and count) a
+        static position here when `_defers_checkpoint` returned before
+        asking it (checkpoint level >= 3, a sliding-window tree, the
+        branching point). Slot allocation and the source slot are
+        rank-replicated, so every rank refunds the same."""
+        get_cache_policy().on_no_slot(req, cache_len)
 
     def prepare_for_caching_req(
         self,
@@ -1043,6 +1120,7 @@ class MambaComponent(TreeComponent):
                 else:
                     src_slot = req.kv.mamba_pool_idx
                 if int(src_slot.reshape(-1)[0].item()) < 0:
+                    self._checkpoint_found_no_slot(req, cache_len)
                     return 0
                 self._stash_host_checkpoint_source(insert_params, src_slot)
                 return cache_len
@@ -1051,6 +1129,7 @@ class MambaComponent(TreeComponent):
                 if self.cache.enable_mamba_extra_buffer:
                     new_slot = self._try_alloc_mamba_slot(req)
                     if new_slot is None:
+                        self._checkpoint_found_no_slot(req, cache_len)
                         return 0
                     storage, sub_pool = self._state()
                     src_active = storage.donate_tracking_slot(sub_pool, req, new_slot)
@@ -1063,6 +1142,7 @@ class MambaComponent(TreeComponent):
             elif self.cache.enable_mamba_extra_buffer:
                 new_slot = self._try_alloc_mamba_slot(req)
                 if new_slot is None:
+                    self._checkpoint_found_no_slot(req, cache_len)
                     return 0
                 storage, sub_pool = self._state()
                 mamba_value_donated = storage.donate_tracking_slot(
@@ -1071,6 +1151,7 @@ class MambaComponent(TreeComponent):
             else:
                 mamba_value_donated = self._try_alloc_mamba_slot(req)
                 if mamba_value_donated is None:
+                    self._checkpoint_found_no_slot(req, cache_len)
                     return 0
                 storage, sub_pool = self._state()
                 storage.copy_state(
@@ -1439,6 +1520,11 @@ class MambaComponent(TreeComponent):
         ct = self.component_type
         host_lru = self.tree_core.host_lru_lists[ct]
         enabled = self.tree_core.enable_session_radix_cache
+        if self.tree_core.policy.rules.state_pin and not enabled:
+            self._drive_host_eviction_with_pins(
+                num_tokens, tracker, device_frees, host_frees, cache_actions
+            )
+            return
         if enabled:
             host_lru.cursor_begin()
             x = host_lru.cursor_next(host_lock=True)
@@ -1483,6 +1569,96 @@ class MambaComponent(TreeComponent):
                 x = x_next
         if enabled:
             host_lru.cursor_end()
+
+    def _evict_host_state(
+        self,
+        x: UnifiedTreeNode,
+        tracker: dict[ComponentType, int],
+        device_frees: dict[ComponentType, list[torch.Tensor]],
+        host_frees: dict[ComponentType, list[torch.Tensor]],
+        cache_actions: list[CacheAction | ComponentAction],
+    ) -> None:
+        """One host-state eviction step of `drive_host_eviction` (no session
+        refs): a host leaf goes whole, an internal state is tombstoned."""
+        if x in self.tree_core.evictable_host_leaves:
+            self.tree_core._evict_host_leaf(
+                x, tracker, device_frees, host_frees, cache_actions=cache_actions
+            )
+            return
+        assert x.component_data[self.component_type].host_value is not None
+        self.tree_core._evict_component_and_detach_lru(
+            x,
+            self,
+            target=EvictLayer.HOST,
+            tracker=tracker,
+            device_frees=device_frees,
+            host_frees=host_frees,
+            cache_actions=cache_actions,
+        )
+        self.tree_core._cascade_evict(
+            x,
+            self,
+            tracker,
+            device_frees=device_frees,
+            host_frees=host_frees,
+            target=EvictLayer.HOST,
+            cache_actions=cache_actions,
+        )
+        self.tree_core._update_evictable_leaf_sets(x)
+
+    def _drive_host_eviction_with_pins(
+        self,
+        num_tokens: int,
+        tracker: dict[ComponentType, int],
+        device_frees: dict[ComponentType, list[torch.Tensor]],
+        host_frees: dict[ComponentType, list[torch.Tensor]],
+        cache_actions: list[CacheAction | ComponentAction],
+    ) -> None:
+        """`drive_host_eviction` with S1 on: pass 1 walks the host LRU past
+        pinned states; only if that frees too little, pass 2 takes pinned
+        states, lowest value first (see drive_host_eviction in mamba.rs)."""
+        ct = self.component_type
+        host_lru = self.tree_core.host_lru_lists[ct]
+        policy = self.tree_core.policy
+        skipped = False
+        pass2: Optional[int] = None
+        x = host_lru.get_lru_no_host_lock()
+        while tracker[ct] < num_tokens:
+            if pass2 is not None:
+                # A device tombstone puts a node into the host LRU without
+                # checking its host lock (an L3 write or a load-back may hold
+                # it), so pass 2 skips host-locked states as pass 1 does.
+                x, pass2 = policy.next_pinned(
+                    self.tree_core._node_arena,
+                    pass2,
+                    lambda n: (
+                        host_lru.in_list(n)
+                        and n.component_data[ct].host_value is not None
+                        and n.component_data[ct].host_lock_ref == 0
+                    ),
+                )
+                if x is None:
+                    break
+                policy.counters["pin_forced_evictions"] += 1
+                self._evict_host_state(
+                    x, tracker, device_frees, host_frees, cache_actions
+                )
+                continue
+            if x is None:
+                if skipped:
+                    pass2 = len(policy.pinned)
+                    continue
+                break
+            if not host_lru.in_list(x):
+                break
+            x_next = host_lru.get_prev_no_host_lock(x)
+            if not policy.state_pinned(x):
+                self._evict_host_state(
+                    x, tracker, device_frees, host_frees, cache_actions
+                )
+            else:
+                skipped = True
+            x = x_next
 
     def free_host_values(self, host_values: list[torch.Tensor]) -> None:
         if self._mamba_pool_host is None:

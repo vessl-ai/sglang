@@ -81,6 +81,7 @@ from sglang.srt.mem_cache.allocation_sizing import decode_alloc_targets
 from sglang.srt.mem_cache.allocator import BaseTokenToKVPoolAllocator
 from sglang.srt.mem_cache.base_prefix_cache import BasePrefixCache
 from sglang.srt.mem_cache.cache_observer import get_cache_observer
+from sglang.srt.mem_cache.cache_policy import get_cache_policy
 from sglang.srt.mem_cache.capacity import capacity_decision
 from sglang.srt.mem_cache.common import evict_from_tree_cache
 from sglang.srt.mem_cache.kv.advance import TrackingAdvance
@@ -1195,11 +1196,28 @@ class ScheduleBatch(ScheduleBatchDisaggregationDecodeMixin):
                 cache_chunk_size,
             )
             if branch is not None:
+                get_cache_observer().on_branch_track(req, branch)
                 # We want to track mamba_track_seqlen_aligned, and it's not the last position,
                 # so we need to add 1 to the seqlen to retrieve the correct mamba state from h.
                 # See _force_track_h() for more details.
                 mamba_track_seqlen = _force_track_h(branch)
                 mamba_track_seqlen_aligned = branch
+            elif (
+                seq_end < len(req.origin_input_ids)
+                and (
+                    boundary := get_cache_policy().boundary_in_extend(
+                        req, req.prefix_len, mamba_track_seqlen, cache_chunk_size
+                    )
+                )
+                is not None
+            ):
+                # S2/S4 (cache policy): a non-final extend tracks a boundary or mid
+                # position inside it the same way as a branch point; its state
+                # is published (`MambaComponent._defers_checkpoint`). A final
+                # extend keeps its prompt-end state (a position there is taken
+                # by cutting the extend in the adder instead).
+                mamba_track_seqlen = _force_track_h(boundary)
+                mamba_track_seqlen_aligned = boundary
             kv_storage_of(
                 self.req_to_token_pool, self.token_to_kv_pool_allocator
             ).advance(
