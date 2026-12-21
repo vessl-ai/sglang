@@ -179,16 +179,23 @@ def load_jit(
         module_name=spec.module_name, build_key=build_key, arch=spec.compile_arch
     )
 
-    prebuilt = _find_prebuilt(spec=spec, scope=scope)
-    if prebuilt is not None:
+    # Node-local cache mounts can hide files baked into the home directory.
+    # Only the writable cache participates in locking, cleanup and publication.
+    bundled = cache.PREBUILT_ROOT / scope.relative_to(cache.cache_root())
+    for directory in (bundled, scope):
+        prebuilt = _find_prebuilt(
+            spec=spec, scope=directory, read_only=directory == bundled
+        )
+        if prebuilt is None:
+            continue
         try:
             return _load(prebuilt)
         except Exception as e:
             # Also the benign case where a concurrent GC unlinked the leaf
             # between the lookup and the load.
             logger.warning(
-                "Cached JIT module %s failed to load; rebuilding. Got error: %s",
-                spec.module_name,
+                "Cached JIT module %s failed to load: %s",
+                prebuilt,
                 e,
             )
 
@@ -248,7 +255,9 @@ def load_jit(
             shutil.rmtree(staging, ignore_errors=True)
 
 
-def _find_prebuilt(*, spec: BuildSpec, scope: pathlib.Path) -> pathlib.Path | None:
+def _find_prebuilt(
+    *, spec: BuildSpec, scope: pathlib.Path, read_only: bool = False
+) -> pathlib.Path | None:
     """The cached build to reuse, or None when there is nothing to reuse.
 
     Returns None unconditionally under `SGLANG_JIT_FORCE_RECOMPILE`, which is
@@ -257,7 +266,9 @@ def _find_prebuilt(*, spec: BuildSpec, scope: pathlib.Path) -> pathlib.Path | No
     """
     if envs.SGLANG_JIT_FORCE_RECOMPILE.get():
         return None
-    return cache.find_prebuilt(scope=scope, module_name=spec.module_name)
+    return cache.find_prebuilt(
+        scope=scope, module_name=spec.module_name, read_only=read_only
+    )
 
 
 @contextlib.contextmanager
