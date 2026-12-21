@@ -651,12 +651,18 @@ RUN if [ "$BRANCH_TYPE" = "local" ]; then \
     fi \
     && rm -rf /tmp/local_src
 
+# A shallow fork checkout may lack upstream release tags. Let the builder
+# pass the version it resolved from the full history to setuptools-scm.
+ARG SETUPTOOLS_SCM_PRETEND_VERSION_FOR_SGLANG
+
 # Editable install (fast - dependencies already installed via constraints)
 # Clean up __pycache__/tests/pyc in same RUN to avoid writing ~28k files to layer
 # The Cargo cache mounts keep the crates fetched for the Rust extensions out of the image.
 RUN --mount=type=cache,target=/root/.cache/uv \
     --mount=type=cache,target=/root/.cargo/registry \
     --mount=type=cache,target=/root/.cargo/git \
+    --mount=type=cache,target=/sgl-workspace/sglang/rust/target \
+    --mount=type=cache,target=/sgl-workspace/sglang/rust/sglang-radix-tree/target \
     cd /sgl-workspace/sglang \
     && uv pip install --no-deps -e "python[${BUILD_TYPE}]" \
     && kernels lock python \
@@ -722,6 +728,15 @@ COPY docker/check_base_deps.py /usr/local/bin/sglang-check-base-deps
 RUN python3 /usr/local/bin/sglang-check-base-deps \
     --pyproject /sgl-workspace/sglang/python/pyproject.toml \
     --extras "${BUILD_TYPE}"
+
+# Flax 0.10.0 ships an uncompiled Rust example alongside the Python package.
+RUN site=$(python3 -c 'import sysconfig; print(sysconfig.get_path("purelib"))') \
+    && if [ -d "$site/flax-0.10.0.dist-info" ] && [ -f "$site/flaxlib/src/lib.rs" ]; then \
+        rm -r "$site/flaxlib"; \
+    fi
+
+# Omit the vulnerable EFA counter sampler bundled with both Nsight tools.
+RUN find /opt/nvidia -type f -path '/opt/nvidia/nsight-*/plugins/efa_metrics/nic_sampler' -print -delete
 
 # Set workspace directory
 WORKDIR /sgl-workspace/sglang
