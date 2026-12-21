@@ -651,12 +651,18 @@ RUN if [ "$BRANCH_TYPE" = "local" ]; then \
     fi \
     && rm -rf /tmp/local_src
 
+# A shallow fork checkout may lack upstream release tags. Let the builder
+# pass the version it resolved from the full history to setuptools-scm.
+ARG SETUPTOOLS_SCM_PRETEND_VERSION_FOR_SGLANG
+
 # Editable install (fast - dependencies already installed via constraints)
 # Clean up __pycache__/tests/pyc in same RUN to avoid writing ~28k files to layer
 # The Cargo cache mounts keep the crates fetched for the Rust extensions out of the image.
 RUN --mount=type=cache,target=/root/.cache/uv \
     --mount=type=cache,target=/root/.cargo/registry \
     --mount=type=cache,target=/root/.cargo/git \
+    --mount=type=cache,target=/sgl-workspace/sglang/rust/target \
+    --mount=type=cache,target=/sgl-workspace/sglang/rust/sglang-radix-tree/target \
     cd /sgl-workspace/sglang \
     && uv pip install --no-deps -e "python[${BUILD_TYPE}]" \
     && kernels lock python \
