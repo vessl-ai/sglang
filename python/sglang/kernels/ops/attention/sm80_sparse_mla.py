@@ -99,7 +99,9 @@ def _sparse_mla_sm80_kernel(
         b = tl.load(cache_u8_ptr + a, mask=m2, other=0).to(tl.int32)
         bits = ((b & 0x7F) << 20) | ((b & 0x80) << 24)
         v = bits.to(tl.float32, bitcast=True) * 1.329227995784916e36  # * 2^120
-        sa = (pg * page_bytes + scale_off + off * 8)[:, None] + group[None, :].to(tl.int64)
+        sa = (pg * page_bytes + scale_off + off * 8)[:, None] + group[None, :].to(
+            tl.int64
+        )
         s = tl.load(cache_u8_ptr + sa, mask=m2, other=127).to(tl.int32)
         sf = (s << 23).to(tl.float32, bitcast=True)
         k_nope = (v * sf).to(tl.bfloat16)
@@ -124,7 +126,8 @@ def _sparse_mla_sm80_kernel(
 
     lse = tl.where(
         l_i > 0.0,
-        tl.where(m_i == -float("inf"), 0.0, m_i) + tl.log(tl.where(l_i > 0.0, l_i, 1.0)),
+        tl.where(m_i == -float("inf"), 0.0, m_i)
+        + tl.log(tl.where(l_i > 0.0, l_i, 1.0)),
         -float("inf"),
     )
     inv = 1.0 / tl.where(l_i > 0.0, l_i, 1.0)
@@ -133,7 +136,11 @@ def _sparse_mla_sm80_kernel(
 
     if KV_SPLITS == 1:
         ob = O_ptr + (n64 * H + h[:, None].to(tl.int64)) * 512
-        tl.store(ob + dn[None, :], acc_n.to(tl.bfloat16), mask=hmask[:, None] & nmask[None, :])
+        tl.store(
+            ob + dn[None, :],
+            acc_n.to(tl.bfloat16),
+            mask=hmask[:, None] & nmask[None, :],
+        )
         tl.store(ob + 448 + dr[None, :], acc_r.to(tl.bfloat16), mask=hmask[:, None])
         tl.store(LSE_ptr + n64 * H + h, lse, mask=hmask)
     else:
@@ -145,9 +152,7 @@ def _sparse_mla_sm80_kernel(
 
 
 @triton.jit
-def _combine_kernel(
-    Op_ptr, Lp_ptr, O_ptr, LSE_ptr, N, H, KV_SPLITS: tl.constexpr
-):
+def _combine_kernel(Op_ptr, Lp_ptr, O_ptr, LSE_ptr, N, H, KV_SPLITS: tl.constexpr):
     n = tl.program_id(0).to(tl.int64)
     h = tl.program_id(1).to(tl.int64)
     d = tl.arange(0, 512)
@@ -157,14 +162,20 @@ def _combine_kernel(
     mx_safe = tl.where(mx == -float("inf"), 0.0, mx)
     w = tl.exp(lses - mx_safe)  # -inf -> 0
     tot = tl.sum(w, axis=0)
-    o = tl.load(Op_ptr + ((sidx[:, None] * N + n) * H + h) * 512 + d[None, :])  # [S,512]
+    o = tl.load(
+        Op_ptr + ((sidx[:, None] * N + n) * H + h) * 512 + d[None, :]
+    )  # [S,512]
     o = tl.sum(o * w[:, None], axis=0) / tl.where(tot > 0.0, tot, 1.0)
     tl.store(O_ptr + (n * H + h) * 512 + d, o.to(tl.bfloat16))
-    lse = tl.where(tot > 0.0, mx_safe + tl.log(tl.where(tot > 0.0, tot, 1.0)), -float("inf"))
+    lse = tl.where(
+        tot > 0.0, mx_safe + tl.log(tl.where(tot > 0.0, tot, 1.0)), -float("inf")
+    )
     tl.store(LSE_ptr + n * H + h, lse)
 
 
-def _pick_splits(n_tokens: int, hblocks: int, topk: int, block_t: int, num_sm: int = 108) -> int:
+def _pick_splits(
+    n_tokens: int, hblocks: int, topk: int, block_t: int, num_sm: int = 108
+) -> int:
     tiles = max(1, triton.cdiv(topk, block_t))
     want = max(1, (2 * num_sm) // max(1, n_tokens * hblocks))
     s = 1
@@ -210,11 +221,28 @@ def run_sparse_mla_sm80(
         l_buf = torch.empty(S, N, H, dtype=torch.float32, device=q.device)
     len_t = topk_length if topk_length is not None else flat_idx
     _sparse_mla_sm80_kernel[(N, hblocks, S)](
-        q3, raw, raw_bf16, flat_idx, len_t, o_buf, l_buf,
-        softmax_scale, page_size, int(page_bytes), int(page_size * _TOKEN_BYTES),
-        N, H, topk, q3.stride(0), q3.stride(1),
-        HAS_LEN=topk_length is not None, KV_SPLITS=S, BLOCK_H=BH, BLOCK_T=block_t,
-        num_warps=num_warps, num_stages=num_stages,
+        q3,
+        raw,
+        raw_bf16,
+        flat_idx,
+        len_t,
+        o_buf,
+        l_buf,
+        softmax_scale,
+        page_size,
+        int(page_bytes),
+        int(page_size * _TOKEN_BYTES),
+        N,
+        H,
+        topk,
+        q3.stride(0),
+        q3.stride(1),
+        HAS_LEN=topk_length is not None,
+        KV_SPLITS=S,
+        BLOCK_H=BH,
+        BLOCK_T=block_t,
+        num_warps=num_warps,
+        num_stages=num_stages,
     )
     if S > 1:
         _combine_kernel[(N, H)](o_buf, l_buf, out, lse, N, H, KV_SPLITS=S, num_warps=4)

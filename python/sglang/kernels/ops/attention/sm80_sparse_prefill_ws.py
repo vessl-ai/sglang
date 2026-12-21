@@ -56,14 +56,24 @@ def _dequant_v4_sm80_kernel(
     orow = rows.to(tl.int64) * out_stride
     c = tl.arange(0, 64)
     for g in tl.static_range(7):
-        b = tl.load(u8_ptr + data[:, None] + g * 64 + c[None, :], mask=m[:, None], other=0).to(tl.int32)
+        b = tl.load(
+            u8_ptr + data[:, None] + g * 64 + c[None, :], mask=m[:, None], other=0
+        ).to(tl.int32)
         # e4m3 -> fp32 비트 재배치(지수 e 를 fp32 지수 자리에) 후 2^120 곱: 정규/비정규 모두 정확
         bits = ((b & 0x7F) << 20) | ((b & 0x80) << 24)
         v = bits.to(tl.float32, bitcast=True) * 1.329227995784916e36
         s = tl.load(u8_ptr + sbase + g, mask=m, other=127).to(tl.int32)
-        sc = (s << 23).to(tl.float32, bitcast=True)  # 2^(s-127) 정확(ex2.approx 의 LSB 불확실성 회피; v1.1/v1.2 와 동일, s=0 은 0 으로 처리)
-        tl.store(out_ptr + orow[:, None] + g * 64 + c[None, :], (v * sc[:, None]).to(tl.bfloat16), mask=m[:, None])
-    rope = tl.load(bf16_ptr + ((data + 448) // 2)[:, None] + c[None, :], mask=m[:, None], other=0.0)
+        sc = (s << 23).to(
+            tl.float32, bitcast=True
+        )  # 2^(s-127) 정확(ex2.approx 의 LSB 불확실성 회피; v1.1/v1.2 와 동일, s=0 은 0 으로 처리)
+        tl.store(
+            out_ptr + orow[:, None] + g * 64 + c[None, :],
+            (v * sc[:, None]).to(tl.bfloat16),
+            mask=m[:, None],
+        )
+    rope = tl.load(
+        bf16_ptr + ((data + 448) // 2)[:, None] + c[None, :], mask=m[:, None], other=0.0
+    )
     tl.store(out_ptr + orow[:, None] + 448 + c[None, :], rope, mask=m[:, None])
 
 
@@ -82,7 +92,9 @@ def dequantize_k_cache_paged_sm80(
         rows = quant_k_cache.view(torch.uint8).view(torch.bfloat16).reshape(-1, D)
         n = token_ids.shape[0]
         if out is None:
-            out = torch.empty((n, 1, D), dtype=torch.bfloat16, device=quant_k_cache.device)
+            out = torch.empty(
+                (n, 1, D), dtype=torch.bfloat16, device=quant_k_cache.device
+            )
         else:
             assert out.shape == (n, 1, D) and out.dtype == torch.bfloat16
         if n:
@@ -126,7 +138,9 @@ def _softmax_epilogue(acc, m_i, l_i, sink2, HAS_SINK: tl.constexpr):
     if HAS_SINK:
         l_tot = l_i + tl.exp2(sink2 - m_safe)
     l_safe = tl.where(l_tot > 0.0, l_tot, 1.0)
-    lse = tl.where(l_tot > 0.0, (m_safe + tl.log2(l_safe)) * 0.6931471805599453, -float("inf"))
+    lse = tl.where(
+        l_tot > 0.0, (m_safe + tl.log2(l_safe)) * 0.6931471805599453, -float("inf")
+    )
     return acc / l_safe[:, None], lse
 
 
@@ -152,7 +166,11 @@ def _prefill_kernel(
     h = tl.arange(0, BLOCK_H)
     hmask = h < H
     d = tl.arange(0, 512)
-    q = tl.load(q_ptr + t * stride_qt + h[:, None] * stride_qh + d[None, :], mask=hmask[:, None], other=0.0)
+    q = tl.load(
+        q_ptr + t * stride_qt + h[:, None] * stride_qh + d[None, :],
+        mask=hmask[:, None],
+        other=0.0,
+    )
 
     m_i = tl.full([BLOCK_H], -float("inf"), tl.float32)
     l_i = tl.zeros([BLOCK_H], tl.float32)
@@ -164,7 +182,9 @@ def _prefill_kernel(
         idx = tl.load(idx_ptr + t * topk + k0 + n, mask=(k0 + n) < k_len, other=-1)
         valid = idx >= 0
         row = tl.where(valid, idx, 0).to(tl.int64)
-        kv = tl.load(kv_ptr + row[:, None] * 512 + d[None, :], mask=valid[:, None], other=0.0)
+        kv = tl.load(
+            kv_ptr + row[:, None] * 512 + d[None, :], mask=valid[:, None], other=0.0
+        )
         qk = tl.dot(q, tl.trans(kv)) * scale2
         qk = tl.where(valid[None, :], qk, -float("inf"))
         m_new = tl.maximum(m_i, tl.max(qk, axis=1))
@@ -179,7 +199,11 @@ def _prefill_kernel(
     if HAS_SINK:
         sink2 = tl.load(sink_ptr + h, mask=hmask, other=0.0) * 1.4426950408889634
     acc, lse = _softmax_epilogue(acc, m_i, l_i, sink2, HAS_SINK)
-    tl.store(o_ptr + (t * H + h[:, None]) * 512 + d[None, :], acc.to(o_ptr.dtype.element_ty), mask=hmask[:, None])
+    tl.store(
+        o_ptr + (t * H + h[:, None]) * 512 + d[None, :],
+        acc.to(o_ptr.dtype.element_ty),
+        mask=hmask[:, None],
+    )
     tl.store(lse_ptr + t * H + h, lse, mask=hmask)
 
 
@@ -188,7 +212,13 @@ def _prefill_kernel(
 # ---------------------------------------------------------------------------
 @triton.jit
 def _union_dedup_kernel(
-    sorted_ptr, uidx_ptr, ubits_ptr, ulen_ptr, K: tl.constexpr, G: tl.constexpr, LOG_K: tl.constexpr
+    sorted_ptr,
+    uidx_ptr,
+    ubits_ptr,
+    ulen_ptr,
+    K: tl.constexpr,
+    G: tl.constexpr,
+    LOG_K: tl.constexpr,
 ):
     # upstream 과 동일: 그룹당 1 program, 각 토큰 행은 오름차순 정렬(-1 패드가 앞). token i 는 이전 토큰이 고르지 않은 행만
     # 내보내고, ownership 비트는 그 행을 고른 모든 토큰을 OR.
@@ -248,7 +278,12 @@ def _prefill_union_kernel(
     tok = r // H
     hh = r % H
     d = tl.arange(0, 512)
-    q = tl.load(q_ptr + (g * G + tok[:, None]) * stride_qt + hh[:, None] * stride_qh + d[None, :])
+    q = tl.load(
+        q_ptr
+        + (g * G + tok[:, None]) * stride_qt
+        + hh[:, None] * stride_qh
+        + d[None, :]
+    )
 
     m_i = tl.full([GH], -float("inf"), tl.float32)
     l_i = tl.zeros([GH], tl.float32)
@@ -263,7 +298,9 @@ def _prefill_union_kernel(
         bits = tl.load(ubits_ptr + ub + k0 + n, mask=inb, other=0)
         valid = uidx >= 0
         row = tl.where(valid, uidx, 0).to(tl.int64)
-        kv = tl.load(kv_ptr + row[:, None] * 512 + d[None, :], mask=valid[:, None], other=0.0)
+        kv = tl.load(
+            kv_ptr + row[:, None] * 512 + d[None, :], mask=valid[:, None], other=0.0
+        )
         qk = tl.dot(q, tl.trans(kv)) * scale2
         sel = ((bits[None, :] >> tok[:, None]) & 1) != 0
         qk = tl.where(sel & valid[None, :], qk, -float("inf"))
@@ -279,7 +316,10 @@ def _prefill_union_kernel(
     if HAS_SINK:
         sink2 = tl.load(sink_ptr + hh) * 1.4426950408889634
     acc, lse = _softmax_epilogue(acc, m_i, l_i, sink2, HAS_SINK)
-    tl.store(o_ptr + ((g * G + tok[:, None]) * H + hh[:, None]) * 512 + d[None, :], acc.to(o_ptr.dtype.element_ty))
+    tl.store(
+        o_ptr + ((g * G + tok[:, None]) * H + hh[:, None]) * 512 + d[None, :],
+        acc.to(o_ptr.dtype.element_ty),
+    )
     tl.store(lse_ptr + (g * G + tok) * H + hh, lse)
 
 
@@ -297,7 +337,14 @@ def _union_prep(idx: torch.Tensor, lens: torch.Tensor, G: int):
     ubits = torch.empty_like(uidx)
     ulen = torch.empty(NG, dtype=torch.int32, device=idx.device)
     _union_dedup_kernel[(NG,)](
-        srt, uidx, ubits, ulen, K=K, G=G, LOG_K=K.bit_length(), num_warps=16 if G == 4 else 8
+        srt,
+        uidx,
+        ubits,
+        ulen,
+        K=K,
+        G=G,
+        LOG_K=K.bit_length(),
+        num_warps=16 if G == 4 else 8,
     )
     return uidx, ubits, ulen
 
@@ -311,7 +358,11 @@ _FIT = {}
 
 
 def _launch(fn, grid, key, cfg, **kw):
-    cands = [cfg] if cfg is not None else ([_FIT[key]] if key in _FIT else list(_TILE_CANDIDATES))
+    cands = (
+        [cfg]
+        if cfg is not None
+        else ([_FIT[key]] if key in _FIT else list(_TILE_CANDIDATES))
+    )
     last = None
     for bn, w, s in cands:
         try:
@@ -348,7 +399,11 @@ def sparse_mla_prefill_sm80(
     lse = torch.empty(T, H, dtype=torch.float32, device=q.device)
     if T == 0:
         return out, lse
-    lens = topk_length if topk_length is not None else torch.full((T,), K, dtype=torch.int32, device=q.device)
+    lens = (
+        topk_length
+        if topk_length is not None
+        else torch.full((T,), K, dtype=torch.int32, device=q.device)
+    )
     has_sink = attn_sink is not None
     sink = attn_sink.to(torch.float32).contiguous() if has_sink else lens  # dummy ptr
     scale2 = float(sm_scale) * _LOG2E
@@ -361,17 +416,46 @@ def sparse_mla_prefill_sm80(
         NG = T_main // union_g
         uidx, ubits, ulen = _union_prep(idx[:T_main], lens, union_g)
         _launch(
-            _prefill_union_kernel, (NG,), ("u", H, union_g), tile,
-            q_ptr=q, kv_ptr=kv2, uidx_ptr=uidx, ubits_ptr=ubits, ulen_ptr=ulen, sink_ptr=sink,
-            o_ptr=out, lse_ptr=lse, scale2=scale2, U_STRIDE=uidx.stride(0),
-            stride_qt=q.stride(0), stride_qh=q.stride(1), H=H, G=union_g, HAS_SINK=has_sink,
+            _prefill_union_kernel,
+            (NG,),
+            ("u", H, union_g),
+            tile,
+            q_ptr=q,
+            kv_ptr=kv2,
+            uidx_ptr=uidx,
+            ubits_ptr=ubits,
+            ulen_ptr=ulen,
+            sink_ptr=sink,
+            o_ptr=out,
+            lse_ptr=lse,
+            scale2=scale2,
+            U_STRIDE=uidx.stride(0),
+            stride_qt=q.stride(0),
+            stride_qh=q.stride(1),
+            H=H,
+            G=union_g,
+            HAS_SINK=has_sink,
         )
     if T_main < T:
         r = T - T_main
         _launch(
-            _prefill_kernel, (r,), ("p", H), tile,
-            q_ptr=q[T_main:], kv_ptr=kv2, idx_ptr=idx[T_main:], len_ptr=lens[T_main:], sink_ptr=sink,
-            o_ptr=out[T_main:], lse_ptr=lse[T_main:], scale2=scale2, topk=K,
-            stride_qt=q.stride(0), stride_qh=q.stride(1), H=H, BLOCK_H=BH, HAS_SINK=has_sink,
+            _prefill_kernel,
+            (r,),
+            ("p", H),
+            tile,
+            q_ptr=q[T_main:],
+            kv_ptr=kv2,
+            idx_ptr=idx[T_main:],
+            len_ptr=lens[T_main:],
+            sink_ptr=sink,
+            o_ptr=out[T_main:],
+            lse_ptr=lse[T_main:],
+            scale2=scale2,
+            topk=K,
+            stride_qt=q.stride(0),
+            stride_qh=q.stride(1),
+            H=H,
+            BLOCK_H=BH,
+            HAS_SINK=has_sink,
         )
     return out, lse

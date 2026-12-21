@@ -56,11 +56,6 @@ from sglang.kernels.ops.speculative.dspark.dspark_attn_metadata import (
     ComputeDsparkWindowGather,
     swa_ring_rows,
 )
-from sglang.srt.layers.attention.dsv4.sm80_compat import (
-    is_sm80_dsv4,
-    sm80_sparse_prefill_union_g,
-    sm80_sparse_prefill_ws,
-)
 from sglang.srt.environ import envs
 from sglang.srt.layers.attention.base_attn_backend import (
     AttentionBackend,
@@ -87,6 +82,11 @@ from sglang.srt.layers.attention.dsv4.metadata import (
     maybe_copy_inplace,
 )
 from sglang.srt.layers.attention.dsv4.online_c128_mtp import OnlineC128MTPController
+from sglang.srt.layers.attention.dsv4.sm80_compat import (
+    is_sm80_dsv4,
+    sm80_sparse_prefill_union_g,
+    sm80_sparse_prefill_ws,
+)
 from sglang.srt.layers.attention.dsv4.sparse_prefill_utils import (
     SparsePrefillChunkCache,
     SparsePrefillKVBuffer,

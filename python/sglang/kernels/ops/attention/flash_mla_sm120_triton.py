@@ -19,11 +19,15 @@ Target: RTX PRO 6000 (SM120, 188 SMs, 99KB SMEM, ~1.5 TB/s GDDR7, 96MB L2)
 """
 
 import logging
+import os
 from typing import Optional, Tuple
 
 import torch
 import triton
 import triton.language as tl
+
+from sglang.kernels.arch import current_arch
+from sglang.kernels.ops.quantization.fp8_e4m3_sw import e4m3fn_to_f32
 
 logger = logging.getLogger(__name__)
 
@@ -35,6 +39,14 @@ _ROPE_DIM = 64
 _D = _NOPE_DIM + _ROPE_DIM  # 512
 _TOKEN_DATA_STRIDE = 576  # bytes per token in data section
 _SCALE_STRIDE = 8  # bytes per token in scale section
+
+
+def _sm80_flag(name: str) -> bool:
+    return os.environ.get(name, os.environ.get("SGLANG_SM80_SPARSE_MLA", "0")) == "1"
+
+
+_SM80_PREFILL = _sm80_flag("SGLANG_SM80_SPARSE_MLA_PREFILL")
+_SM80_DECODE = _sm80_flag("SGLANG_SM80_SPARSE_MLA_DECODE")
 
 
 @triton.autotune(
@@ -50,7 +62,7 @@ def _tiled_sparse_decode_kernel(
     # Q: [B, H, D] bf16
     Q_ptr,
     # Paged KV cache — three typed views of same underlying memory
-    cache_fp8_ptr,  # float8_e4m3fn flat (1 byte/elem) — for nope
+    cache_fp8_ptr,  # float8_e4m3fn, or uint8 on Ampere
     cache_uint8_ptr,  # uint8 flat (1 byte/elem) — for scales
     cache_bf16_ptr,  # bfloat16 flat (2 bytes/elem) — for rope
     # Indices: [B, topk] int32
@@ -139,20 +151,13 @@ def _tiled_sparse_decode_kernel(
         # ---- Vectorized NOPE FP8 gather: [BLOCK_T, NOPE_PAD] ----
         nope_addrs = token_data_bases[:, None] + nope_offs[None, :].to(tl.int64)
         nope_2d_mask = idx_valid[:, None] & nope_mask[None, :]
-        # SM80: Triton 은 fp8e4nv 를 거부 → uint8 로 읽어 e4m3fn 수동 디코드.
-        _b = tl.load(
-            cache_uint8_ptr + nope_addrs,
+        kv_nope_fp8 = tl.load(
+            cache_fp8_ptr + nope_addrs,
             mask=nope_2d_mask,
-            other=0,
-        ).to(tl.int32)
-        _e = (_b >> 3) & 15
-        _m = (_b & 7).to(tl.float32)
-        _v = tl.where(
-            _e == 0,
-            _m * (1.0 / 512.0),
-            (1.0 + _m / 8.0) * tl.math.exp2(_e.to(tl.float32) - 7.0),
+            other=0.0,
         )
-        kv_nope_fp8 = tl.where(((_b >> 7) & 1) == 1, -_v, _v)
+        if kv_nope_fp8.dtype == tl.uint8:
+            kv_nope_fp8 = e4m3fn_to_f32(kv_nope_fp8)
 
         # ---- Vectorized scale gather + dequant: [BLOCK_T, NOPE_PAD] ----
         scale_bases = page_ids * page_bytes + scale_section_off + page_offs_t * 8
@@ -163,7 +168,7 @@ def _tiled_sparse_decode_kernel(
             other=127,
         )
         scale_f32 = tl.math.exp2(scale_raw.to(tl.float32) - 127.0)
-        kv_nope = tl.where(nope_2d_mask, kv_nope_fp8 * scale_f32, 0.0)
+        kv_nope = tl.where(nope_2d_mask, kv_nope_fp8.to(tl.float32) * scale_f32, 0.0)
 
         # ---- Vectorized ROPE BF16 gather: [BLOCK_T, ROPE_DIM] ----
         rope_byte_bases = token_data_bases + 448
@@ -223,6 +228,13 @@ def _run_triton_sparse_decode(
 ) -> Tuple[torch.Tensor, torch.Tensor]:
     """Run the tiled Triton sparse decode kernel on one paged KV cache."""
     B, _, H, D = q.shape
+    cuda = current_arch().cuda
+    is_ampere = cuda is not None and 80 <= cuda.sm_version < 89
+    if is_ampere and (_SM80_PREFILL if B > 64 else _SM80_DECODE):
+        from sglang.kernels.ops.attention.sm80_sparse_mla import run_sparse_mla_sm80
+
+        return run_sparse_mla_sm80(q, k_cache, indices, topk_length, softmax_scale)
+
     num_pages = k_cache.shape[0]
     page_size = k_cache.shape[1]
     page_bytes = k_cache.stride(0)  # elements = bytes for float8
@@ -238,7 +250,8 @@ def _run_triton_sparse_decode(
     total_elems = num_pages * page_bytes
     raw_flat = k_cache.as_strided((total_elems,), (1,))
     raw_uint8 = raw_flat.view(torch.uint8)
-    raw_fp8 = raw_uint8.view(torch.float8_e4m3fn)
+    # Triton rejects even an unused fp8e4nv pointer on Ampere.
+    raw_fp8 = raw_uint8 if is_ampere else raw_uint8.view(torch.float8_e4m3fn)
     raw_bf16 = raw_uint8.view(torch.bfloat16)
 
     # Squeeze Q: [B, H, D]
@@ -255,7 +268,7 @@ def _run_triton_sparse_decode(
     grid = (B, H)
     _tiled_sparse_decode_kernel[grid](
         q3,
-        raw_uint8,  # SM80: fp8e4nv 포인터 금지 → uint8 별칭
+        raw_fp8,
         raw_uint8,
         raw_bf16,
         flat_indices,
@@ -286,32 +299,6 @@ def _run_triton_sparse_decode(
 
     # Return [B, 1, H, D] and [B, 1, H]
     return out.unsqueeze(1), lse.unsqueeze(1)
-
-
-# SM80 tensor-core path (env-gated, default off): head-tile tl.dot + kv-split, see sm80_sparse_mla.py
-# SGLANG_SM80_SPARSE_MLA=1 enables both paths; _PREFILL / _DECODE override per path (prefill = tokens > 64).
-import os as _os
-
-
-def _sm80_flag(name: str) -> bool:
-    return _os.environ.get(name, _os.environ.get("SGLANG_SM80_SPARSE_MLA", "0")) == "1"
-
-
-_SM80_PREFILL = _sm80_flag("SGLANG_SM80_SPARSE_MLA_PREFILL")
-_SM80_DECODE = _sm80_flag("SGLANG_SM80_SPARSE_MLA_DECODE")
-
-if _SM80_PREFILL or _SM80_DECODE:
-    from sglang.kernels.ops.attention.sm80_sparse_mla import run_sparse_mla_sm80
-
-    _run_triton_sparse_decode_orig = _run_triton_sparse_decode
-
-    def _run_triton_sparse_decode(q, k_cache, indices, topk_length, softmax_scale):  # noqa: F811
-        if q.shape[0] > 64:  # SM120_DECODE_MAX_TOKENS
-            use = _SM80_PREFILL
-        else:
-            use = _SM80_DECODE
-        fn = run_sparse_mla_sm80 if use else _run_triton_sparse_decode_orig
-        return fn(q, k_cache, indices, topk_length, softmax_scale)
 
 
 def _merge_partial_attn(

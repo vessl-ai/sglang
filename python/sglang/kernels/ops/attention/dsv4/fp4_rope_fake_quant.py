@@ -8,9 +8,13 @@ import torch
 import triton
 import triton.language as tl
 from triton.language.extra import libdevice
-from sglang.kernels.ops.quantization.fp8_e4m3_sw import SW_FP8, e4m3fn_to_f32, f32_to_e4m3fn
 
 from sglang.kernels.ops.quantization.fp4_fake_quant import FP4_AMAX_FLOOR
+from sglang.kernels.ops.quantization.fp8_e4m3_sw import (
+    SW_FP8,
+    e4m3fn_to_f32,
+    f32_to_e4m3fn,
+)
 
 
 @triton.jit

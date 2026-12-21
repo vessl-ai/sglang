@@ -15,11 +15,11 @@ from typing import Optional
 import torch
 import triton
 import triton.language as tl
-from sglang.kernels.ops.quantization.fp8_e4m3_sw import SW_FP8, f32_to_e4m3fn
 
 from sglang.kernels.ops.attention.dsv4.unified_kv_kernels.layout import (
     check_two_pool_pair,
 )
+from sglang.kernels.ops.quantization.fp8_e4m3_sw import SW_FP8, f32_to_e4m3fn
 from sglang.kernels.ops.quantization.fp8_kernel import is_fp8_fnuz
 from sglang.srt.utils import is_gfx95_supported
 

@@ -49,7 +49,6 @@ from sglang.kernels.ops.quantization.fp8_group_major_quant_ue8m0 import (
 from sglang.kernels.ops.quantization.fp8_kernel import (
     sglang_per_token_group_quant_fp8,
 )
-from sglang.srt.layers.attention.dsv4.sm80_compat import is_sm80_dsv4
 from sglang.srt.compilation.compilation_config import register_split_op
 from sglang.srt.configs.deepseek_v4 import DeepSeekV4Config
 from sglang.srt.distributed.device_communicators.pynccl_allocator import (
@@ -77,6 +76,7 @@ from sglang.srt.layers.attention.dsv4.dsv41_sparse import (
     DeepseekV41Indexer,
 )
 from sglang.srt.layers.attention.dsv4.indexer import C4Indexer
+from sglang.srt.layers.attention.dsv4.sm80_compat import is_sm80_dsv4
 from sglang.srt.layers.attention.graph_utils import (
     pad_with_zero_rows,
     real_rows_scope,
@@ -995,7 +995,8 @@ def _sm80_decode_real_heads() -> bool:
     import os as _os_r3
 
     return (
-        _os_r3.environ.get("SGLANG_SM80_DECODE_REAL_HEADS", "0").lower() in ("1", "true")
+        _os_r3.environ.get("SGLANG_SM80_DECODE_REAL_HEADS", "0").lower()
+        in ("1", "true")
         and envs.SGLANG_SM120_FLASHMLA_BACKEND.get() == "triton"
     )
 
@@ -3420,7 +3421,9 @@ class DeepseekV4DecoderLayerBase(nn.Module):
         self._hc_attn_tf32_parts = self._hc_ffn_tf32_parts = None
         self._hc_attn_bf16_parts = self._hc_ffn_bf16_parts = None
         # [C2] SM80: the bf16x3 compensated projection is plain tl.dot (no DeepGEMM), opt-in via SGLANG_R2_MHC_STATS_BF16X3.
-        _r2_mhc_sm80 = is_sm80_dsv4() and os.environ.get("SGLANG_R2_MHC_STATS_BF16X3", "0").lower() in ("1", "true")
+        _r2_mhc_sm80 = is_sm80_dsv4() and os.environ.get(
+            "SGLANG_R2_MHC_STATS_BF16X3", "0"
+        ).lower() in ("1", "true")
         if (
             self.hc_pre_from_prev_sublayer
             and (

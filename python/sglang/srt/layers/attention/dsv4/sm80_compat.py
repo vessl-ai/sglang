@@ -1,4 +1,5 @@
 """SM80(A100) 판별 — FP8 텐서코어/Triton fp8e4nv 가 없는 Ampere(8.0~8.8)에서 DSv4 를 SM120 폴백 경로로 보내는 게이트."""
+
 import functools
 import os
 
@@ -15,7 +16,9 @@ def is_sm80_dsv4() -> bool:
 @functools.cache
 def sm80_sparse_prefill_ws() -> bool:
     """[0013] A100 에서 upstream sparse-prefill(bf16 워크스페이스, KV 1회 dequant) 경로 사용 — env SGLANG_SM80_SPARSE_PREFILL_WS=1, 기본 OFF."""
-    return is_sm80_dsv4() and os.environ.get("SGLANG_SM80_SPARSE_PREFILL_WS", "0").lower() in ("1", "true")
+    return is_sm80_dsv4() and os.environ.get(
+        "SGLANG_SM80_SPARSE_PREFILL_WS", "0"
+    ).lower() in ("1", "true")
 
 
 @functools.cache
