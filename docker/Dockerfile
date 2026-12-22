@@ -582,6 +582,9 @@ COPY docker/configs/.zshrc /root/.zshrc
 # dpkg:            CVE-2025-6297
 RUN --mount=type=cache,target=/root/.cache/uv \
     uv pip install --upgrade "urllib3>=2.6.3"
+# Magma's daily scan sets this to the published image whose Ubuntu packages have
+# fixes. A new value re-runs the upgrade below instead of reusing its cached layer.
+ARG UBUNTU_UPDATES_SINCE=none
 RUN --mount=type=cache,target=/var/cache/apt,id=framework-apt \
     apt-get update && apt-get install -y --only-upgrade \
     apt libapt-pkg6.0t64 login passwd \
