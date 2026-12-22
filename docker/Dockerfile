@@ -741,6 +741,17 @@ RUN find /opt/nvidia -type f -path '/opt/nvidia/nsight-*/plugins/efa_metrics/nic
 # Set workspace directory
 WORKDIR /sgl-workspace/sglang
 
+# One fresh process per SM/profile because JIT factories memoize their modules.
+# Run the same profile again with an empty writable cache and compilation forbidden.
+ARG SGLANG_JIT_TARGETS="80:deepseek-v4.1-flash"
+RUN --network=none set -eu; \
+    if [ "$BRANCH_TYPE" = "local" ]; then \
+        for target in ${SGLANG_JIT_TARGETS}; do \
+            python3 -B docker/precompile_jit.py "$target"; \
+            python3 -B docker/precompile_jit.py "$target" --verify; \
+        done; \
+    fi
+
 # Keep build provenance at the end so metadata changes do not invalidate build layers.
 ARG SGLANG_BUILD_COMMIT=unknown
 ARG SGLANG_BUILD_URL=

@@ -69,6 +69,7 @@ from sglang.srt.environ import envs
 
 logger = logging.getLogger(__name__)
 
+PREBUILT_ROOT = KERNEL_PATH / "prebuilt"
 _DEPS_FILE = "sgl_deps.json"
 _BUILD_KEY_PREFIX = "build-"
 _DEPS_KEY_PREFIX = "deps-"
@@ -373,7 +374,9 @@ def _refresh(
     return current, changed
 
 
-def find_prebuilt(*, scope: pathlib.Path, module_name: str) -> Optional[pathlib.Path]:
+def find_prebuilt(
+    *, scope: pathlib.Path, module_name: str, read_only: bool = False
+) -> Optional[pathlib.Path]:
     """The leaf whose recorded dependencies still hash to its own name, if any.
 
     Newest leaves are examined first, so the common case costs one read.
@@ -408,6 +411,8 @@ def find_prebuilt(*, scope: pathlib.Path, module_name: str) -> Optional[pathlib.
             continue
         candidate = leaf / f"{module_name}.so"
         if candidate.is_file():
+            if read_only:
+                return candidate
             # Keep the mtime ordering meaningful: it is what puts this leaf
             # first next time, and what a size-bounded GC would evict by.
             # Bookkeeping only, so it must never turn a hit into a failure: the
