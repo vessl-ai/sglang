@@ -109,7 +109,18 @@ impl MambaComponent {
         } else {
             node.cost_stamp
         };
-        stamp + node.cost_gain
+        stamp + node.cost_gain + Self::cost_pin_bonus_(tree_core, node_id)
+    }
+
+    /// S1: a pinned state's priority is raised by a finite bonus, so it
+    /// leaves after every unpinned state and pinned states leave in their
+    /// own priority order (fail-safe, never a lock).
+    fn cost_pin_bonus_<K: ChildKeyType>(tree_core: &UnifiedTreeCore<K>, node_id: NodeIdx_) -> f64 {
+        if tree_core.policy_state_pinned_(node_id) {
+            tree_core.policy.rules.pin_cost_bonus
+        } else {
+            0.0
+        }
     }
 
     /// Recompute the prefill to rebuild a state from the nearest shallower
@@ -181,7 +192,13 @@ impl MambaComponent {
                     .push(Reverse((CostPriority(current), x)));
                 continue;
             }
-            tree_core.mamba_cost_watermark = tree_core.mamba_cost_watermark.max(current);
+            // The watermark follows the state's own priority: a pinned
+            // victim's bonus must not lift every later stamp.
+            let bonus = Self::cost_pin_bonus_(tree_core, x);
+            if bonus > 0.0 {
+                tree_core.policy.counters.pin_forced_evictions += 1;
+            }
+            tree_core.mamba_cost_watermark = tree_core.mamba_cost_watermark.max(current - bonus);
             return Some(x);
         }
         None
@@ -532,6 +549,9 @@ impl<K: ChildKeyType> TreeComponent<K> for MambaComponent {
             }
             let free_host =
                 node.has_host_value(MAMBA) && host_freeable && (count_host || !has_device);
+            if tree_core.policy_cap_exempt_(node_id) {
+                continue;
+            }
             for (evict, layer) in [
                 (has_device, EvictLayer::Device),
                 (free_host, EvictLayer::Host),
@@ -631,6 +651,8 @@ impl<K: ChildKeyType> TreeComponent<K> for MambaComponent {
             .device_lru_list(MAMBA)
             .get_lru_no_lock(&tree_core.arena);
         tree_core.component_state_mut(MAMBA).evict_device_cursor = cursor;
+        tree_core.policy.walk_skipped = false;
+        tree_core.policy.walk_pass2 = None;
     }
 
     /// Advance one device-eviction step and return a leaf, if selected.
@@ -667,6 +689,33 @@ impl<K: ChildKeyType> TreeComponent<K> for MambaComponent {
                 cache_actions,
             );
         }
+        if let Some(mut pos) = tree_core.policy.walk_pass2 {
+            if tracker[&ct] >= tree_core.component_state(MAMBA).evict_device_request_cnt {
+                return None;
+            }
+            // S1 pass 2: only pinned states are left; lowest value first.
+            let x = tree_core.policy_next_pinned_(&mut pos, |tc, x| {
+                tc.device_lru_list(MAMBA).in_list(Some(x))
+                    && tc.arena.has_device_value(x, MAMBA)
+                    && tc.arena.device_lock_ref(x, MAMBA) == 0
+            });
+            tree_core.policy.walk_pass2 = Some(pos);
+            let x = x?;
+            tree_core.policy.counters.pin_forced_evictions += 1;
+            if tree_core.evictable_device_leaves.contains(x) {
+                return Some(x);
+            }
+            self.evict_internal_state_(
+                tree_core,
+                x,
+                tracker,
+                device_frees,
+                host_frees,
+                cache_actions,
+            );
+            return None;
+        }
+        let skip_pinned = tree_core.policy.rules.state_pin;
         let mut cursor = tree_core.component_state(MAMBA).evict_device_cursor;
         // The cursor is re-validated (reset to LRU head) if the previous
         // node's eviction removed it.
@@ -675,11 +724,24 @@ impl<K: ChildKeyType> TreeComponent<K> for MambaComponent {
                 .device_lru_list(MAMBA)
                 .get_lru_no_lock(&tree_core.arena);
         }
-        let next = 'step: {
+        let next = 'step: loop {
             if tracker[&ct] >= tree_core.component_state(MAMBA).evict_device_request_cnt {
                 break 'step None;
             }
             let Some(x) = cursor else {
+                if skip_pinned && tree_core.policy.walk_skipped {
+                    // Pass 1 met only pinned states past this point: pass 2
+                    // takes them in one step each, lowest value first.
+                    tree_core.policy.walk_pass2 = Some(tree_core.policy.pinned.len());
+                    tree_core.component_state_mut(MAMBA).evict_device_cursor = None;
+                    return self.evict_device_next_node(
+                        tree_core,
+                        tracker,
+                        device_frees,
+                        host_frees,
+                        cache_actions,
+                    );
+                }
                 break 'step None;
             };
             if !tree_core.device_lru_list(MAMBA).in_list(Some(x)) {
@@ -692,6 +754,11 @@ impl<K: ChildKeyType> TreeComponent<K> for MambaComponent {
             cursor = tree_core
                 .device_lru_list(MAMBA)
                 .get_prev_no_lock(x, &tree_core.arena);
+            // S1 pass 1: a pinned state is skipped, not stepped on.
+            if skip_pinned && tree_core.policy_state_pinned_(x) {
+                tree_core.policy.walk_skipped = true;
+                continue 'step;
+            }
             // The Mamba LRU filters its own transfer/request locks. Full load
             // pins and expanded SWA backups can cover unrelated Mamba state
             // restored by a later request, which remains independently evictable.
@@ -706,7 +773,7 @@ impl<K: ChildKeyType> TreeComponent<K> for MambaComponent {
                 host_frees,
                 cache_actions,
             );
-            None
+            break 'step None;
         };
         tree_core.component_state_mut(MAMBA).evict_device_cursor = cursor;
         next
@@ -1029,6 +1096,10 @@ impl<K: ChildKeyType> TreeComponent<K> for MambaComponent {
         cache_actions: &mut CacheActions,
     ) {
         let ct = MAMBA;
+        let skip_pinned = tree_core.policy.rules.state_pin;
+        let mut skipped = false;
+        // S1 pass 2 cursor into the pin set (None = pass 1).
+        let mut pass2: Option<usize> = None;
         let mut x = tree_core
             .host_lru_list(MAMBA)
             .get_lru_no_lock(&tree_core.arena);
@@ -1036,15 +1107,43 @@ impl<K: ChildKeyType> TreeComponent<K> for MambaComponent {
             if tracker[&ct] >= num_tokens {
                 break;
             }
-            let Some(cur) = x else {
-                break;
+            let (cur, x_next) = if let Some(mut pos) = pass2 {
+                // Only pinned host states are left: lowest value first. A
+                // device tombstone puts a node into the host LRU without
+                // checking its host lock (an L3 write or a load-back may hold
+                // it), so pass 2 skips host-locked states as pass 1 does.
+                let found = tree_core.policy_next_pinned_(&mut pos, |tc, x| {
+                    tc.host_lru_list(MAMBA).in_list(Some(x))
+                        && tc.arena.has_host_value(x, MAMBA)
+                        && tc.arena.host_lock_ref(x, MAMBA) == 0
+                });
+                pass2 = Some(pos);
+                let Some(cur) = found else {
+                    break;
+                };
+                tree_core.policy.counters.pin_forced_evictions += 1;
+                (cur, None)
+            } else {
+                let Some(cur) = x else {
+                    if skip_pinned && skipped {
+                        pass2 = Some(tree_core.policy.pinned.len());
+                        continue;
+                    }
+                    break;
+                };
+                if !tree_core.host_lru_list(MAMBA).in_list(Some(cur)) {
+                    break;
+                }
+                let x_next = tree_core
+                    .host_lru_list(MAMBA)
+                    .get_prev_no_lock(cur, &tree_core.arena);
+                if skip_pinned && tree_core.policy_state_pinned_(cur) {
+                    skipped = true;
+                    x = x_next;
+                    continue;
+                }
+                (cur, x_next)
             };
-            if !tree_core.host_lru_list(MAMBA).in_list(Some(cur)) {
-                break;
-            }
-            let x_next = tree_core
-                .host_lru_list(MAMBA)
-                .get_prev_no_lock(cur, &tree_core.arena);
             // The host LRU filters Mamba's own locks. A Full load-back pin may
             // cover an ancestor whose Mamba state is not being transferred.
             if tree_core.evictable_host_leaves.contains(cur) {

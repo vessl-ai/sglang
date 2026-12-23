@@ -53,6 +53,7 @@ from sglang.srt.managers.req_types import (
     FINISH_LENGTH,
     FINISH_MATCHED_STR,
     FINISH_MATCHED_TOKEN,
+    FINISH_REPETITION,
     FINISHED_MATCHED_REGEX,
     BaseFinishReason,
     MultimodalDataItem,
@@ -67,6 +68,8 @@ from sglang.srt.mem_cache.base_prefix_cache import (
     CacheRequestHandle,
     TreeLock,
 )
+from sglang.srt.mem_cache.cache_observer import get_cache_observer
+from sglang.srt.mem_cache.cache_policy import get_cache_policy
 from sglang.srt.mem_cache.common import RetractionBackup, match_kv_cache
 from sglang.srt.multimodal.cache.digest import structured_digest
 from sglang.srt.multimodal.cache.prefix_identity import EMPTY_MEDIA_PREFIX
@@ -76,7 +79,13 @@ from sglang.srt.observability.req_time_stats import (
     DPControllerReqTimeStats,
     SchedulerReqTimeStats,
 )
-from sglang.srt.runtime_context import get_disagg, get_parallel, get_serving, get_spec
+from sglang.srt.runtime_context import (
+    get_disagg,
+    get_parallel,
+    get_schedule,
+    get_serving,
+    get_spec,
+)
 from sglang.srt.sampling.logit_bias import LogitBiasEntries
 from sglang.srt.sampling.sampling_mask import SamplingMaskRows
 from sglang.srt.sampling.sampling_params import SamplingParams
@@ -310,6 +319,38 @@ class ReqKvInfo:
         self.mamba_cow_src_index = None
         self.mamba_needs_clear = False
         self.kv_committed_len = 0
+
+
+def _has_repeating_pattern(
+    token_ids: array, pattern_len: int, repetition_min_count: int
+) -> bool:
+    """Check whether the last ``repetition_min_count`` blocks of ``pattern_len``
+    tokens at the tail of ``token_ids`` are identical. Ported verbatim from
+    vLLM's ``_has_repeating_pattern`` (``SamplingParams.repetition_detection``).
+    """
+    for n in range(1, pattern_len + 1):
+        target_token = token_ids[-n]
+        for m in range(1, repetition_min_count):
+            if token_ids[-(pattern_len * m + n)] != target_token:
+                return False
+    return True
+
+
+def apply_repetition_detection_gate(sampling_params: SamplingParams) -> None:
+    """Strip ``repetition_detection`` from *sampling_params* in place unless
+    the server was started with ``--enable-repetition-detection``.
+
+    Called once at request intake, before a :class:`Req` is built from the
+    (possibly shared) ``SamplingParams``. With the field nulled here,
+    ``Req._check_repetition_finish`` sees the same ``is None`` gate it sees
+    when a request simply never set the field, so the disabled path costs
+    exactly what it costs today.
+    """
+    if (
+        sampling_params.repetition_detection is not None
+        and not get_schedule().enable_repetition_detection
+    ):
+        sampling_params.repetition_detection = None
 
 
 class Req(ReqDllmMixin):
@@ -587,6 +628,16 @@ class Req(ReqDllmMixin):
         # Device/host prefix used to plan the latest L3 lookup. Admission uses
         # it to detect newly exposed storage demand after queue-time eviction.
         self.storage_prefetch_last_match_len: Optional[int] = None
+        # End of the L3-loaded span when SGLANG_HICACHE_GUARD_LOADED_SPAN raised
+        # the lookup match above to it; read once by the admission shrink check.
+        self.storage_prefetch_guarded_end: Optional[int] = None
+        # Cache-policy statistics: the node the last match's KV walk
+        # ended on, whether this request's admission was credited (once, even
+        # across retraction), and that credit for the observer.
+        self.policy_match: Optional[int] = None
+        self.policy_match_len: Optional[int] = None
+        self.policy_admitted = False
+        self.policy_admission: Optional[tuple] = None
         # Logical-page KV sharding: rotation base of the chain this request
         # extends (owner of position-page P is (base + P) % shard_size).
         # Refreshed at every sharded alloc — read through last_node, or drawn
@@ -1201,6 +1252,8 @@ class Req(ReqDllmMixin):
                 max_prefix_len=key_limit,
             )
             self.mamba_branching_seqlen = match_result.mamba_branching_seqlen
+            get_cache_observer().on_match(self, match_result, tree_cache)
+            get_cache_policy().on_match(self, match_result)
             if match_result.cache_protected_len is None:
                 self.kv.protect_prefix(self.prefix_len)
 
@@ -1449,6 +1502,40 @@ class Req(ReqDllmMixin):
 
         return False
 
+    def _check_repetition_finish(self) -> bool:
+        """N-gram loop detector (vLLM parity: ``SamplingParams.repetition_detection``).
+
+        Two deliberate design decisions:
+        (a) This is evaluated once per driver call, at the final accepted
+            position only. Under multi-token acceptance (speculative decoding
+            / grammar jump-forward) a persistent loop is caught with at most
+            acceptance-length overshoot; a loop the model exits again within
+            the same batch is intentionally not flagged.
+        (b) Stateless by design: it re-scans the tail of ``output_ids`` on
+            every call, so retraction/resume needs no state migration.
+        """
+        repetition_detection = self.sampling_params.repetition_detection
+        if repetition_detection is None:
+            return False
+
+        if len(self.output_ids) < self.sampling_params.min_new_tokens:
+            return False
+
+        max_pattern_size = repetition_detection["max_pattern_size"]
+        min_pattern_size = repetition_detection["min_pattern_size"]
+        min_count = repetition_detection["min_count"]
+
+        for pattern_len in range(min_pattern_size, max_pattern_size + 1):
+            if pattern_len * min_count > len(self.output_ids):
+                return False
+            if _has_repeating_pattern(self.output_ids, pattern_len, min_count):
+                # Repetition keeps all generated output untrimmed (vLLM
+                # parity): do NOT set self.finished_len.
+                self.finished_reason = FINISH_REPETITION(pattern_len)
+                return True
+
+        return False
+
     def _cap_finished_len_at_max_new_tokens(self) -> None:
         """Demote a stop matched beyond the length budget to a length finish.
 
@@ -1523,6 +1610,11 @@ class Req(ReqDllmMixin):
 
         if self.grammar is not None and self.grammar.is_terminated():
             self.finished_reason = FINISH_MATCHED_TOKEN(matched=self.output_ids[-1])
+            return
+
+        # Repetition has the lowest priority of all stops: length/EOS/stop-str
+        # on the same step must win over it.
+        if self._check_repetition_finish():
             return
 
     def reset_for_retract(self):

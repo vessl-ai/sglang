@@ -537,6 +537,9 @@ class UnifiedCacheLinkerWrapper:
         self.offload_skip_prefix_len = 0
         self.pp_boundary_miss_count = 0
         self._ingress_match_capture: Optional[list[_PreparedIngressMatch]] = None
+        # Cache policy: the end of a checkpoint insert whose new state is an
+        # extra S2/S4 state kept out of L3 (0 = none).
+        self.withhold_state_path_end = 0
 
         cache.tree_core.enable_external_cache_linker = True
         self.saved_write_through_threshold = cache.write_through_threshold
@@ -1512,6 +1515,10 @@ class UnifiedCacheLinkerWrapper:
             )
             if transfers is None:
                 continue
+            if self._withholds_state(node_id, transfers):
+                transfers = [t for t in transfers if t.name != PoolName.MAMBA]
+                if not transfers:
+                    continue
             if self.kv_sharded:
                 start_owner = self.cache.tree_core.rotation_phase_of(node_id)
                 transfers = [
@@ -1530,6 +1537,36 @@ class UnifiedCacheLinkerWrapper:
                 if transfers is None:
                     continue
             self._offload_node(node_id, transfers)
+
+    def _withholds_state(self, node_id: NodeId, transfers: list[PoolTransfer]) -> bool:
+        """Cache policy: whether this offload leaves out the node's Mamba state,
+        an extra S2/S4 state with SGLANG_CACHE_POLICY_EXTRA_STATES_L3=0, as
+        `UnifiedRadixCache.write_backup_storage` does; its KV still goes. The
+        node is marked once its checkpoint insert returns, so an offload
+        during that insert matches the checkpoint's end instead."""
+        if not any(t.name == PoolName.MAMBA for t in transfers):
+            return False
+        from sglang.srt.mem_cache.cache_policy import get_cache_policy
+
+        policy = get_cache_policy()
+        tree_core = self.cache.tree_core
+        if policy.skip_l3_state(tree_core, node_id):
+            return True
+        end = self.withhold_state_path_end
+        if end and tree_core.collect_path_info([node_id])[0][-1].path_end == end:
+            policy.count_l3_skip(tree_core, node_id)
+            return True
+        return False
+
+    @contextmanager
+    def withhold_state_at(self, path_end: int):
+        """Leave the Mamba state of the node ending at ``path_end`` out of
+        the offloads issued inside this block (`_withholds_state`)."""
+        self.withhold_state_path_end = path_end
+        try:
+            yield
+        finally:
+            self.withhold_state_path_end = 0
 
     @contextmanager
     def skip_offload_prefix(self, length: int):

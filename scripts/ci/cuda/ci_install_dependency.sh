@@ -990,13 +990,14 @@ install_msa() {
         mark_step_done "${FUNCNAME[0]}"
         return
     fi
-    local msa_commit msa_dir
+    local msa_commit msa_pick msa_dir
     msa_commit=$(sed -n 's/^ARG MSA_COMMIT=\([0-9a-f]\{40\}\)$/\1/p' "${REPO_ROOT}/docker/Dockerfile")
     if [ -z "$msa_commit" ]; then
         echo "FATAL: no MSA_COMMIT default in docker/Dockerfile"
         exit 1
     fi
-    msa_dir="${CI_CACHE_DIR}/sglang-ci/minimax-msa/${msa_commit}"
+    msa_pick=$(sed -n 's/^ARG MSA_CHERRY_PICK=\([0-9a-f]*\)$/\1/p' "${REPO_ROOT}/docker/Dockerfile")
+    msa_dir="${CI_CACHE_DIR}/sglang-ci/minimax-msa/${msa_commit}${msa_pick:+-${msa_pick}}"
     # Runner containers share CI_CACHE_DIR: without the lock, one job's rm -rf
     # deletes the tree another job is still cloning.
     mkdir -p "${CI_CACHE_DIR}/sglang-ci"
@@ -1008,6 +1009,10 @@ install_msa() {
         git -C "$msa_dir" remote add origin https://github.com/MiniMax-AI/MSA.git
         _git_with_github_auth git -C "$msa_dir" fetch -q --depth 1 origin "$msa_commit"
         git -C "$msa_dir" checkout -q --detach FETCH_HEAD
+        if [ -n "$msa_pick" ]; then
+            _git_with_github_auth git -C "$msa_dir" fetch -q --depth 2 origin "$msa_pick"
+            git -C "$msa_dir" -c user.name=sglang -c user.email=sglang@localhost cherry-pick "$msa_pick"
+        fi
         _git_with_github_auth git -C "$msa_dir" submodule update -q --init --recursive
         touch "${msa_dir}/.complete"
     fi

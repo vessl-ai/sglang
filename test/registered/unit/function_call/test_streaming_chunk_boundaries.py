@@ -522,6 +522,19 @@ SAMPLES = {
     ),
     "spark25": Sample(calls=_GLM47.calls),
     # stepfun-ai/step3
+    "solar_open2": Sample(
+        calls=_calls(
+            "<|tool_call:start|>{name}\n{args}<|tool_call:end|>",
+            arg="<|tool_arg:start|>{k}<|tool_arg:value|>{v}<|tool_arg:end|>",
+        ),
+        special_tokens=(
+            "<|tool_call:start|>",
+            "<|tool_call:end|>",
+            "<|tool_arg:start|>",
+            "<|tool_arg:value|>",
+            "<|tool_arg:end|>",
+        ),
+    ),
     "step3": Sample(
         calls=_calls(
             "<｜tool_call_begin｜>\nfunction<｜tool_sep｜>"

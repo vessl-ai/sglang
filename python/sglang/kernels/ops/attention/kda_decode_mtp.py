@@ -7,6 +7,8 @@ passes of TILES_PER_PASS: a multi-token verify keeps them all register-resident
 across the token chain, a single-token step streams one at a time.
 """
 
+import os
+
 import cuda.bindings.driver as cuda
 import cutlass
 from cutlass import cute
@@ -49,6 +51,13 @@ P2_LANES_STREAM = 16
 HEAD_DIM = TILE_K
 VEC_SIZE = HEAD_DIM // WARP_SIZE
 
+# SGLANG_HC_KDA_VERIFY_FAST=1: the multi-token (resident) phase 2 reads q/k/decay
+# as 128-bit vectors from a lane-major smem tile and walks them in 4-channel
+# chunks across all of the thread's state rows, so only one chunk is live at a
+# time. Every row still accumulates the same channels in the same order with
+# the same packed ops, so outputs are bit-identical.
+HC_VERIFY_FAST = os.environ.get("SGLANG_HC_KDA_VERIFY_FAST", "0") == "1"
+
 
 def _stream_state(*, block_threads: int, num_spec: int) -> bool:
     """Whether phase 2 streams the recurrent state instead of holding it.
@@ -68,7 +77,9 @@ def _p2_lanes(*, block_threads: int, num_spec: int) -> int:
     )
 
 
-def _qk_smem(*, block_threads: int, num_spec: int) -> tuple[tuple[int, ...], int]:
+def _qk_smem(
+    *, block_threads: int, num_spec: int, lane_major: bool = False
+) -> tuple[tuple[int, ...], int]:
     """Stride tuple and per-token element count for sQ/sK/sG.
 
     Both modes index the same (token, lane row, vector, element) shape; only the
@@ -81,7 +92,7 @@ def _qk_smem(*, block_threads: int, num_spec: int) -> tuple[tuple[int, ...], int
     p2_lanes = _p2_lanes(block_threads=block_threads, num_spec=num_spec)
     p2_vec = TILE_K // p2_lanes
     p2_qk_row = p2_vec + 4
-    if _stream_state(block_threads=block_threads, num_spec=num_spec):
+    if lane_major or _stream_state(block_threads=block_threads, num_spec=num_spec):
         return (p2_lanes * p2_qk_row, p2_qk_row, 4, 1), p2_lanes * p2_qk_row
     return (TILE_K, 1, 4 * p2_lanes, p2_lanes), TILE_K
 
@@ -190,6 +201,7 @@ def kda_decode_mtp_kernel(
     APPLY_ONORM: cutlass.Constexpr[bool],
     onorm_eps: cutlass.Constexpr[float],
     USE_PACKED_FMA: cutlass.Constexpr[bool],
+    FAST_P2: cutlass.Constexpr[bool],
 ):
     """KDA MTP decode — SMEM pre-compute + register-resident state.
 
@@ -281,7 +293,7 @@ def kda_decode_mtp_kernel(
     r_w4 = cute.make_rmem_tensor(
         cute.make_layout((KERNEL_WIDTH,), stride=(1,)), cutlass.Float32
     )
-    if cutlass.const_expr(STREAM_STATE):
+    if cutlass.const_expr(STREAM_STATE or FAST_P2):
         r_v4q = cute.make_rmem_tensor(
             cute.make_layout((4,), stride=(1,)), cutlass.Float32
         )
@@ -726,93 +738,113 @@ def kda_decode_mtp_kernel(
             # Every global read this block makes has now landed in registers.
             cute.arch.griddepcontrol_launch_dependents()
 
-        for i_t in cutlass.range(T_LOOP):
-            if cutlass.const_expr(STREAM_STATE):
-                # ns0 uses the same q/k/decay for every state tile. Load it on
-                # the first pass and keep it live across the remaining three.
-                if cutlass.const_expr(i_p == 0):
-                    r_beta_val = sBeta[i_t]
-                    # Distinct staging tensors avoid making the three vector
-                    # loads one dependent chain.
-                    for jv in range(P2_VEC // 4):
-                        cute.autovec_copy(sQ[(i_t, k_grp, jv, None)], r_v4q)
-                        cute.autovec_copy(sK[(i_t, k_grp, jv, None)], r_v4k)
-                        cute.autovec_copy(sG[(i_t, k_grp, jv, None)], r_v4g)
-                        for c in range(4):
-                            r_q[jv * 4 + c] = r_v4q[c]
-                            r_k[jv * 4 + c] = r_v4k[c]
-                            r_decay[jv * 4 + c] = r_v4g[c]
-            else:
-                # Read once per token, and the resident state already claims
-                # every spare register, so don't pay for vector staging.
+        if cutlass.const_expr(FAST_P2 and not STREAM_STATE):
+            # All tiles are resident (single pass). r = i_l * P2_BATCHES + b.
+            NR = TILES_PER_PASS * P2_BATCHES
+            for i_t in cutlass.range(T_LOOP):
                 r_beta_val = sBeta[i_t]
-                for j in range(P2_VEC):
-                    r_q[j] = sQ[i_t, k_grp, j // 4, j % 4]
-                    r_k[j] = sK[i_t, k_grp, j // 4, j % 4]
-                    r_decay[j] = sG[i_t, k_grp, j // 4, j % 4]
-            for i_l in range(TILES_PER_PASS):
-                v_base = (i_p * TILES_PER_PASS + i_l) * TILE_V
-                for b in range(P2_BATCHES):
-                    _st = (i_l * P2_BATCHES + b) * P2_VEC
-                    v_row = warp_idx * NUM_V_ROWS + b * P2_ROWS_LANE + row_grp
-                    # Every lane of a group wants the same v; smem broadcasts it.
-                    r_v = sVall[i_t * HEAD_DIM + v_base + v_row]
-                    shk_1 = 0.0
-                    shk_2 = 0.0
-                    for jp in range(P2_VEC // 2):
-                        _p = jp * 2
-                        # Packed f32x2 math is SM100+; SM90 takes the scalar pair.
-                        if cutlass.const_expr(USE_PACKED_FMA):
-                            r_state[_st + _p], r_state[_st + _p + 1] = (
-                                cute.arch.mul_packed_f32x2(
-                                    (r_decay[_p], r_decay[_p + 1]),
-                                    (r_state[_st + _p], r_state[_st + _p + 1]),
+                # Decay and S.k for every row, one 4-channel chunk at a time.
+                shk_lo = [None] * NR
+                shk_hi = [None] * NR
+                for jv in cutlass.range_constexpr(P2_VEC // 4):
+                    cute.autovec_copy(sK[(i_t, k_grp, jv, None)], r_v4k)
+                    cute.autovec_copy(sG[(i_t, k_grp, jv, None)], r_v4g)
+                    for r in cutlass.range_constexpr(NR):
+                        _st = r * P2_VEC
+                        for jh in cutlass.range_constexpr(2):
+                            _p = jv * 4 + jh * 2
+                            _c = jh * 2
+                            if cutlass.const_expr(jv == 0 and jh == 0):
+                                acc_lo = 0.0
+                                acc_hi = 0.0
+                            else:
+                                acc_lo = shk_lo[r]
+                                acc_hi = shk_hi[r]
+                            if cutlass.const_expr(USE_PACKED_FMA):
+                                r_state[_st + _p], r_state[_st + _p + 1] = (
+                                    cute.arch.mul_packed_f32x2(
+                                        (r_v4g[_c], r_v4g[_c + 1]),
+                                        (r_state[_st + _p], r_state[_st + _p + 1]),
+                                    )
                                 )
-                            )
-                            shk_1, shk_2 = cute.arch.fma_packed_f32x2(
-                                src_a=(r_state[_st + _p], r_state[_st + _p + 1]),
-                                src_b=(r_k[_p], r_k[_p + 1]),
-                                src_c=(shk_1, shk_2),
-                            )
-                        else:
-                            r_state[_st + _p] = r_decay[_p] * r_state[_st + _p]
-                            r_state[_st + _p + 1] = (
-                                r_decay[_p + 1] * r_state[_st + _p + 1]
-                            )
-                            shk_1 = r_state[_st + _p] * r_k[_p] + shk_1
-                            shk_2 = r_state[_st + _p + 1] * r_k[_p + 1] + shk_2
-                    shk = shk_1 + shk_2
+                                shk_lo[r], shk_hi[r] = cute.arch.fma_packed_f32x2(
+                                    src_a=(r_state[_st + _p], r_state[_st + _p + 1]),
+                                    src_b=(r_v4k[_c], r_v4k[_c + 1]),
+                                    src_c=(acc_lo, acc_hi),
+                                )
+                            else:
+                                r_state[_st + _p] = r_v4g[_c] * r_state[_st + _p]
+                                r_state[_st + _p + 1] = (
+                                    r_v4g[_c + 1] * r_state[_st + _p + 1]
+                                )
+                                shk_lo[r] = r_state[_st + _p] * r_v4k[_c] + acc_lo
+                                shk_hi[r] = (
+                                    r_state[_st + _p + 1] * r_v4k[_c + 1] + acc_hi
+                                )
+                vnb = [None] * NR
+                for r in cutlass.range_constexpr(NR):
+                    i_l = r // P2_BATCHES
+                    b = r % P2_BATCHES
+                    v_base = i_l * TILE_V
+                    v_row = warp_idx * NUM_V_ROWS + b * P2_ROWS_LANE + row_grp
+                    r_v = sVall[i_t * HEAD_DIM + v_base + v_row]
+                    shk = shk_lo[r] + shk_hi[r]
                     for offset in [16, 8, 4, 2, 1]:
                         if cutlass.const_expr(offset < P2_LANES_K):
                             shk += cute.arch.shuffle_sync_bfly(
                                 shk, offset=offset, mask=-1, mask_and_clamp=31
                             )
-                    vnb = (r_v - shk) * r_beta_val
-                    shq_1 = 0.0
-                    shq_2 = 0.0
-                    for jp in range(P2_VEC // 2):
-                        _p = jp * 2
-                        if cutlass.const_expr(USE_PACKED_FMA):
-                            r_state[_st + _p], r_state[_st + _p + 1] = (
-                                cute.arch.fma_packed_f32x2(
-                                    src_a=(vnb, vnb),
-                                    src_b=(r_k[_p], r_k[_p + 1]),
-                                    src_c=(r_state[_st + _p], r_state[_st + _p + 1]),
+                    vnb[r] = (r_v - shk) * r_beta_val
+                # Rank-1 update and S.q, same chunk order.
+                shq_lo = [None] * NR
+                shq_hi = [None] * NR
+                for jv in cutlass.range_constexpr(P2_VEC // 4):
+                    cute.autovec_copy(sK[(i_t, k_grp, jv, None)], r_v4k)
+                    cute.autovec_copy(sQ[(i_t, k_grp, jv, None)], r_v4q)
+                    for r in cutlass.range_constexpr(NR):
+                        _st = r * P2_VEC
+                        for jh in cutlass.range_constexpr(2):
+                            _p = jv * 4 + jh * 2
+                            _c = jh * 2
+                            if cutlass.const_expr(jv == 0 and jh == 0):
+                                acc_lo = 0.0
+                                acc_hi = 0.0
+                            else:
+                                acc_lo = shq_lo[r]
+                                acc_hi = shq_hi[r]
+                            if cutlass.const_expr(USE_PACKED_FMA):
+                                r_state[_st + _p], r_state[_st + _p + 1] = (
+                                    cute.arch.fma_packed_f32x2(
+                                        src_a=(vnb[r], vnb[r]),
+                                        src_b=(r_v4k[_c], r_v4k[_c + 1]),
+                                        src_c=(
+                                            r_state[_st + _p],
+                                            r_state[_st + _p + 1],
+                                        ),
+                                    )
                                 )
-                            )
-                            shq_1, shq_2 = cute.arch.fma_packed_f32x2(
-                                src_a=(r_state[_st + _p], r_state[_st + _p + 1]),
-                                src_b=(r_q[_p], r_q[_p + 1]),
-                                src_c=(shq_1, shq_2),
-                            )
-                        else:
-                            r_state[_st + _p] = vnb * r_k[_p] + r_state[_st + _p]
-                            r_state[_st + _p + 1] = (
-                                vnb * r_k[_p + 1] + r_state[_st + _p + 1]
-                            )
-                            shq_1 = r_state[_st + _p] * r_q[_p] + shq_1
-                            shq_2 = r_state[_st + _p + 1] * r_q[_p + 1] + shq_2
-                    shq = shq_1 + shq_2
+                                shq_lo[r], shq_hi[r] = cute.arch.fma_packed_f32x2(
+                                    src_a=(r_state[_st + _p], r_state[_st + _p + 1]),
+                                    src_b=(r_v4q[_c], r_v4q[_c + 1]),
+                                    src_c=(acc_lo, acc_hi),
+                                )
+                            else:
+                                r_state[_st + _p] = (
+                                    vnb[r] * r_v4k[_c] + r_state[_st + _p]
+                                )
+                                r_state[_st + _p + 1] = (
+                                    vnb[r] * r_v4k[_c + 1] + r_state[_st + _p + 1]
+                                )
+                                shq_lo[r] = r_state[_st + _p] * r_v4q[_c] + acc_lo
+                                shq_hi[r] = (
+                                    r_state[_st + _p + 1] * r_v4q[_c + 1] + acc_hi
+                                )
+                for r in cutlass.range_constexpr(NR):
+                    i_l = r // P2_BATCHES
+                    b = r % P2_BATCHES
+                    v_base = i_l * TILE_V
+                    v_row = warp_idx * NUM_V_ROWS + b * P2_ROWS_LANE + row_grp
+                    shq = shq_lo[r] + shq_hi[r]
                     for offset in [16, 8, 4, 2, 1]:
                         if cutlass.const_expr(offset < P2_LANES_K):
                             shq += cute.arch.shuffle_sync_bfly(
@@ -825,10 +857,8 @@ def kda_decode_mtp_kernel(
                             o[0, bos + i_t, i_hv, v_base + v_row] = cutlass.BFloat16(
                                 shq
                             )
-                if cutlass.const_expr(not CACHE_RING):
-                    for b in range(P2_BATCHES):
-                        _st = (i_l * P2_BATCHES + b) * P2_VEC
-                        v_row = warp_idx * NUM_V_ROWS + b * P2_ROWS_LANE + row_grp
+                    if cutlass.const_expr(not CACHE_RING):
+                        _st = r * P2_VEC
                         for j in range(P2_VEC):
                             if cutlass.const_expr(ht.element_type == cutlass.Float32):
                                 ht[
@@ -839,7 +869,6 @@ def kda_decode_mtp_kernel(
                                     j * P2_LANES_K + k_grp,
                                 ] = r_state[_st + j]
                             else:
-                                # Narrow (bf16 state) snapshot; compute stays fp32.
                                 ht[
                                     scratch_row,
                                     i_t,
@@ -847,6 +876,133 @@ def kda_decode_mtp_kernel(
                                     v_base + v_row,
                                     j * P2_LANES_K + k_grp,
                                 ] = ht.element_type(r_state[_st + j])
+        else:
+            for i_t in cutlass.range(T_LOOP):
+                if cutlass.const_expr(STREAM_STATE):
+                    # ns0 uses the same q/k/decay for every state tile. Load it on
+                    # the first pass and keep it live across the remaining three.
+                    if cutlass.const_expr(i_p == 0):
+                        r_beta_val = sBeta[i_t]
+                        # Distinct staging tensors avoid making the three vector
+                        # loads one dependent chain.
+                        for jv in range(P2_VEC // 4):
+                            cute.autovec_copy(sQ[(i_t, k_grp, jv, None)], r_v4q)
+                            cute.autovec_copy(sK[(i_t, k_grp, jv, None)], r_v4k)
+                            cute.autovec_copy(sG[(i_t, k_grp, jv, None)], r_v4g)
+                            for c in range(4):
+                                r_q[jv * 4 + c] = r_v4q[c]
+                                r_k[jv * 4 + c] = r_v4k[c]
+                                r_decay[jv * 4 + c] = r_v4g[c]
+                else:
+                    # Read once per token, and the resident state already claims
+                    # every spare register, so don't pay for vector staging.
+                    r_beta_val = sBeta[i_t]
+                    for j in range(P2_VEC):
+                        r_q[j] = sQ[i_t, k_grp, j // 4, j % 4]
+                        r_k[j] = sK[i_t, k_grp, j // 4, j % 4]
+                        r_decay[j] = sG[i_t, k_grp, j // 4, j % 4]
+                for i_l in range(TILES_PER_PASS):
+                    v_base = (i_p * TILES_PER_PASS + i_l) * TILE_V
+                    for b in range(P2_BATCHES):
+                        _st = (i_l * P2_BATCHES + b) * P2_VEC
+                        v_row = warp_idx * NUM_V_ROWS + b * P2_ROWS_LANE + row_grp
+                        # Every lane of a group wants the same v; smem broadcasts it.
+                        r_v = sVall[i_t * HEAD_DIM + v_base + v_row]
+                        shk_1 = 0.0
+                        shk_2 = 0.0
+                        for jp in range(P2_VEC // 2):
+                            _p = jp * 2
+                            # Packed f32x2 math is SM100+; SM90 takes the scalar pair.
+                            if cutlass.const_expr(USE_PACKED_FMA):
+                                r_state[_st + _p], r_state[_st + _p + 1] = (
+                                    cute.arch.mul_packed_f32x2(
+                                        (r_decay[_p], r_decay[_p + 1]),
+                                        (r_state[_st + _p], r_state[_st + _p + 1]),
+                                    )
+                                )
+                                shk_1, shk_2 = cute.arch.fma_packed_f32x2(
+                                    src_a=(r_state[_st + _p], r_state[_st + _p + 1]),
+                                    src_b=(r_k[_p], r_k[_p + 1]),
+                                    src_c=(shk_1, shk_2),
+                                )
+                            else:
+                                r_state[_st + _p] = r_decay[_p] * r_state[_st + _p]
+                                r_state[_st + _p + 1] = (
+                                    r_decay[_p + 1] * r_state[_st + _p + 1]
+                                )
+                                shk_1 = r_state[_st + _p] * r_k[_p] + shk_1
+                                shk_2 = r_state[_st + _p + 1] * r_k[_p + 1] + shk_2
+                        shk = shk_1 + shk_2
+                        for offset in [16, 8, 4, 2, 1]:
+                            if cutlass.const_expr(offset < P2_LANES_K):
+                                shk += cute.arch.shuffle_sync_bfly(
+                                    shk, offset=offset, mask=-1, mask_and_clamp=31
+                                )
+                        vnb = (r_v - shk) * r_beta_val
+                        shq_1 = 0.0
+                        shq_2 = 0.0
+                        for jp in range(P2_VEC // 2):
+                            _p = jp * 2
+                            if cutlass.const_expr(USE_PACKED_FMA):
+                                r_state[_st + _p], r_state[_st + _p + 1] = (
+                                    cute.arch.fma_packed_f32x2(
+                                        src_a=(vnb, vnb),
+                                        src_b=(r_k[_p], r_k[_p + 1]),
+                                        src_c=(
+                                            r_state[_st + _p],
+                                            r_state[_st + _p + 1],
+                                        ),
+                                    )
+                                )
+                                shq_1, shq_2 = cute.arch.fma_packed_f32x2(
+                                    src_a=(r_state[_st + _p], r_state[_st + _p + 1]),
+                                    src_b=(r_q[_p], r_q[_p + 1]),
+                                    src_c=(shq_1, shq_2),
+                                )
+                            else:
+                                r_state[_st + _p] = vnb * r_k[_p] + r_state[_st + _p]
+                                r_state[_st + _p + 1] = (
+                                    vnb * r_k[_p + 1] + r_state[_st + _p + 1]
+                                )
+                                shq_1 = r_state[_st + _p] * r_q[_p] + shq_1
+                                shq_2 = r_state[_st + _p + 1] * r_q[_p + 1] + shq_2
+                        shq = shq_1 + shq_2
+                        for offset in [16, 8, 4, 2, 1]:
+                            if cutlass.const_expr(offset < P2_LANES_K):
+                                shq += cute.arch.shuffle_sync_bfly(
+                                    shq, offset=offset, mask=-1, mask_and_clamp=31
+                                )
+                        if k_grp == 0 and i_t < n_tok:
+                            if cutlass.const_expr(APPLY_ONORM):
+                                sOall[i_t * HEAD_DIM + v_base + v_row] = shq
+                            else:
+                                o[0, bos + i_t, i_hv, v_base + v_row] = (
+                                    cutlass.BFloat16(shq)
+                                )
+                    if cutlass.const_expr(not CACHE_RING):
+                        for b in range(P2_BATCHES):
+                            _st = (i_l * P2_BATCHES + b) * P2_VEC
+                            v_row = warp_idx * NUM_V_ROWS + b * P2_ROWS_LANE + row_grp
+                            for j in range(P2_VEC):
+                                if cutlass.const_expr(
+                                    ht.element_type == cutlass.Float32
+                                ):
+                                    ht[
+                                        scratch_row,
+                                        i_t,
+                                        i_hv,
+                                        v_base + v_row,
+                                        j * P2_LANES_K + k_grp,
+                                    ] = r_state[_st + j]
+                                else:
+                                    # Narrow (bf16 state) snapshot; compute stays fp32.
+                                    ht[
+                                        scratch_row,
+                                        i_t,
+                                        i_hv,
+                                        v_base + v_row,
+                                        j * P2_LANES_K + k_grp,
+                                    ] = ht.element_type(r_state[_st + j])
 
     if cutlass.const_expr(APPLY_ONORM):
         cute.arch.barrier()
@@ -915,13 +1071,16 @@ def _run_kda_decode_mtp_dspark(
     APPLY_ONORM: cutlass.Constexpr[bool],
     onorm_eps: cutlass.Constexpr[float],
     USE_PACKED_FMA: cutlass.Constexpr[bool],
+    FAST_P2: cutlass.Constexpr[bool],
     stream: cuda.CUstream,
 ):
     """Launch the fixed Kimi-K3/DSpARK bonus + NUM_SPEC-draft specialization."""
     p2_lanes = _p2_lanes(block_threads=BLOCK_THREADS, num_spec=NUM_SPEC)
     p2_vec = TILE_K // p2_lanes
     # (token, lane row, vector, element within vector); see _qk_smem.
-    qk_stride, qk_elems = _qk_smem(block_threads=BLOCK_THREADS, num_spec=NUM_SPEC)
+    qk_stride, qk_elems = _qk_smem(
+        block_threads=BLOCK_THREADS, num_spec=NUM_SPEC, lane_major=FAST_P2
+    )
     smem_qk_layout = cute.make_layout(
         (1 + NUM_SPEC, p2_lanes, p2_vec // 4, 4), stride=qk_stride
     )
@@ -1010,6 +1169,7 @@ def _run_kda_decode_mtp_dspark(
         APPLY_ONORM,
         onorm_eps,
         USE_PACKED_FMA,
+        FAST_P2,
     ).launch(
         grid=(H, N, 1),
         block=[BLOCK_THREADS, 1, 1],
@@ -1338,6 +1498,7 @@ def fused_kda_decode_mtp_dspark(
         float(onorm_eps) if apply_onorm else 0.0,
         float(scale),
         float(lower_bound),
+        HC_VERIFY_FAST,
         *(_tensor_layout_key(tensor, fits) for tensor, fits in zip(args, fits_32bit)),
     )
     stream = cuda.CUstream(torch.cuda.current_stream().cuda_stream)
@@ -1361,6 +1522,7 @@ def fused_kda_decode_mtp_dspark(
             APPLY_ONORM=apply_onorm,
             onorm_eps=float(onorm_eps) if apply_onorm else 0.0,
             USE_PACKED_FMA=cuda_arch.major >= 10,
+            FAST_P2=HC_VERIFY_FAST,
             stream=stream,
         )
         _DSPARK_COMPILED[key] = compiled

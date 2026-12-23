@@ -17,6 +17,7 @@ from __future__ import annotations
 import functools
 import logging
 import math
+import os
 from dataclasses import dataclass, field
 from enum import IntEnum, auto
 from typing import (
@@ -100,6 +101,12 @@ if TYPE_CHECKING:
 
 logger = logging.getLogger(__name__)
 _is_cuda = is_cuda()
+# SGLANG_HC_MOE_GLUE: the ungrouped-sigmoid CUDA router masks padded rows itself
+# (ids -1, weights 0), replacing the separate mask_topk_ids launch when the
+# expert remap is identity. select_experts arms the request; the router takes it.
+_HC_MOE_GLUE = _is_cuda and os.environ.get("SGLANG_HC_MOE_GLUE", "0") == "1"
+_hc_router_pad_request: Optional[torch.Tensor] = None
+_hc_router_pad_masked = False
 _is_hip = is_hip()
 _is_gfx95 = is_gfx95_supported()
 _is_gfx942 = is_gfx942_supported()
@@ -2367,6 +2374,10 @@ def biased_grouped_topk_gpu(
             # router, which subsumes the jit grouped_topk.cuh kernel here.
             from sglang.kernels.ops.moe.moe_fused_gate import moe_fused_gate as jit_gate
 
+            global _hc_router_pad_request, _hc_router_pad_masked
+            pad_rows = _hc_router_pad_request
+            _hc_router_pad_request = None
+            _hc_router_pad_masked = pad_rows is not None
             return jit_gate(
                 gating_output,
                 correction_bias.to(torch.float32),
@@ -2377,6 +2388,7 @@ def biased_grouped_topk_gpu(
                     routed_scaling_factor if routed_scaling_factor is not None else 1.0
                 ),
                 apply_routed_scaling_factor_on_output=apply_routed_scaling_factor_on_output,
+                num_token_non_padded=pad_rows,
                 **_dp_pad_rows_gate_kwargs(dp_pad_rows),
             )
         elif (
@@ -3134,6 +3146,18 @@ def select_experts(
                     and num_shared_topk_slots == 0
                 ),
             )
+            global _hc_router_pad_request, _hc_router_pad_masked
+            _hc_router_pad_masked = False
+            _hc_router_pad_request = (
+                num_token_non_padded
+                if (
+                    _HC_MOE_GLUE
+                    and expert_location_dispatch_info is None
+                    and not routing_overridden
+                    and num_shared_topk_slots == 0
+                )
+                else None
+            )
             topk_weights, topk_ids = biased_grouped_topk(
                 hidden_states=hidden_states,
                 gating_output=router_logits,
@@ -3147,7 +3171,11 @@ def select_experts(
                 apply_routed_scaling_factor_on_output=apply_routed_scaling_factor_on_output,
                 **({"dp_pad_rows": dp_pad_rows} if dp_pad_rows is not None else {}),
             )
-            padded_rows_masked = route_quant_handoff.take_padded_rows_masked()
+            padded_rows_masked = route_quant_handoff.take_padded_rows_masked() or (
+                _hc_router_pad_masked
+            )
+            _hc_router_pad_request = None
+            _hc_router_pad_masked = False
     elif torch_native and custom_routing_function is None:
         fold_scale_after_routing = True
         topk_weights, topk_ids = fused_topk_native(

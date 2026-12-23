@@ -39,6 +39,11 @@ GATE_POLL_SECONDS = 20
 GATE_MAX_WAIT_SECONDS = 900
 # The pr-gate.yml step that runs only when it skips the caller's tests.
 GATE_SKIP_STEP = "Skip tests"
+# The fork's pr-ci-requested.yml gate, which skips a whole optional suite before
+# check-changes when the PR lacks `run-ci` or the suite's opt-in label. Its
+# skip step is named "Waiting for <label>".
+CI_REQUESTED_JOB = "ci-requested / labels"
+CI_REQUESTED_SKIP_STEP_PREFIX = "Waiting for "
 
 
 def load_permissions(user_login):
@@ -109,8 +114,19 @@ def job_skipped_tests(job):
     )
 
 
+def _ci_requested_skipped(job):
+    return job.name == CI_REQUESTED_JOB and any(
+        step.name.startswith(CI_REQUESTED_SKIP_STEP_PREFIX)
+        and step.conclusion == "success"
+        for step in job.steps
+    )
+
+
 def skipped_at_gate(run):
-    return any(job_skipped_tests(job) for job in run.jobs())
+    """True if pr-gate or the fork's ci-requested gate skipped this run's tests."""
+    return any(
+        job_skipped_tests(job) or _ci_requested_skipped(job) for job in run.jobs()
+    )
 
 
 def can_approve(gh_repo, user_login, user_perms):

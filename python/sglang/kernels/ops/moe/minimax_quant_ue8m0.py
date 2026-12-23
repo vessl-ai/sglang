@@ -65,3 +65,78 @@ def per_token_quant_fp8_ue8m0_scatter(
     _jit_scatter_module(group_size, int(topk)).per_token_quant_ue8m0_scatter(
         x, gateup_input, gateup_input_scale, src2dst, topk_ids, int(topk), int(m_max)
     )
+
+
+@cache_once
+def _jit_dispatch_scatter_module(group_size: int, topk: int) -> Module:
+    args = make_cpp_args(group_size, topk, is_arch_support_pdl())
+    return load_jit(
+        "hc_dispatch_quant_scatter",
+        *args,
+        cuda_files=["minimax/per_token_quant_ue8m0.cuh"],
+        cuda_wrappers=[
+            (
+                "hc_dispatch_quant_scatter",
+                f"hc_dispatch_quant_scatter<{args}>",
+            ),
+        ],
+    )
+
+
+_dispatch_counters: dict = {}
+
+
+def _dispatch_counter(device: torch.device, num_experts: int):
+    """Persistent slot counter + ticket the kernel leaves zeroed after each call.
+
+    Allocated outside CUDA-graph capture so every graph shares one buffer; the
+    model warms up eagerly before capture, so the first call is never captured.
+    """
+    key = (device, num_experts)
+    buf = _dispatch_counters.get(key)
+    if buf is None:
+        if torch.cuda.is_current_stream_capturing():
+            raise RuntimeError(
+                "SGLANG_HC_MOE_GLUE: first dispatch call must run before graph capture"
+            )
+        buf = torch.zeros(num_experts + 1, dtype=torch.int32, device=device)
+        _dispatch_counters[key] = buf
+    return buf[:num_experts], buf[num_experts:]
+
+
+def dispatch_quant_fp8_ue8m0_scatter(
+    x: torch.Tensor,
+    topk_ids: torch.Tensor,
+    num_local_experts: int,
+    expert_start: int,
+    m_max: int,
+    gateup_input: torch.Tensor,
+    gateup_input_scale: torch.Tensor,
+    group_size: int = 128,
+):
+    """fused_moe_dispatch_index + per_token_quant_fp8_ue8m0_scatter in one kernel.
+
+    Returns ``(masked_m, src2dst)`` with the same meaning as
+    ``fused_moe_dispatch_index``; the gate-up input rows and scale bytes it
+    writes are the ones ``per_token_quant_fp8_ue8m0_scatter`` writes.
+    """
+    num_tokens, topk = topk_ids.shape
+    masked_m = torch.empty(num_local_experts, device=x.device, dtype=torch.int32)
+    src2dst = torch.empty((num_tokens, topk), device=x.device, dtype=torch.int32)
+    if num_tokens == 0:
+        masked_m.zero_()
+        return masked_m, src2dst.view(-1)
+    counter, ticket = _dispatch_counter(x.device, num_local_experts)
+    _jit_dispatch_scatter_module(group_size, int(topk)).hc_dispatch_quant_scatter(
+        x,
+        gateup_input,
+        gateup_input_scale,
+        src2dst,
+        topk_ids,
+        masked_m,
+        counter,
+        ticket,
+        int(expert_start),
+        int(m_max),
+    )
+    return masked_m, src2dst.view(-1)

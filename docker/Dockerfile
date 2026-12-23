@@ -5,7 +5,14 @@ ARG ENABLE_SGL_NVIDIA_MEGA=1
 # MSA has no versioned release yet; pin a commit with the multi-head q8kv4 indexer,
 # strided cache views, and the SGLang monokernel plugin.
 ARG MSA_COMMIT=1e7bf76f26a5f53cfc2d4d297e1ec2e40955e431
+# Applied on top of MSA_COMMIT (empty for none): MiniMax-AI/MSA#21, faster Q8KV4 prefill
+# attention (K1 pipeline, TMA-ring combine). Drop once MSA_COMMIT contains it.
+ARG MSA_CHERRY_PICK=59f79ac702732348acbf74757a1b39eb586f8c44
 ARG CUDA_VERSION=13.4.1
+
+# Set FRAMEWORK_BASE_IMAGE to reuse a published framework image. The final
+# stage checks its installed dependencies against python/pyproject.toml.
+ARG FRAMEWORK_BASE_IMAGE=framework
 ARG UV_VERSION=latest
 ARG PYTHON_VERSION=3.12
 # AWS EFA userspace (libfabric, aws-ofi-nccl), see scripts/install_efa.sh.
@@ -581,7 +588,7 @@ COPY docker/configs/opt/.gitconfig /opt/sglang/.gitconfig
 COPY docker/configs/.zshrc /root/.zshrc
 
 # Fix Trivy-reported CVEs
-# pip:             urllib3 (CVE-2025-43859), pillow (CVE-2026-25990)
+# pip:             urllib3 (CVE-2025-43859)
 # binutils family: CVE-2025-{1147,1148,3198,5244,5245,7545,7546,8225,11082,11083,11412,11413,11414,11494,11839,11840}
 # libgnutls30t64:  CVE-2025-{9820,14831}
 # libpam:          CVE-2024-10963
@@ -589,9 +596,15 @@ COPY docker/configs/.zshrc /root/.zshrc
 # libtasn1-6:      CVE-2025-13151
 # dpkg:            CVE-2025-6297
 RUN --mount=type=cache,target=/root/.cache/uv \
-    uv pip install --upgrade "urllib3>=2.6.3" "pillow>=12.1.1"
+    uv pip install --upgrade "urllib3>=2.6.3"
+# Magma's daily scan sets this to the published image whose Ubuntu packages have
+# fixes. A new value re-runs the upgrade below instead of reusing its cached layer.
+ARG UBUNTU_UPDATES_SINCE=none
 RUN --mount=type=cache,target=/var/cache/apt,id=framework-apt \
     apt-get update && apt-get install -y --only-upgrade \
+    apt libapt-pkg6.0t64 login passwd \
+    dbus dbus-bin dbus-daemon dbus-session-bus-common dbus-system-bus-common dbus-user-session libdbus-1-3 \
+    libc-bin libc-dev-bin libc6 libc6-dev locales \
     binutils binutils-common binutils-x86-64-linux-gnu libbinutils \
     libctf0 libctf-nobfd0 libgprofng0 libsframe1 \
     libgnutls30t64 \
@@ -623,7 +636,7 @@ ADD --keep-git-dir=true ${SGL_NVIDIA_MEGA_REPO}#${SGL_NVIDIA_MEGA_REF} /src/
 
 FROM mega_source_${ENABLE_SGL_NVIDIA_MEGA} AS mega_source
 
-FROM framework AS framework_final
+FROM ${FRAMEWORK_BASE_IMAGE} AS framework_final
 
 ARG BRANCH_TYPE
 ARG BUILD_TYPE
@@ -656,12 +669,18 @@ RUN if [ "$BRANCH_TYPE" = "local" ]; then \
     fi \
     && rm -rf /tmp/local_src
 
+# A shallow fork checkout may lack upstream release tags. Let the builder
+# pass the version it resolved from the full history to setuptools-scm.
+ARG SETUPTOOLS_SCM_PRETEND_VERSION_FOR_SGLANG
+
 # Editable install (fast - dependencies already installed via constraints)
 # Clean up __pycache__/tests/pyc in same RUN to avoid writing ~28k files to layer
 # The Cargo cache mounts keep the crates fetched for the Rust extensions out of the image.
 RUN --mount=type=cache,target=/root/.cache/uv \
     --mount=type=cache,target=/root/.cargo/registry \
     --mount=type=cache,target=/root/.cargo/git \
+    --mount=type=cache,target=/sgl-workspace/sglang/rust/target \
+    --mount=type=cache,target=/sgl-workspace/sglang/rust/sglang-radix-tree/target \
     cd /sgl-workspace/sglang \
     && uv pip install --no-deps -e "python[${BUILD_TYPE}]" \
     && kernels lock python \
@@ -723,6 +742,7 @@ RUN --mount=type=bind,from=mega_source,source=/src,target=/tmp/mega-src \
 # Its MSA-v1 monokernel plugin (integrations/sglang) serves --enable-nvidia-megakernel, inert
 # unless a server passes the flag; commits that predate the plugin skip it.
 ARG MSA_COMMIT
+ARG MSA_CHERRY_PICK
 RUN --mount=type=cache,target=/root/.cache/pip \
     set -eu; \
     if [ -z "${MSA_COMMIT}" ]; then \
@@ -733,6 +753,11 @@ RUN --mount=type=cache,target=/root/.cache/pip \
         git -C /sgl-workspace/minimax-msa remote add origin https://github.com/MiniMax-AI/MSA.git; \
         git -C /sgl-workspace/minimax-msa fetch --depth 1 origin "${MSA_COMMIT}"; \
         git -C /sgl-workspace/minimax-msa checkout --detach FETCH_HEAD; \
+        if [ -n "${MSA_CHERRY_PICK}" ]; then \
+            git -C /sgl-workspace/minimax-msa fetch --depth 2 origin "${MSA_CHERRY_PICK}"; \
+            git -C /sgl-workspace/minimax-msa -c user.name=sglang -c user.email=sglang@localhost \
+                cherry-pick "${MSA_CHERRY_PICK}"; \
+        fi; \
         git -C /sgl-workspace/minimax-msa submodule update --init --recursive; \
         python3 -m pip install --no-deps -e /sgl-workspace/minimax-msa; \
         test -f /sgl-workspace/minimax-msa/third_party/cutlass/include/cutlass/cutlass.h; \
@@ -748,8 +773,38 @@ assert any(e.name == 'msa' for e in entry_points(group='sglang.srt.plugins')), '
         fi; \
     fi
 
+# The editable install above is --no-deps: every dependency comes from the stage
+# underneath. When that stage is an external FRAMEWORK_BASE_IMAGE built from an
+# older commit, a dependency added or bumped since then is simply absent and the
+# build still succeeds, failing as an ImportError only once the server starts.
+# Assert the environment against the source's own dependency list instead.
+COPY docker/check_base_deps.py /usr/local/bin/sglang-check-base-deps
+RUN python3 /usr/local/bin/sglang-check-base-deps \
+    --pyproject /sgl-workspace/sglang/python/pyproject.toml \
+    --extras "${BUILD_TYPE}"
+
+# Flax 0.10.0 ships an uncompiled Rust example alongside the Python package.
+RUN site=$(python3 -c 'import sysconfig; print(sysconfig.get_path("purelib"))') \
+    && if [ -d "$site/flax-0.10.0.dist-info" ] && [ -f "$site/flaxlib/src/lib.rs" ]; then \
+        rm -r "$site/flaxlib"; \
+    fi
+
+# Omit the vulnerable EFA counter sampler bundled with both Nsight tools.
+RUN find /opt/nvidia -type f -path '/opt/nvidia/nsight-*/plugins/efa_metrics/nic_sampler' -print -delete
+
 # Set workspace directory
 WORKDIR /sgl-workspace/sglang
+
+# One fresh process per SM/profile because JIT factories memoize their modules.
+# Run the same profile again with an empty writable cache and compilation forbidden.
+ARG SGLANG_JIT_TARGETS="80:deepseek-v4.1-flash"
+RUN --network=none set -eu; \
+    if [ "$BRANCH_TYPE" = "local" ]; then \
+        for target in ${SGLANG_JIT_TARGETS}; do \
+            python3 -B docker/precompile_jit.py "$target"; \
+            python3 -B docker/precompile_jit.py "$target" --verify; \
+        done; \
+    fi
 
 # Keep build provenance at the end so metadata changes do not invalidate build layers.
 ARG SGLANG_BUILD_COMMIT=unknown

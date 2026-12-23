@@ -1,5 +1,6 @@
 """CPU regressions for PP ticket ordering, admission, and buffer ownership."""
 
+import json
 import pickle
 import tempfile
 import threading
@@ -9,6 +10,7 @@ from contextlib import contextmanager, nullcontext
 from dataclasses import replace
 from pathlib import Path
 from queue import Queue
+from types import SimpleNamespace
 from unittest.mock import Mock, call, patch
 
 import torch
@@ -16,6 +18,7 @@ import torch
 from sglang.srt.environ import envs
 from sglang.srt.managers.cache_controller import PrefetchAck
 from sglang.srt.managers.kv_hints import KvHintsEnvelope
+from sglang.srt.mem_cache import cache_observer
 from sglang.srt.mem_cache.base_prefix_cache import (
     CacheRequestHandle,
     CacheRequestOutcome,
@@ -46,6 +49,9 @@ register_cpu_ci(est_time=9, suite="base-a-test-cpu")
 # The pool schema a hit query over stages holding only the KV host pool
 # reduces: the host pools some stage registers.
 _SCHEMA = [str(PoolName.KV)]
+# The hit reduce: the vote, the pool schema, then the cut slot, which is sent
+# whether or not SGLANG_CACHE_OBS is on.
+_PACKED = 1 + len(_SCHEMA) + 1
 
 
 @contextmanager
@@ -381,7 +387,7 @@ class TestPPPrefetchTicket(CustomTestCase):
                 def reduce_hits(tensor, op, groups):
                     self.assertEqual(op, torch.distributed.ReduceOp.MIN)
                     self.assertEqual(groups, c.prefetch_hits_sync_groups)
-                    self.assertEqual(tensor.numel(), 1 + len(_SCHEMA))
+                    self.assertEqual(tensor.numel(), _PACKED)
                     self.assertEqual(tensor[0].item(), 8)
                     self.assertEqual(c.mem_pool_host.alloc.call_count, len(votes) + 1)
                     votes.append(tensor[0].item())
@@ -455,7 +461,7 @@ class TestPPPrefetchTicket(CustomTestCase):
                     def reduce_hits(tensor, op, groups):
                         self.assertEqual(op, torch.distributed.ReduceOp.MIN)
                         self.assertEqual(groups, ["pp", "tp"])
-                        self.assertEqual(tensor.numel(), 1 + len(_SCHEMA))
+                        self.assertEqual(tensor.numel(), _PACKED)
                         local_votes.append(tensor[0].item())
                         c.mem_pool_host.alloc.assert_called_once_with(
                             local_hit, pool=PoolName.KV
@@ -555,7 +561,7 @@ class TestPPPrefetchTicket(CustomTestCase):
                         def reduce_hits(tensor, op, groups):
                             self.assertEqual(op, torch.distributed.ReduceOp.MIN)
                             self.assertEqual(groups, c.prefetch_hits_sync_groups)
-                            self.assertEqual(tensor.numel(), 1 + len(_SCHEMA))
+                            self.assertEqual(tensor.numel(), _PACKED)
                             local_votes.append(tensor[0].item())
                             kv_index = 1 + _SCHEMA.index(PoolName.KV)
                             self.assertEqual(
@@ -643,6 +649,74 @@ class TestPPPrefetchTicket(CustomTestCase):
         self.assertEqual(len(operation.hash_value), free_pages)
         self.assertFalse(operation.is_terminated())
 
+    def test_cache_obs_flags_a_vote_cut_before_the_reduce(self):
+        """SGLANG_CACHE_OBS. A stage that zeroes or cuts its vote before the
+        MIN (below prefetch_threshold, a failed host allocation, or a peer
+        stage's cut) still reports its L3 KV pages, so the prefetch record
+        must call the restorable prefix unknown, not a missing state."""
+        obs = cache_observer.reset_cache_observer_for_test(True)
+        self.addCleanup(setattr, cache_observer, "_OBSERVER", None)
+        obs._special, obs._role, obs.summary_s = {}, "prefill", 1e9
+        c, cache = self.c, self.cache
+        cache.page_size = 4
+        allocate = c.mem_pool_host.alloc.side_effect
+        # name, local hit, threshold, host allocation works, peer vote and
+        # peer cut slot (1 = no cut), flagged, l3_state_miss
+        for name, hit, threshold, alloc_ok, peer, peer_slot, cut, miss in (
+            ("below_threshold", 4, 8, True, 8, 1, True, None),
+            ("alloc_failure", 8, 4, False, 8, 1, True, None),
+            ("peer_cut", 8, 4, True, 4, 0, True, None),
+            ("no_cut", 8, 4, True, 8, 1, False, 0),
+        ):
+            with self.subTest(name=name):
+                c.prefetch_threshold = threshold
+                c._storage_hit_query.side_effect = lambda operation, hit=hit: (
+                    self.query_hits(operation, hit)
+                )
+                c.mem_pool_host.alloc.side_effect = (
+                    allocate if alloc_ok else (lambda size, **_: None)
+                )
+                packed = []
+
+                def reduce_hits(tensor, op, groups, peer=peer, peer_slot=peer_slot):
+                    self.assertEqual(tensor.numel(), _PACKED)
+                    packed.append(tensor.tolist())
+                    tensor[0] = min(tensor[0].item(), peer)
+                    tensor[-1] = min(tensor[-1].item(), peer_slot)
+
+                c._all_reduce.side_effect = reduce_hits
+                self.assertTrue(self.submit(name).decision)
+                self.run_commands()
+                operation = c.pp_prefetch_states[name].operation
+                # The stage's KV pages go into the reduce whatever it voted.
+                self.assertEqual(packed[0][1], hit // 4)
+                local_cut = name in ("below_threshold", "alloc_failure")
+                self.assertEqual(packed[0][-1], 0 if local_cut else 1)
+                self.assertEqual(operation.obs_host_capped, cut)
+
+                info = UnifiedRadixCache._prefetch_observation(
+                    cache, operation, "revoked", 0, 0
+                )
+                self.assertEqual(info["l3_kv_pages"], hit // 4)
+                self.assertEqual(info.get("host_capped", False), cut)
+                obs.on_prefetch(name, info)
+                finished = SimpleNamespace(
+                    rid=name,
+                    bootstrap_room=None,
+                    origin_input_ids=array("q", [1]),
+                    output_ids=array("q"),
+                    finished=lambda: True,
+                    finished_reason=None,
+                )
+                with patch.object(cache_observer, "logger") as log:
+                    obs.on_release(finished)
+                (line,) = [
+                    json.loads(logged.args[1])
+                    for logged in log.info.call_args_list
+                    if logged.args[0] == "CACHEOBS %s"
+                ]
+                self.assertEqual(line["l3_state_miss"], miss)
+
     def test_local_miss_or_query_error_completes_before_next_ticket(self):
         """A stage miss/error must complete admission without breaking ACK order."""
         c, cache = self.c, self.cache
@@ -681,7 +755,7 @@ class TestPPPrefetchTicket(CustomTestCase):
                 def reduce_hits(tensor, op, groups):
                     self.assertEqual(op, torch.distributed.ReduceOp.MIN)
                     self.assertEqual(groups, ["pp", "tp"])
-                    self.assertEqual(tensor.numel(), 1 + len(_SCHEMA))
+                    self.assertEqual(tensor.numel(), _PACKED)
                     local_votes.append(tensor[0].item())
                     if tensor[0].item():
                         self.assertEqual(c.mem_pool_host.alloc.call_args.args, (8,))
@@ -931,7 +1005,9 @@ class TestPPPrefetchTicket(CustomTestCase):
         c._all_reduce.assert_called_once()
         packed, op, groups = c._all_reduce.call_args.args
         self.assertEqual(packed[0].item(), 0)
-        self.assertEqual(packed.numel(), 1 + len(_SCHEMA))
+        self.assertEqual(packed.numel(), _PACKED)
+        # The cut slot says this stage cut, with SGLANG_CACHE_OBS off too.
+        self.assertEqual(packed[-1].item(), 0)
         self.assertEqual(op, torch.distributed.ReduceOp.MIN)
         self.assertEqual(groups, c.prefetch_hits_sync_groups)
         c.mem_pool_host.free.assert_not_called()
@@ -963,7 +1039,7 @@ class TestPPPrefetchTicket(CustomTestCase):
 
                 def reduce_hits(tensor, op, groups):
                     self.assertEqual(tensor[0].item(), 8)
-                    self.assertEqual(tensor.numel(), 1 + len(_SCHEMA))
+                    self.assertEqual(tensor.numel(), _PACKED)
                     self.assertEqual(op, torch.distributed.ReduceOp.MIN)
                     self.assertEqual(groups, c.prefetch_hits_sync_groups)
                     c.mem_pool_host.alloc.assert_called_once_with(8, pool=PoolName.KV)

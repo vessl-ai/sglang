@@ -5,6 +5,12 @@ import triton
 import triton.language as tl
 from triton.language.extra import libdevice
 
+from sglang.kernels.ops.quantization.fp8_e4m3_sw import (
+    SW_FP8,
+    e4m3fn_to_f32,
+    f32_to_e4m3fn,
+)
+
 
 @triton.jit
 def fp4_quant_blocks(
@@ -18,7 +24,10 @@ def fp4_quant_blocks(
     amax = tl.max(tl.abs(vb), axis=1)
     if COMPRESSED_KV:
         scale = tl.minimum(tl.maximum(amax * (1.0 / 6.0), 2.0**-9), 448.0)
-        scale = scale.to(tl.float8e4nv).to(tl.float32)
+        if SW_FP8:
+            scale = e4m3fn_to_f32(f32_to_e4m3fn(scale))
+        else:
+            scale = scale.to(tl.float8e4nv).to(tl.float32)
         s = tl.div_rn(vb, scale[:, None])
     else:
         amax = tl.maximum(amax, AMAX_FLOOR) * (1.0 / 6.0)
@@ -48,10 +57,11 @@ def _store_fp4_row(x_ptr, codes_ptr, scales_ptr, src, dst, D: tl.constexpr):
     tl.store(
         codes_ptr + dst * (D // 2) + tl.arange(0, D // 2), (lo | (hi << 4)).to(tl.uint8)
     )
-    tl.store(
-        scales_ptr + dst * (D // 16) + tl.arange(0, D // 16),
-        scale.to(tl.float8e4nv).to(tl.uint8, bitcast=True),
-    )
+    if SW_FP8:
+        scale_code = f32_to_e4m3fn(scale)
+    else:
+        scale_code = scale.to(tl.float8e4nv).to(tl.uint8, bitcast=True)
+    tl.store(scales_ptr + dst * (D // 16) + tl.arange(0, D // 16), scale_code)
 
 
 @triton.jit

@@ -84,6 +84,14 @@ else:
     _legacy_silu_and_mul = None
 
 
+def _contig_act_quant_rows_per_cta(half_n: int) -> int:
+    """Rows of the fused activation and quantization kernel per CTA: a power of
+    two that keeps a CTA at 512 threads (a row uses half_n / 8) or one row. One
+    row per CTA leaves the block scheduler, not memory, as the bound."""
+    rows = min(8, max(1, 4096 // half_n))
+    return 1 << (rows.bit_length() - 1)
+
+
 def _silu_and_mul_clamp(
     input: torch.Tensor, out: torch.Tensor, gemm1_clamp_limit: float
 ) -> torch.Tensor:
@@ -463,6 +471,19 @@ class DeepGemmRunnerCore(MoeRunnerCore):
                 raise ValueError("limit-only clamp does not support silu_mul_keep_fp32")
             if self.use_swizzle:
                 raise ValueError("swizzle is not supported with gemm1_clamp_limit")
+        # The opt-in path must equal the unfused activation + quantization pair,
+        # which stores the activation in BF16.
+        self.rounds_contig_act_quant = (
+            envs.SGLANG_DEEPGEMM_FUSED_CONTIG_ACT_QUANT.get()
+            and not _is_musa
+            and not self.use_swizzle
+            and not config.silu_mul_keep_fp32
+        )
+        self.fuses_contig_act_quant = (
+            self.use_swizzle
+            or config.silu_mul_keep_fp32
+            or self.rounds_contig_act_quant
+        )
 
     def run(
         self,
@@ -706,7 +727,7 @@ class DeepGemmRunnerCore(MoeRunnerCore):
             )
             del gateup_output
             del down_input
-        elif self.use_swizzle or self.config.silu_mul_keep_fp32:
+        elif self.fuses_contig_act_quant:
             swiglu_limit_arg: Optional[float] = self.swiglu_limit
             use_contig_swizzle = self.use_swizzle and not running_state.get(
                 "deepep_v2_disable_contig_swizzle", False
@@ -734,6 +755,8 @@ class DeepGemmRunnerCore(MoeRunnerCore):
                 transposed=deep_gemm_wrapper.DEEPGEMM_SCALE_UE8M0,
                 swiglu_limit=swiglu_limit_arg,
                 swizzle=use_contig_swizzle,
+                round_to_bf16=self.rounds_contig_act_quant,
+                rows_per_cta=_contig_act_quant_rows_per_cta(N // 2),
             )
             del gateup_output
         else:
@@ -1249,6 +1272,10 @@ def pre_permute_standard_to_deep_gemm(
         dispatch_output.topk_output,
     )
     topk_weights, topk_ids, _ = topk_output
+    # SGLANG_HC_MOE_GLUE: the dispatcher left the ids global.
+    dispatch_expert_start = getattr(dispatch_output, "local_expert_start", None)
+    if dispatch_expert_start is not None:
+        expert_start = dispatch_expert_start
     pre_quant = dispatch_output.hidden_states_pre_quant
     # SM120's DeepGEMM grouped GEMM consumes standard-layout activations only.
     # Feeding it the shared masked/swizzled layout does not raise -- it silently
@@ -1263,6 +1290,16 @@ def pre_permute_standard_to_deep_gemm(
     hidden_states_dtype = hidden_states.dtype
     hidden_states_device = hidden_states.device
     hidden_states_ref = hidden_states
+
+    # Rows the CP MoE FP8 gather already quantized (SGLANG_HC_CP_MOE_FP8):
+    # strided views into its payload, in the layout this runner quantizes to.
+    from sglang.srt.models.deepseek_common.hc_cp_moe_fp8 import CpUe8m0PreQuant
+
+    cp_pre_quant = pre_quant if isinstance(pre_quant, CpUe8m0PreQuant) else None
+    if cp_pre_quant is not None and (
+        not deep_gemm_wrapper.DEEPGEMM_SCALE_UE8M0 or quant_info.use_mxfp8
+    ):
+        raise RuntimeError("CP MoE FP8 gather needs DeepGEMM UE8M0 FP8 experts")
 
     if (
         pre_quant is None
@@ -1323,13 +1360,21 @@ def pre_permute_standard_to_deep_gemm(
     block_e = deep_gemm_wrapper.get_contiguous_layout_alignment(
         num_assignments, num_experts
     )
-    all_tokens = _get_compact_all_tokens(num_assignments, num_experts, block_e)
 
     tokens_per_expert, unused_masked_dst = fused_moe_dispatch_index(
         topk_ids, num_experts, 1, expert_start=expert_start
     )
     dispose_tensor(unused_masked_dst)
     valid_tokens_per_expert = tokens_per_expert
+    if (
+        num_experts < runner_config.num_experts
+        and not torch.cuda.is_current_stream_capturing()
+    ):
+        # DeepGEMM computes the -1 rows too, so the graph-static bound below
+        # would run every rank over all assignments, not just its experts'.
+        all_tokens = int((ceil_div(tokens_per_expert, block_e) * block_e).sum().item())
+    else:
+        all_tokens = _get_compact_all_tokens(num_assignments, num_experts, block_e)
     if _is_cuda:
         tokens_per_expert = pad_expert_counts(tokens_per_expert, block_e, all_tokens)
     else:
@@ -1363,6 +1408,8 @@ def pre_permute_standard_to_deep_gemm(
         )
 
         block_k = quant_info.block_shape[1] if quant_info.block_shape else 128
+        if cp_pre_quant is not None and block_k != 128:
+            raise RuntimeError(f"CP MoE FP8 gather quantized by 128, not {block_k}")
         if pre_quant is not None:
             packed_input_source, packed_input_source_scale = pre_quant
         else:
@@ -1423,7 +1470,8 @@ def pre_permute_standard_to_deep_gemm(
         expert_alignment=block_e,
         expert_start=expert_start,
     )
-    # A prequantized input is borrowed: a separate shared expert may still read it.
+    # A prequantized input is borrowed: a separate shared expert may still read
+    # it, and freeing one view of a CP-gathered payload frees the payload.
     if pre_quant is None and packed_input_source is not hidden_states:
         dispose_tensor(packed_input_source)
     if pre_quant is None and packed_input_source_scale is not None:
@@ -1441,6 +1489,12 @@ def pre_permute_standard_to_deep_gemm(
     running_state["src2dst"] = src2dst
     running_state["all_tokens"] = all_tokens
     running_state["contiguous_layout_alignment"] = block_e
+    # CP-gathered rows are the CP ranks' equal blocks in rank order.
+    running_state["hc_cp_rank_rows"] = (
+        hidden_states_shape[0] // get_parallel().attn_cp_size
+        if cp_pre_quant is not None
+        else None
+    )
 
     return DeepGemmRunnerInput(
         hidden_states=packed_input,
@@ -1518,6 +1572,41 @@ def post_permute_deep_gemm_to_standard(
     topk_weights = running_state["topk_weights"]
 
     src2dst = running_state["src2dst"]
+    scale = (
+        runner_config.routed_scaling_factor
+        if runner_config.routed_scaling_factor is not None
+        else 1.0
+    )
+
+    from sglang.srt.models.deepseek_common import hc_cp_moe_rs
+
+    if hc_cp_moe_rs.active(running_state):
+        output, check = hc_cp_moe_rs.combine(
+            runner_output.hidden_states,
+            src2dst,
+            topk_weights,
+            runner_config.top_k,
+            hidden_states_shape[0],
+            hidden_states_shape[1],
+            scale,
+            hidden_states_dtype,
+            hidden_states_device,
+            running_state["hc_cp_rank_rows"],
+        )
+        if check:
+            post_reorder_deepgemm(
+                runner_output.hidden_states,
+                output,
+                src2dst,
+                topk_ids,
+                topk_weights,
+                runner_config.top_k,
+                hidden_states_shape[0],
+                hidden_states_shape[1],
+                scale,
+            )
+        dispose_tensor(runner_output.hidden_states)
+        return StandardCombineInput(hidden_states=output)
 
     if runner_config.no_combine:
         # Unweighted [tokens, top_k, hidden] routes; remote (-1) slots stay 0.

@@ -3,6 +3,7 @@ from __future__ import annotations
 import concurrent.futures
 import functools
 import logging
+import os
 import time
 from array import array
 from contextlib import contextmanager, nullcontext
@@ -76,6 +77,7 @@ from sglang.srt.layers.attention.dsv4.dsv41_sparse import (
     DeepseekV41Indexer,
 )
 from sglang.srt.layers.attention.dsv4.indexer import C4Indexer
+from sglang.srt.layers.attention.dsv4.sm80_compat import is_sm80_dsv4
 from sglang.srt.layers.attention.dsv4.v41_indexer.scoring import index_q_and_weights
 from sglang.srt.layers.attention.graph_utils import (
     pad_with_zero_rows,
@@ -527,37 +529,36 @@ def _apply_wo_a_bf16_matmul(
         )
         and _hip.wo_a_split_k_allowed()
     )
-    if (
-        (
-            fast_path
-            and _is_cuda
-            and (
-                (
-                    is_decode
-                    and o.shape[0] == 1
-                    and (get_platform().is_blackwell or get_platform().is_sm90)
-                )
-                or (
-                    is_target_verify
-                    and 0 < o.shape[0] <= 384
-                    and get_platform().is_blackwell
-                )
-                or (
-                    is_prefill
-                    and 4096 <= o.shape[0] <= 65536
-                    and get_platform().is_blackwell
-                )
+    fast_prefill = (
+        ((fast_path and _is_cuda and get_platform().is_blackwell) or hip_fast_path)
+        and is_prefill
+        and 4096 <= o.shape[0] <= 65536
+    )
+    small_batch = (
+        fast_path
+        and _is_cuda
+        and (
+            (
+                is_decode
+                and o.shape[0] == 1
+                and (get_platform().is_blackwell or get_platform().is_sm90)
+            )
+            or (
+                is_target_verify
+                and 0 < o.shape[0] <= 384
+                and get_platform().is_blackwell
             )
         )
-        or hip_decode_verify
-        or (hip_fast_path and is_prefill and 4096 <= o.shape[0] <= 65536)
-    ) and (
-        o.shape[1:] == (2, 4096)
-        and wo_a.shape == (2, 1024, 4096)
+    ) or hip_decode_verify
+    groups, group_dim = o.shape[1:]
+    # The decode and verify kernels exist for two 4096-wide groups only; the
+    # prefill bmm takes any group count.
+    if ((small_batch and (groups, group_dim) == (2, 4096)) or fast_prefill) and (
+        wo_a.shape == (groups, 1024, group_dim)
         and o.dtype == wo_a.dtype == torch.bfloat16
         and o.stride(2) == 1
-        and o.stride(1) == 4096
-        and o.stride(0) >= 8192
+        and o.stride(1) == group_dim
+        and o.stride(0) >= groups * group_dim
         and wo_a.is_contiguous()
     ):
         if is_decode and o.shape[0] == 1:
@@ -1010,6 +1011,16 @@ bcg_deepseek_v4_exit_late_layer_tail = eager_on_graph(
 )
 
 
+def _sm80_decode_real_heads() -> bool:
+    import os as _os_r3
+
+    return (
+        _os_r3.environ.get("SGLANG_SM80_DECODE_REAL_HEADS", "0").lower()
+        in ("1", "true")
+        and envs.SGLANG_SM120_FLASHMLA_BACKEND.get() == "triton"
+    )
+
+
 class MqaAttentionBase(nn.Module):
     # Class-level defaults for subclasses that read them without running __init__.
     wo_a_fp8: bool = False
@@ -1271,7 +1282,10 @@ class MqaAttentionBase(nn.Module):
             if not is_npu_arch35():
                 return self.n_local_heads
 
-        if get_platform().is_sm120:
+        if get_platform().is_sm120 or is_sm80_dsv4():
+            # [0015] SM80 Triton decode takes any head count; the 64-head zero pad only serves FlashMLA's h_q specialization.
+            if is_sm80_dsv4() and _sm80_decode_real_heads():
+                return self.n_local_heads
             # Prefill already accepts the native per-rank query width.
             if num_tokens > SM120_DECODE_MAX_TOKENS:
                 return self.n_local_heads
@@ -2877,7 +2891,6 @@ class MQALayer(MqaAttentionBase):
             kernel_num_heads = 64 if self.n_local_heads <= 64 else 128
         elif (
             self.is_dsv41
-            and not self.q_head_norm
             and get_token_to_kv_pool().uniform_fp8
             and self.n_local_heads in (8, 16, 32, 64, 128)
         ):
@@ -3496,25 +3509,30 @@ class DeepseekV4DecoderLayerBase(nn.Module):
         # The original FP32 parameters stay intact for small rows and invariant mode.
         self._hc_attn_tf32_parts = self._hc_ffn_tf32_parts = None
         self._hc_attn_bf16_parts = self._hc_ffn_bf16_parts = None
+        # [C2] SM80: the bf16x3 compensated projection is plain tl.dot (no DeepGEMM), opt-in via SGLANG_R2_MHC_STATS_BF16X3.
+        _r2_mhc_sm80 = is_sm80_dsv4() and os.environ.get(
+            "SGLANG_R2_MHC_STATS_BF16X3", "0"
+        ).lower() in ("1", "true")
         if (
             self.hc_pre_from_prev_sublayer
             and (
                 get_platform().is_sm100
                 or get_platform().is_sm90
                 or get_platform().is_sm120
+                or _r2_mhc_sm80
             )
             and self.hc_attn_fn.shape == (24, 20480)
-            and envs.SGLANG_OPT_DEEPGEMM_HC_PRENORM.get()
+            and (envs.SGLANG_OPT_DEEPGEMM_HC_PRENORM.get() or _r2_mhc_sm80)
             and getattr(self.config, "model_type", None) == "deepseek_v41"
             and not is_batch_invariant_mode_enabled()
         ):
             from sglang.kernels.ops.layernorm.mhc import split_bf16_hc_weight
 
-            if get_platform().is_sm90 or get_platform().is_sm120:
+            if get_platform().is_sm90 or get_platform().is_sm120 or _r2_mhc_sm80:
                 # Hopper's compensated projection does not require DeepGEMM.
                 # SM120 takes the same pure-Triton route: the tf32 branch below
                 # is less accurate on this card, and it builds parts at every
-                # row count.
+                # row count. SM80 takes it opt-in.
                 self._hc_attn_bf16_parts = split_bf16_hc_weight(self.hc_attn_fn.data)
                 self._hc_ffn_bf16_parts = split_bf16_hc_weight(self.hc_ffn_fn.data)
             else:

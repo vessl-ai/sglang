@@ -4,7 +4,11 @@ from __future__ import annotations
 
 import logging
 from functools import partial
+from os import getenv
 from typing import TYPE_CHECKING
+
+import triton
+import triton.language as tl
 
 from sglang.kernels.ops.attention.dsa.metadata import (
     fused_dsa_decode_metadata,
@@ -26,6 +30,57 @@ if TYPE_CHECKING:
 _is_hip = is_hip()
 
 logger = logging.getLogger(__name__)
+
+
+_BOUNDED_DRAFT_COPY = getenv("SGLANG_HC_BOUNDED_DRAFT_DSA_COPY") == "1"
+
+
+@triton.jit
+def _copy_kpool_draft_table(
+    src,
+    dst,
+    cache_seqlens,
+    width: tl.constexpr,
+    src_stride: tl.constexpr,
+    dst_stride: tl.constexpr,
+    page_span: tl.constexpr,
+    splits: tl.constexpr,
+    block_size: tl.constexpr,
+):
+    row = tl.program_id(0)
+    split = tl.program_id(1)
+    live_tokens = tl.load(cache_seqlens + row)
+    # Match the range initialized by the fused KPool decode precompute.
+    written_tokens = tl.cdiv(live_tokens, 128) * 128
+    length = tl.minimum(tl.cdiv(written_tokens, page_span), width)
+    row = row.to(tl.int64)
+    for block in range(split, tl.cdiv(length, block_size), splits):
+        columns = block * block_size + tl.arange(0, block_size)
+        values = tl.load(src + row * src_stride + columns, columns < length, other=0)
+        tl.store(dst + row * dst_stride + columns, values, columns < length)
+
+
+def _copy_kpool_draft_metadata(bs, metadata, precomputed):
+    metadata.cache_seqlens_int32[:bs].copy_(precomputed.cache_seqlens)
+    metadata.cu_seqlens_k[1 : bs + 1].copy_(precomputed.cu_seqlens_k[1:])
+    metadata.dsa_cache_seqlens_int32[:bs].copy_(precomputed.dsa_cache_seqlens)
+    metadata.dsa_cu_seqlens_k[1 : bs + 1].copy_(precomputed.dsa_cu_seqlens_k[1:])
+
+    for src, dst, page_span, block_size in (
+        (precomputed.page_indices, metadata.page_table_1, 1, 1024),
+        (precomputed.real_page_table, metadata.real_page_table, 64, 256),
+    ):
+        _copy_kpool_draft_table[(bs, 16)](
+            src,
+            dst,
+            precomputed.cache_seqlens,
+            src.shape[1],
+            src.stride(0),
+            dst.stride(0),
+            page_span,
+            16,
+            block_size,
+        )
 
 
 def kpool_metadata_fusion_supported(kpool, page_size, topk):
@@ -74,6 +129,19 @@ class DSAMetadataManagementMixin:
             )
 
     def _copy_base_replay_buffers(self, bs, metadata, precomputed, forward_mode):
+        if (
+            _BOUNDED_DRAFT_COPY
+            and self.experimental_kpool_metadata_fusion
+            and self.speculative_num_steps > 1
+            and self.topk == 1
+            and self.real_page_span == 64
+            and self.dsa_decode_impl == "trtllm"
+            and forward_mode.is_decode_or_idle()
+            and bs > 0
+        ):
+            _copy_kpool_draft_metadata(bs, metadata, precomputed)
+            return
+
         # Track whether fused kernel succeeded
         fused_kernel_succeeded = False
 

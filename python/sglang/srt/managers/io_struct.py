@@ -1407,6 +1407,11 @@ class TokenizedGenerateReqInput(BaseReq, kw_only=True):
     external_cache_store_start: Optional[int] = None
     # Append fields to preserve positional IPC compatibility with the Rust frontend.
     decision_layout: Optional[List[int]] = None
+    # Cache-policy clock stamp (time.monotonic() on attention-TP rank 0, set
+    # just before the request is broadcast to the other ranks), so
+    # every rank reads the same value. A defaulted tail field: None unless
+    # SGLANG_CACHE_POLICY_STATS=1.
+    cache_ts: Optional[float] = None
 
     def wrap_pickle_fields(self):
         self.mm_inputs = wrap_object_fields_as_pickle(self.mm_inputs)

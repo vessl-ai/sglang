@@ -722,8 +722,9 @@ class TestDcpStorage(unittest.TestCase):
             schema = cc._host_pool_schema(cc.prefetch_hits_sync_groups)
 
             def reduce(tensor, op, groups, peer=peer, schema=schema):
-                # Restorable flags lead; per-pool verdicts trail them.
-                self.assertEqual(tensor.numel(), peer.numel() + len(schema))
+                # Restorable flags lead; per-pool verdicts and the cut slot
+                # trail them.
+                self.assertEqual(tensor.numel(), peer.numel() + len(schema) + 1)
                 self.assertEqual(op, torch.distributed.ReduceOp.MIN)
                 tensor[: peer.numel()] = torch.minimum(tensor[: peer.numel()], peer)
 

@@ -1024,6 +1024,8 @@ class RustUnifiedTreeCore(UnifiedTreeCoreInterface):
             value = torch.tensor(
                 _radix_key_buffer(key), dtype=torch.int64, device=self.device
             )
+        # No local view of the key: a kept exception would pin it and make a
+        # later in-place extend of the request's ids raise BufferError.
         # Shared identity marks inheritance;
         # equal-but-distinct salts use the explicit path.
         has_request_cache_salt = (
@@ -1399,6 +1401,123 @@ class RustUnifiedTreeCore(UnifiedTreeCoreInterface):
 
     def dfs_weight_order(self, node_ids: Sequence[NodeId]) -> list[int]:
         return self._binding.dfs_weight_order(list(node_ids))
+
+    # ---- Placement-policy statistics (stage 1) ----
+
+    def policy_methods(self) -> frozenset:
+        """The policy methods this adapter defines and the loaded binding
+        has: each forwards to the binding method of the same name, so a
+        module built before a method existed lacks it although the adapter
+        defines it (an overlay whose Python is newer than its .so)."""
+        return frozenset(
+            name for name in super().policy_methods() if hasattr(self._binding, name)
+        )
+
+    def policy_abi(self) -> Optional[int]:
+        """The ABI version the loaded module exports (None for a module
+        built before it did)."""
+        return getattr(bindings, "CACHE_POLICY_ABI", None)
+
+    def set_policy_params(
+        self,
+        enabled: bool,
+        export_evictions: bool,
+        half_life_s: float,
+        gap_alpha: float,
+        evicted_cap: int,
+    ) -> None:
+        self._binding.set_policy_params(
+            bool(enabled),
+            bool(export_evictions),
+            float(half_life_s),
+            float(gap_alpha),
+            int(evicted_cap),
+        )
+
+    def set_policy_clock(self, now: float) -> float:
+        return self._binding.set_policy_clock(float(now))
+
+    def record_policy_admission(
+        self,
+        last_visited: Optional[NodeId],
+        fallback: NodeId,
+        key_len: int,
+        continuation: Optional[tuple[int, Sequence[int]]] = None,
+    ) -> Optional[tuple]:
+        if continuation is not None:
+            continuation = (int(continuation[0]), list(continuation[1]))
+        return self._binding.record_policy_admission(
+            last_visited, fallback, int(key_len), continuation
+        )
+
+    def record_policy_release(self, node_id: NodeId, tail: int) -> bool:
+        return self._binding.record_policy_release(node_id, int(tail))
+
+    def policy_stats_of(self, node_id: NodeId) -> Optional[tuple]:
+        return self._binding.policy_stats_of(node_id)
+
+    def policy_stats_snapshot(self, top_k: int) -> tuple:
+        return self._binding.policy_stats_snapshot(int(top_k))
+
+    def take_policy_evicted_stats(self) -> tuple[list[tuple], int]:
+        rows, dropped = self._binding.take_policy_evicted_stats()
+        # The core keys components by its own ids; report the tree's.
+        tree = self._ids.tree
+        return [(r[0], tree(r[1]), *r[2:]) for r in rows], dropped
+
+    def policy_dryrun(
+        self,
+        y_on: float,
+        f_on: int,
+        state_pin_slots: int,
+        kv_pin_tokens_device: int,
+        kv_pin_tokens_host: int,
+        s2_min_fanout: int,
+    ) -> list[int]:
+        return self._binding.policy_dryrun(
+            float(y_on),
+            int(f_on),
+            int(state_pin_slots),
+            int(kv_pin_tokens_device),
+            int(kv_pin_tokens_host),
+            int(s2_min_fanout),
+        )
+
+    def set_policy_rules(
+        self,
+        state_pin: bool,
+        boundary_states: bool,
+        x_s: float,
+        y_on: float,
+        y_off: float,
+        f_on: int,
+        f_off: int,
+        state_pin_slots: int,
+        pin_cost_bonus: float,
+    ) -> None:
+        self._binding.set_policy_rules(
+            bool(state_pin),
+            bool(boundary_states),
+            float(x_s),
+            float(y_on),
+            float(y_off),
+            int(f_on),
+            int(f_off),
+            int(state_pin_slots),
+            float(pin_cost_bonus),
+        )
+
+    def policy_recompute_state_pins(self) -> tuple:
+        return self._binding.policy_recompute_state_pins()
+
+    def policy_rule_counters(self) -> list[int]:
+        return self._binding.policy_rule_counters()
+
+    def policy_pin_flags(self, node_id: NodeId) -> Optional[int]:
+        return self._binding.policy_pin_flags(node_id)
+
+    def policy_mark_boundary(self, node_id: NodeId) -> bool:
+        return self._binding.policy_mark_boundary(node_id)
 
     def commit_hicache_transfers(
         self,

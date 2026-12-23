@@ -9,6 +9,7 @@ import torch.nn.functional as F
 from einops import rearrange
 from transformers import PretrainedConfig
 
+from sglang.srt.distributed import get_attn_tp_group
 from sglang.srt.layers.attention.dsa.dsa_indexer import (
     DUAL_STREAM_TOKEN_THRESHOLD,
     rotate_activation,
@@ -70,6 +71,7 @@ from sglang.srt.model_executor.runner_backend_utils.breakable_cuda_graph import 
 )
 from sglang.srt.model_executor.runner_utils import capture_mode
 from sglang.srt.runtime_context import get_device, get_exec
+from sglang.srt.utils.log_utils import print_info_once
 
 logger = logging.getLogger(__name__)
 
@@ -178,6 +180,9 @@ class IndexerKPool(MultiPlatformOp):
         self.index_kpool = config.index_kpool
         self.index_kpool_always_select_tail = config.index_kpool_always_select_tail
         self.index_kpool_compress = config.index_kpool_compress
+        self.trim_decode_padding = envs.SGLANG_ENABLE_KPOOL_DECODE_UNPAD.get()
+        if self.trim_decode_padding:
+            print_info_once("KPool decode padding exclusion enabled")
 
         assert (
             self.index_kpool > 1
@@ -450,6 +455,15 @@ class IndexerKPool(MultiPlatformOp):
         if batch == 0:
             return
 
+        seq_lens = metadata.get_seqlens_int32()
+        # Eager draft plans attention before MLP sync pads the projections.
+        if self.trim_decode_padding and seq_lens.shape[0] < batch:
+            assert seq_lens.shape[0] == forward_batch._original_batch_size
+            print_info_once("KPool decode skipped MLP padding rows")
+            batch = seq_lens.shape[0]
+            key = key[:batch]
+            gate_score = gate_score[:batch]
+
         pool = get_token_to_kv_pool()
         if hasattr(pool, "invalidate_index_buffer_for_layer"):
             pool.invalidate_index_buffer_for_layer(layer_id)
@@ -462,7 +476,7 @@ class IndexerKPool(MultiPlatformOp):
             block_tables=metadata.get_page_table_64(),
             req_pool_indices=forward_batch.req_pool_indices[:batch],
             positions=positions[:batch],
-            seq_lens=metadata.get_seqlens_int32()[:batch],
+            seq_lens=seq_lens[:batch],
             out_cache_loc=forward_batch.out_cache_loc[:batch],
             round_scale=self.scale_fmt is not None,
         )
@@ -1138,6 +1152,14 @@ class IndexerKPool(MultiPlatformOp):
             not use_aiter_paged_mqa
             and self._should_use_tilelang_paged_mqa_logits(q_fp8)
         )
+        write_plan = metadata.attn_metadata.kpool_write_plan
+        grouped = write_plan.grouped_verify if write_plan is not None else None
+        use_grouped = (
+            grouped is not None
+            and not (use_aiter_paged_mqa or use_tilelang_paged_mqa)
+            and n_real == grouped.context_lengths.numel() * write_plan.num_draft_tokens
+            and q_fp8.shape[1:] == (32, 128)
+        )
 
         (
             pool_seqlens,
@@ -1150,10 +1172,24 @@ class IndexerKPool(MultiPlatformOp):
             block_tables=block_tables,
             seqlens_32=seqlens_32,
             blocksize=blocksize,
-            build_schedule_metadata=not (use_aiter_paged_mqa or use_tilelang_paged_mqa),
+            build_schedule_metadata=not (
+                use_grouped or use_aiter_paged_mqa or use_tilelang_paged_mqa
+            ),
         )
         pool_max_seq_len = pool_block_tables.shape[1] * blocksize
-        if use_aiter_paged_mqa:
+        if use_grouped:
+            from flashinfer import fp8_paged_mqa_logits
+
+            logits = fp8_paged_mqa_logits(
+                q_fp8.view(-1, write_plan.num_draft_tokens, *q_fp8.shape[1:]),
+                kv_cache_fp8,
+                weights,
+                grouped.page_table,
+                grouped.context_lengths,
+                grouped.page_table.shape[1] * blocksize,
+                schedule_meta=grouped.schedule,
+            )
+        elif use_aiter_paged_mqa:
             # kpool_fp8_index writes in AITER's tile order, so a row-major reader would misread the cache
             if not aiter_can_use_preshuffle_paged_mqa():
                 raise RuntimeError(
@@ -1258,7 +1294,9 @@ class IndexerKPool(MultiPlatformOp):
                     weights=weights[rows].contiguous(),
                     starts=logits_starts[rows],
                     ends=logits_ends[rows],
-                    clean_logits=True,
+                    # The k-pool top-k reads only each row's own window, so
+                    # filling the rest of the row with -inf is wasted writes.
+                    clean_logits=False,
                 )
             topk_chunk = self._topk_from_kpool_logits(
                 logits=logits,
@@ -1356,23 +1394,63 @@ class IndexerKPool(MultiPlatformOp):
         # The plan's table is req_to_token, indexed by request-pool ID.
         assert page_table_all is None or page_table_row_index_all is not None
 
-        return self._kpool_topk_by_row_chunks(
-            q_fp8=q_fp8,
-            weights=weights,
+        row_split = plan.row_split
+        if row_split is None:
+            return self._kpool_topk_by_row_chunks(
+                q_fp8=q_fp8,
+                weights=weights,
+                kv_fp8=kv_fp8,
+                logits_starts=ks_per_q,
+                logits_ends=ke_per_q,
+                pool_lens=pool_lens,
+                seq_lens=seq_lens_expanded,
+                page_table=page_table_all,
+                page_table_row_index=page_table_row_index_all,
+                topk_offsets=topk_offsets_all,
+                topk_row_starts=ks_per_q,
+                row_chunks=_mqa_logits_row_chunks(
+                    num_rows=n_real, num_cols=total_k_rows, device=device
+                ),
+                out_rows=total_q,
+            )
+        local = slice(row_split.lo, row_split.hi)
+        local_topk = self._kpool_topk_by_row_chunks(
+            q_fp8=q_fp8[local],
+            weights=weights[local],
             kv_fp8=kv_fp8,
-            logits_starts=ks_per_q,
-            logits_ends=ke_per_q,
-            pool_lens=pool_lens,
-            seq_lens=seq_lens_expanded,
-            page_table=page_table_all,
-            page_table_row_index=page_table_row_index_all,
-            topk_offsets=topk_offsets_all,
-            topk_row_starts=ks_per_q,
-            row_chunks=_mqa_logits_row_chunks(
-                num_rows=n_real, num_cols=total_k_rows, device=device
+            logits_starts=ks_per_q[local],
+            logits_ends=ke_per_q[local],
+            pool_lens=pool_lens[local],
+            seq_lens=seq_lens_expanded[local],
+            # Addressed by request-pool ID through the row index, so never sliced.
+            page_table=(
+                page_table_all
+                if page_table_row_index_all is not None
+                else _slice_rows(tensor=page_table_all, rows=local)
             ),
-            out_rows=total_q,
+            page_table_row_index=_slice_rows(
+                tensor=page_table_row_index_all, rows=local
+            ),
+            topk_offsets=_slice_rows(tensor=topk_offsets_all, rows=local),
+            topk_row_starts=ks_per_q[local],
+            row_chunks=_mqa_logits_row_chunks(
+                num_rows=row_split.hi - row_split.lo,
+                num_cols=total_k_rows,
+                device=device,
+            ),
+            out_rows=None,
         )
+        # Rows past n_real are padding, as on the unsplit path.
+        topk_result = torch.full(
+            (total_q, local_topk.shape[1]),
+            -1,
+            dtype=local_topk.dtype,
+            device=local_topk.device,
+        )
+        get_attn_tp_group().all_gatherv(
+            local_topk, sizes=row_split.rows_per_rank, output=topk_result[:n_real]
+        )
+        return topk_result
 
     def _get_topk_ragged_kpool(
         self,

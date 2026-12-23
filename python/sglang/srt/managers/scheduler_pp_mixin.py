@@ -43,6 +43,7 @@ from sglang.srt.managers.utils import (
     pp_output_rows_to_host,
     pp_output_rows_to_lists,
 )
+from sglang.srt.mem_cache.cache_policy import tick_cache_policy
 from sglang.srt.mem_cache.kv.alloc.chain import ChainAllocator
 from sglang.srt.mem_cache.kv.alloc.invariants import STAGE_CAPACITY_AGREEMENT
 from sglang.srt.mem_cache.unified_radix_cache import UnifiedRadixCache
@@ -554,6 +555,7 @@ class SchedulerPPMixin:
                     ),
                 )
                 self._process_hicache_events()
+                tick_cache_policy(self)
                 batch = None
                 if self.pause_state.may_launch():
                     prefill_plan = self.get_new_batch_prefill(self.running_batch)

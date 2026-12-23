@@ -32,9 +32,13 @@ Linear chain only (dspark γ chain, topk<=1).
 
 from __future__ import annotations
 
+import os
+
 import torch
 import triton
 import triton.language as tl
+from triton.experimental import gluon
+from triton.experimental.gluon import language as gl
 
 from sglang.kernels.arch import current_arch
 
@@ -42,6 +46,299 @@ from sglang.kernels.arch import current_arch
 # bit-identical, re-tune freely.
 KDA_FOLD_BLOCK_V = 8
 KDA_FOLD_BLOCK_V_SM107 = 16
+
+# SGLANG_HC_KDA_FOLD_GLUON=1: fold with kda_replayssm_fold_gluon_kernel. One
+# CTA owns GLUON_BV V columns over all 128 K, computes each step's normalised
+# k and exp(gk) once per CTA (the Triton kernel repeats it per 8 columns), and
+# sums S.k mostly inside a thread. Same math, different fp32 summation order:
+# about 4 in 1e6 output elements differ by one bf16 ulp; error against an fp64
+# fold is unchanged.
+KDA_FOLD_GLUON = os.environ.get("SGLANG_HC_KDA_FOLD_GLUON", "0") == "1"
+KDA_FOLD_GLUON_BV = int(os.environ.get("SGLANG_HC_KDA_FOLD_GLUON_BV", "64"))
+KDA_FOLD_GLUON_WARPS = int(os.environ.get("SGLANG_HC_KDA_FOLD_GLUON_WARPS", "4"))
+# Steps whose normalised k / exp(gk) / v / beta are staged in smem at once.
+KDA_FOLD_GLUON_CHUNK = 8
+# Triton 3.9 renamed shared_memory_descriptor._reinterpret to reinterpret.
+_SMEM_REINTERPRET_PUBLIC = gl.constexpr(
+    hasattr(gl.shared_memory_descriptor, "reinterpret")
+)
+
+
+@gluon.jit
+def _ffma2(a, b, c):
+    """a * b + c on adjacent register pairs as one packed f32x2 FMA (SM100)."""
+    return gl.inline_asm_elementwise(
+        asm="""{
+        .reg .b64 ra, rb, rc, rd;
+        mov.b64 ra, {$2, $3};
+        mov.b64 rb, {$4, $5};
+        mov.b64 rc, {$6, $7};
+        fma.rn.f32x2 rd, ra, rb, rc;
+        mov.b64 {$0, $1}, rd;
+        }""",
+        constraints="=r,=r,r,r,r,r,r,r",
+        args=[a, b, c],
+        dtype=gl.float32,
+        is_pure=True,
+        pack=2,
+    )
+
+
+@gluon.jit
+def _fmul2(a, b):
+    return gl.inline_asm_elementwise(
+        asm="""{
+        .reg .b64 ra, rb, rd;
+        mov.b64 ra, {$2, $3};
+        mov.b64 rb, {$4, $5};
+        mul.rn.f32x2 rd, ra, rb;
+        mov.b64 {$0, $1}, rd;
+        }""",
+        constraints="=r,=r,r,r,r,r",
+        args=[a, b],
+        dtype=gl.float32,
+        is_pure=True,
+        pack=2,
+    )
+
+
+@gluon.jit
+def _fold_gluon_load_chunk(base, j: gl.constexpr, o_kc, o_v, K: gl.constexpr):
+    return gl.load(base + o_v[None, :] * K + (j * 32 + o_kc)[:, None]).to(gl.float32)
+
+
+@gluon.jit
+def kda_replayssm_fold_gluon_kernel(
+    h0,
+    rawv_cache,
+    rawk_cache,
+    gk_cache,
+    beta_cache,
+    ssm_state_indices,
+    accept_lens,
+    mamba_track_indices,
+    mamba_steps_to_track,
+    stride_state_slot: gl.constexpr,
+    stride_rawv_slot: gl.constexpr,
+    stride_rawk_slot: gl.constexpr,
+    stride_gk_slot: gl.constexpr,
+    stride_beta_slot: gl.constexpr,
+    stride_state_layer: gl.constexpr,
+    stride_rawv_layer: gl.constexpr,
+    stride_rawk_layer: gl.constexpr,
+    stride_gk_layer: gl.constexpr,
+    stride_beta_layer: gl.constexpr,
+    stride_indices: gl.constexpr,
+    stride_accept: gl.constexpr,
+    stride_track: gl.constexpr,
+    stride_steps: gl.constexpr,
+    H: gl.constexpr,
+    HV: gl.constexpr,
+    K: gl.constexpr,
+    V: gl.constexpr,
+    BV: gl.constexpr,
+    MAX_CACHE_LEN: gl.constexpr,
+    CHUNK: gl.constexpr,
+    USE_QK_L2NORM_IN_KERNEL: gl.constexpr,
+    NULL_BLOCK_ID: gl.constexpr,
+    HAS_TRACK: gl.constexpr,
+    ring_indices,
+    stride_ring: gl.constexpr,
+    SEPARATE_RING_INDEX: gl.constexpr,
+    NUM_WARPS: gl.constexpr,
+):
+    """Same recurrence as kda_replayssm_exact_fold_kernel, laid out for
+    throughput: each thread owns 32 consecutive K of its V columns (four
+    8-row chunks, 4 lanes along K, 8 along V), so the S.k reduction is a
+    32-term in-thread sum plus two shuffles. Per-step normalised k, exp(gk),
+    v and beta are computed once per CTA and staged in smem."""
+    LC: gl.constexpr = gl.BlockedLayout([8, 1], [4, 8], [1, NUM_WARPS], [0, 1])
+    LKC: gl.constexpr = gl.SliceLayout(1, LC)
+    LVC: gl.constexpr = gl.SliceLayout(0, LC)
+    LN: gl.constexpr = gl.BlockedLayout([1, 4], [1, 32], [NUM_WARPS, 1], [1, 0])
+    LNV: gl.constexpr = gl.BlockedLayout([1, 1], [1, 32], [NUM_WARPS, 1], [1, 0])
+    SMEM2: gl.constexpr = gl.SwizzledSharedLayout(1, 1, 1, [1, 0])
+    SMEM1: gl.constexpr = gl.SwizzledSharedLayout(1, 1, 1, [0])
+
+    i_v = gl.program_id(0)
+    i_n = gl.program_id(1)
+    i_hvl = gl.program_id(2)
+    i_layer = (i_hvl // HV).to(gl.int64)
+    i_hv = i_hvl % HV
+    i_h = i_hv // (HV // H)
+    h0 = h0 + i_layer * stride_state_layer
+    rawv_cache = rawv_cache + i_layer * stride_rawv_layer
+    rawk_cache = rawk_cache + i_layer * stride_rawk_layer
+    gk_cache = gk_cache + i_layer * stride_gk_layer
+    beta_cache = beta_cache + i_layer * stride_beta_layer
+
+    state_idx = gl.load(ssm_state_indices + i_n * stride_indices).to(gl.int64)
+    if state_idx <= NULL_BLOCK_ID:
+        return
+    if SEPARATE_RING_INDEX:
+        ring_idx = gl.load(ring_indices + i_n * stride_ring).to(gl.int64)
+        if ring_idx < 0:
+            return
+    else:
+        ring_idx = state_idx
+    n_commit = gl.load(accept_lens + i_n * stride_accept).to(gl.int32)
+    if n_commit <= 0:
+        return
+    if HAS_TRACK:
+        track_idx = gl.load(mamba_track_indices + i_n * stride_track).to(gl.int64)
+        track_step = gl.load(mamba_steps_to_track + i_n * stride_steps).to(gl.int32)
+    else:
+        track_idx = NULL_BLOCK_ID
+        track_step = -1
+
+    o_kc = gl.arange(0, 32, layout=LKC)
+    o_v = i_v * BV + gl.arange(0, BV, layout=LVC)
+    p_h = h0 + state_idx * stride_state_slot + i_hv * V * K
+    b_h0 = _fold_gluon_load_chunk(p_h, 0, o_kc, o_v, K)
+    b_h1 = _fold_gluon_load_chunk(p_h, 1, o_kc, o_v, K)
+    b_h2 = _fold_gluon_load_chunk(p_h, 2, o_kc, o_v, K)
+    b_h3 = _fold_gluon_load_chunk(p_h, 3, o_kc, o_v, K)
+
+    base_k = rawk_cache + ring_idx * stride_rawk_slot + i_h * MAX_CACHE_LEN * K
+    base_v = rawv_cache + ring_idx * stride_rawv_slot + i_hv * MAX_CACHE_LEN * V
+    base_g = gk_cache + ring_idx * stride_gk_slot + i_hv * MAX_CACHE_LEN * K
+    base_b = beta_cache + ring_idx * stride_beta_slot + i_hv * MAX_CACHE_LEN
+
+    s_k = gl.allocate_shared_memory(gl.float32, [CHUNK, K], SMEM2)
+    s_g = gl.allocate_shared_memory(gl.float32, [CHUNK, K], SMEM2)
+    s_v = gl.allocate_shared_memory(gl.float32, [CHUNK, BV], SMEM2)
+    s_b = gl.allocate_shared_memory(gl.float32, [CHUNK, BV], SMEM2)
+    if _SMEM_REINTERPRET_PUBLIC:
+        r_k = s_k.reinterpret(gl.float32, [CHUNK, K], SMEM1)
+        r_g = s_g.reinterpret(gl.float32, [CHUNK, K], SMEM1)
+        r_v = s_v.reinterpret(gl.float32, [CHUNK, BV], SMEM1)
+        r_b = s_b.reinterpret(gl.float32, [CHUNK, BV], SMEM1)
+    else:
+        r_k = s_k._reinterpret(gl.float32, [CHUNK, K], SMEM1)
+        r_g = s_g._reinterpret(gl.float32, [CHUNK, K], SMEM1)
+        r_v = s_v._reinterpret(gl.float32, [CHUNK, BV], SMEM1)
+        r_b = s_b._reinterpret(gl.float32, [CHUNK, BV], SMEM1)
+
+    t_n = gl.arange(0, CHUNK, layout=gl.SliceLayout(1, LN))
+    o_kn = gl.arange(0, K, layout=gl.SliceLayout(0, LN))
+    t_nv = gl.arange(0, CHUNK, layout=gl.SliceLayout(1, LNV))
+    o_vn = i_v * BV + gl.arange(0, BV, layout=gl.SliceLayout(0, LNV))
+    for c0 in range(0, n_commit, CHUNK):
+        m_n = (c0 + t_n < n_commit)[:, None]
+        b_kr = gl.load(
+            base_k + (c0 + t_n)[:, None] * K + o_kn[None, :], mask=m_n, other=0.0
+        ).to(gl.float32)
+        if USE_QK_L2NORM_IN_KERNEL:
+            b_kr = b_kr / (gl.sqrt(gl.sum(b_kr * b_kr, axis=1) + 1e-6))[:, None]
+        b_gr = gl.load(
+            base_g + (c0 + t_n)[:, None] * K + o_kn[None, :], mask=m_n, other=0.0
+        ).to(gl.float32)
+        s_k.store(b_kr)
+        s_g.store(gl.exp(b_gr))
+        m_nv = (c0 + t_nv < n_commit)[:, None]
+        b_vr = gl.load(
+            base_v + (c0 + t_nv)[:, None] * V + o_vn[None, :], mask=m_nv, other=0.0
+        ).to(gl.float32)
+        b_br = gl.load(base_b + c0 + t_nv, mask=c0 + t_nv < n_commit, other=0.0).to(
+            gl.float32
+        )
+        b_br2, b_vr = gl.broadcast(b_br[:, None], b_vr)
+        s_v.store(b_vr)
+        s_b.store(b_br2)
+        gl.barrier()
+        n_here = gl.minimum(n_commit - c0, CHUNK)
+        for i in range(0, n_here):
+            row_k = r_k.index(i)
+            row_g = r_g.index(i)
+            b_h0 = _fmul2(
+                b_h0, gl.broadcast(row_g.slice(0, 32).load(LKC)[:, None], b_h0)[0]
+            )
+            b_p = _fmul2(
+                b_h0, gl.broadcast(row_k.slice(0, 32).load(LKC)[:, None], b_h0)[0]
+            )
+            b_h1 = _fmul2(
+                b_h1, gl.broadcast(row_g.slice(32, 32).load(LKC)[:, None], b_h1)[0]
+            )
+            b_p = _ffma2(
+                b_h1, gl.broadcast(row_k.slice(32, 32).load(LKC)[:, None], b_h1)[0], b_p
+            )
+            b_h2 = _fmul2(
+                b_h2, gl.broadcast(row_g.slice(64, 32).load(LKC)[:, None], b_h2)[0]
+            )
+            b_p = _ffma2(
+                b_h2, gl.broadcast(row_k.slice(64, 32).load(LKC)[:, None], b_h2)[0], b_p
+            )
+            b_h3 = _fmul2(
+                b_h3, gl.broadcast(row_g.slice(96, 32).load(LKC)[:, None], b_h3)[0]
+            )
+            b_p = _ffma2(
+                b_h3, gl.broadcast(row_k.slice(96, 32).load(LKC)[:, None], b_h3)[0], b_p
+            )
+            b_v = r_v.index(i).load(LVC)
+            b_v -= gl.sum(b_p, 0)
+            b_v *= r_b.index(i).load(LVC)
+            b_vb = gl.broadcast(b_v[None, :], b_h0)[0]
+            # k is re-read from smem rather than kept live across the reduction.
+            b_h0 = _ffma2(
+                gl.broadcast(row_k.slice(0, 32).load(LKC)[:, None], b_h0)[0], b_vb, b_h0
+            )
+            b_h1 = _ffma2(
+                gl.broadcast(row_k.slice(32, 32).load(LKC)[:, None], b_h1)[0],
+                b_vb,
+                b_h1,
+            )
+            b_h2 = _ffma2(
+                gl.broadcast(row_k.slice(64, 32).load(LKC)[:, None], b_h2)[0],
+                b_vb,
+                b_h2,
+            )
+            b_h3 = _ffma2(
+                gl.broadcast(row_k.slice(96, 32).load(LKC)[:, None], b_h3)[0],
+                b_vb,
+                b_h3,
+            )
+            if HAS_TRACK:
+                if (c0 + i == track_step) and (track_idx > NULL_BLOCK_ID):
+                    p_t = h0 + track_idx * stride_state_slot + i_hv * V * K
+                    gl.store(
+                        p_t + o_v[None, :] * K + (0 + o_kc)[:, None],
+                        b_h0.to(h0.dtype.element_ty),
+                    )
+                    gl.store(
+                        p_t + o_v[None, :] * K + (32 + o_kc)[:, None],
+                        b_h1.to(h0.dtype.element_ty),
+                    )
+                    gl.store(
+                        p_t + o_v[None, :] * K + (64 + o_kc)[:, None],
+                        b_h2.to(h0.dtype.element_ty),
+                    )
+                    gl.store(
+                        p_t + o_v[None, :] * K + (96 + o_kc)[:, None],
+                        b_h3.to(h0.dtype.element_ty),
+                    )
+        gl.barrier()
+
+    gl.store(p_h + o_v[None, :] * K + (0 + o_kc)[:, None], b_h0.to(h0.dtype.element_ty))
+    gl.store(
+        p_h + o_v[None, :] * K + (32 + o_kc)[:, None], b_h1.to(h0.dtype.element_ty)
+    )
+    gl.store(
+        p_h + o_v[None, :] * K + (64 + o_kc)[:, None], b_h2.to(h0.dtype.element_ty)
+    )
+    gl.store(
+        p_h + o_v[None, :] * K + (96 + o_kc)[:, None], b_h3.to(h0.dtype.element_ty)
+    )
+
+
+def _fold_gluon_ok(K, V):
+    return (
+        KDA_FOLD_GLUON
+        and K == 128
+        and V % KDA_FOLD_GLUON_BV == 0
+        and KDA_FOLD_GLUON_BV % (8 * KDA_FOLD_GLUON_WARPS) == 0
+        # packed f32x2 FMA in _ffma2/_fmul2 needs sm_100+
+        and torch.cuda.get_device_capability()[0] >= 10
+    )
 
 
 @triton.jit
@@ -296,10 +593,14 @@ def commit_kda_replayssm_spec_all_layers(
     num_layers, num_slots, HV, V, K = checkpoint_state.shape
     B = ssm_state_indices.shape[0]
     BK = triton.next_power_of_2(K)
-    block_v = (
-        KDA_FOLD_BLOCK_V_SM107 if current_arch().is_sm(10, 7) else KDA_FOLD_BLOCK_V
-    )
-    BV = min(triton.next_power_of_2(V), block_v)
+    use_gluon = _fold_gluon_ok(K, V)
+    if use_gluon:
+        BV = KDA_FOLD_GLUON_BV
+    else:
+        block_v = (
+            KDA_FOLD_BLOCK_V_SM107 if current_arch().is_sm(10, 7) else KDA_FOLD_BLOCK_V
+        )
+        BV = min(triton.next_power_of_2(V), block_v)
     grid = (triton.cdiv(V, BV), B, HV * num_layers)
     has_track = mamba_track_indices is not None and mamba_steps_to_track is not None
     if has_track:
@@ -312,6 +613,48 @@ def commit_kda_replayssm_spec_all_layers(
         steps_t = accept_lens
         stride_track = 0
         stride_steps = 0
+    if use_gluon:
+        kda_replayssm_fold_gluon_kernel[grid](
+            checkpoint_state,
+            rawv_cache,
+            rawk_cache,
+            gk_cache,
+            beta_cache,
+            ssm_state_indices,
+            accept_lens,
+            track_idx_t,
+            steps_t,
+            checkpoint_state.stride(1),
+            rawv_cache.stride(1),
+            rawk_cache.stride(1),
+            gk_cache.stride(1),
+            beta_cache.stride(1),
+            checkpoint_state.stride(0),
+            rawv_cache.stride(0),
+            rawk_cache.stride(0),
+            gk_cache.stride(0),
+            beta_cache.stride(0),
+            ssm_state_indices.stride(0),
+            accept_lens.stride(0),
+            stride_track,
+            stride_steps,
+            H=num_k_heads,
+            HV=HV,
+            K=K,
+            V=V,
+            BV=BV,
+            MAX_CACHE_LEN=max_cache_len,
+            CHUNK=KDA_FOLD_GLUON_CHUNK,
+            USE_QK_L2NORM_IN_KERNEL=use_qk_l2norm_in_kernel,
+            NULL_BLOCK_ID=null_block_id,
+            HAS_TRACK=has_track,
+            ring_indices=ssm_state_indices if ring_indices is None else ring_indices,
+            stride_ring=0 if ring_indices is None else ring_indices.stride(0),
+            SEPARATE_RING_INDEX=ring_indices is not None,
+            NUM_WARPS=KDA_FOLD_GLUON_WARPS,
+            num_warps=KDA_FOLD_GLUON_WARPS,
+        )
+        return
     kda_replayssm_exact_fold_kernel[grid](
         checkpoint_state,
         rawv_cache,

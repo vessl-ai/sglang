@@ -60,4 +60,5 @@ TOOL_CALL_PARSER_NAMES = [
     "response_template",
     "xing4_0",
     "zyphra_xml",
+    "solar_open2",
 ]

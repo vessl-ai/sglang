@@ -105,6 +105,7 @@ from sglang.srt.mem_cache.base_prefix_cache import (
     CacheRequestOutcome,
     window_sub_pool_of,
 )
+from sglang.srt.mem_cache.cache_policy import tick_cache_policy
 from sglang.srt.mem_cache.common import (
     checkpoint_kv_cache,
     kv_to_page_indices,
@@ -1075,6 +1076,7 @@ class SchedulerDisaggregationPrefillMixin:
         self._process_hicache_events(
             should_retry_storage_prefetch=should_retry_storage_prefetch
         )
+        tick_cache_policy(self)
         if self.enable_hicache_storage:
             self.yield_storage_prefetch()
 

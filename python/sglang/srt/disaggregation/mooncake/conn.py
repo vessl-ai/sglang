@@ -23,6 +23,8 @@ from sglang.srt.disaggregation.common.conn import (
     CommonKVManager,
     CommonKVReceiver,
     CommonKVSender,
+    _pp_abort_key,
+    _pp_held_key,
 )
 from sglang.srt.disaggregation.common.head_slice_layout import (
     draft_window_chunk_start,
@@ -268,6 +270,7 @@ class MooncakeKVManager(StagingManagerMixin, CommonKVManager):
     supports_role_switch = True
     # Bootstrap thread defers the ABORT ack until the transfer worker drains.
     supports_deferred_decode_kv_release = True
+    supports_prefill_failure_notice = True
 
     def __init__(
         self,
@@ -3890,6 +3893,49 @@ class MooncakeKVManager(StagingManagerMixin, CommonKVManager):
         else:
             logger.debug(f"Register KVArgs from {mooncake_session_id} successfully")
 
+    def _answer_metadata_for_failed_room(self, room: int, info: TransferInfo) -> bool:
+        """Decode metadata for ``room`` arrived before it was recorded
+        (bootstrap thread): when this prefill already failed the room, answer
+        it and return True, so the caller drops it without opening the room."""
+        return self.answer_failed_room_metadata(
+            room, (info.endpoint, info.dst_port), info.is_dummy
+        )
+
+    def _drop_metadata_for_failed_room(
+        self, room: int, mooncake_session_id: str, info: TransferInfo
+    ) -> None:
+        """Answer decode metadata for a room this prefill already failed and
+        undo what it opened (bootstrap thread).
+
+        Re-checked after the metadata is recorded, so it races safely with a
+        scheduler-thread failure that lands after the check before recording:
+        that thread marks the room failed before it collects the endpoints to
+        tell, so an endpoint is either collected by it or answered here
+        (FailedRoomTable.claim tells each endpoint once).
+        """
+        if not self._answer_metadata_for_failed_room(room, info):
+            return
+        infos = self.transfer_infos.get(room)
+        if infos is not None:
+            infos.pop(mooncake_session_id, None)
+            if not infos:
+                self.transfer_infos.pop(room, None)
+        # A room the metadata opened has no sender to clear it. A live sender's
+        # failed room is Failed and is left to its own clear(). Under the status
+        # lock, so a sender opening the room cannot change it between the check
+        # and the pop; popped as clear() pops it.
+        with self._status_lock:
+            if self.request_status.get(room) != KVPoll.WaitingForInput:
+                return
+            if isinstance(self.request_status, PPConsensusStore):
+                with self._staging_lock:
+                    self.request_status.pop(room, None)
+                    self.request_status.pop(_pp_abort_key(room), None)
+                    self.request_status.pop(_pp_held_key(room), None)
+            else:
+                self.request_status.pop(room, None)
+            self.req_to_decode_prefix_len.pop(room, None)
+
     def _on_transfer(self, info: TransferInfo) -> None:
         room = info.room
         mooncake_session_id = info.mooncake_session_id
@@ -3898,6 +3944,11 @@ class MooncakeKVManager(StagingManagerMixin, CommonKVManager):
             self._reject_decode_without_fan_in(
                 mooncake_session_id, required_dst_info_num
             )
+        if self.failed_rooms is not None and self._answer_metadata_for_failed_room(
+            room, info
+        ):
+            # A failed room: answered, and not reopened.
+            return
         if room not in self.transfer_infos:
             self.transfer_infos[room] = {}
 
@@ -3905,6 +3956,9 @@ class MooncakeKVManager(StagingManagerMixin, CommonKVManager):
         # NOTE: after bootstrapping we can mark the req as waiting for input
         if len(self.transfer_infos[room]) == required_dst_info_num:
             self._on_transfer_info_ready(room)
+        if self.failed_rooms is not None:
+            # The room may have failed since the check above.
+            self._drop_metadata_for_failed_room(room, mooncake_session_id, info)
 
     def _on_prefill_inbound(self, body: PrefillInbound) -> None:
         if isinstance(body, Watermark):

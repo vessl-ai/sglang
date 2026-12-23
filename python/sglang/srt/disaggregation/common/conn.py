@@ -79,6 +79,7 @@ from sglang.srt.disaggregation.common.negotiation import (
     negotiate_versions,
 )
 from sglang.srt.disaggregation.common.utils import AuxDataCodec, TransferKVChunk
+from sglang.srt.disaggregation.failed_rooms import FailedRoomTable
 from sglang.srt.disaggregation.mode import DisaggregationMode
 from sglang.srt.disaggregation.pp_consensus_store import PPConsensusStore
 from sglang.srt.disaggregation.utils import (
@@ -257,12 +258,16 @@ class SendRecord:
     page move can tell when the engine is done with one send's rows; and the
     sends held until decode's transfer info is complete."""
 
-    __slots__ = ("queued", "finished", "held")
+    __slots__ = ("queued", "finished", "held", "held_dropped")
 
     def __init__(self) -> None:
         self.queued = 0
         self.finished = 0
         self.held: Optional[list] = None
+        # Held sends dropped instead of queued (a failed or cleared room, or a
+        # dummy rank without transfer info): counted in `queued` but never seen
+        # by the worker. Read only by the prefill failure notice.
+        self.held_dropped = 0
 
 
 class CommonKVManager(BaseKVManager):
@@ -297,6 +302,11 @@ class CommonKVManager(BaseKVManager):
     # Sender reports transfer_latency_s (first enqueue -> Success). Otherwise
     # the metric keeps its last-chunk fallback, so dashboards do not move.
     reports_transfer_latency: bool = False
+    # Prefill-side failure notice (SGLANG_DISAGGREGATION_NOTIFY_DECODE_ON_PREFILL_FAILURE):
+    # a backend opts in when its decode side applies a pushed Failed status.
+    supports_prefill_failure_notice: bool = False
+    # Rooms this prefill failed; None when the notice is off.
+    failed_rooms: Optional[FailedRoomTable] = None
 
     transfer_backend: Optional[str] = None
     kv_layout: Optional[str] = None
@@ -549,6 +559,51 @@ class CommonKVManager(BaseKVManager):
             raise ValueError(
                 f"Unsupported DisaggregationMode: {self.disaggregation_mode}"
             )
+        self.failed_rooms = self._make_failed_room_table()
+
+    def _make_failed_room_table(self) -> Optional[FailedRoomTable]:
+        """The failed-room table when the prefill failure notice applies to this
+        manager, else None. Logs once, at startup, when the option is set but
+        does not apply, or applies without the deferred decode KV release; raises
+        when the table's TTL or size bound is not positive."""
+        if not envs.SGLANG_DISAGGREGATION_NOTIFY_DECODE_ON_PREFILL_FAILURE.get():
+            return None
+        if self.disaggregation_mode != DisaggregationMode.PREFILL:
+            # Decode applies a pushed Failed status already; nothing to build.
+            return None
+        if not self.supports_prefill_failure_notice:
+            logger.warning(
+                "SGLANG_DISAGGREGATION_NOTIFY_DECODE_ON_PREFILL_FAILURE is set "
+                "but the %s transfer backend does not support it; ignoring it.",
+                self.transfer_backend or type(self).__name__,
+            )
+            return None
+        if self.deferred_bootstrap is not None:
+            logger.warning(
+                "SGLANG_DISAGGREGATION_NOTIFY_DECODE_ON_PREFILL_FAILURE is set "
+                "but has no effect with the prefill_complete decode allocation "
+                "policy, which tells decode of a prefill failure already."
+            )
+            return None
+        if not self.enable_deferred_decode_kv_release:
+            logger.warning(
+                "SGLANG_DISAGGREGATION_NOTIFY_DECODE_ON_PREFILL_FAILURE is set "
+                "without SGLANG_DISAGGREGATION_DEFERRED_DECODE_KV_RELEASE: a room "
+                "that fails while a KV write to decode is in flight is not "
+                "reported, so decode keeps those pages until its waiting timeout."
+            )
+        ttl_s = envs.SGLANG_DISAGGREGATION_FAILED_ROOM_TTL.get()
+        max_entries = envs.SGLANG_DISAGGREGATION_FAILED_ROOM_MAX_ENTRIES.get()
+        if ttl_s <= 0:
+            raise ValueError(
+                f"SGLANG_DISAGGREGATION_FAILED_ROOM_TTL must be positive, got {ttl_s}"
+            )
+        if max_entries <= 0:
+            raise ValueError(
+                "SGLANG_DISAGGREGATION_FAILED_ROOM_MAX_ENTRIES must be positive, "
+                f"got {max_entries}"
+            )
+        return FailedRoomTable(ttl_s=ttl_s, max_entries=max_entries)
 
     @property
     def prefill_dp_rank(self) -> int:
@@ -806,6 +861,7 @@ class CommonKVManager(BaseKVManager):
             held, record.held = record.held, None
             # A dummy rank concludes without transfer info.
             if status == KVPoll.Failed or room not in self.transfer_infos:
+                record.held_dropped += len(held)
                 return
             for kv_chunk in held:
                 self._queue_transfer_chunk(kv_chunk)
@@ -1157,7 +1213,9 @@ class CommonKVManager(BaseKVManager):
                 "and compatible metadata buffers."
             )
 
-    def update_status(self, bootstrap_room: int, status: KVPoll):
+    def update_status(self, bootstrap_room: int, status: KVPoll) -> Optional[KVPoll]:
+        """Returns the room's status just before this call, read under the same
+        lock (None for a room not in the table)."""
         # Bootstrap thread and scheduler thread can both open the same room.
         with self._status_lock:
             current = self.request_status.get(bootstrap_room)
@@ -1173,17 +1231,18 @@ class CommonKVManager(BaseKVManager):
                         self.request_status.pop(_pp_abort_key(bootstrap_room), None)
                         self.request_status.pop(_pp_held_key(bootstrap_room), None)
                     self.request_status[bootstrap_room] = status
-                return
+                return None
             if status != KVPoll.Failed:
                 if current != KVPoll.Failed:
                     # Failed is terminal and sorts lowest, so max() must not see it.
                     self.request_status[bootstrap_room] = max(current, status)
-                return
+                return current
             self.request_status[bootstrap_room] = KVPoll.Failed
             if self.deferred_bootstrap is None:
-                return
+                return current
             notification = self.deferred_bootstrap.fail(bootstrap_room)
         self._notify_bootstrap(bootstrap_room, notification)
+        return current
 
     def send_record(self, bootstrap_room: int) -> SendRecord:
         """The room's send record, created by its first send (scheduler
@@ -1213,6 +1272,21 @@ class CommonKVManager(BaseKVManager):
         """The room's sends queued and finished so far, in queue order."""
         record = (self._send_records or {}).get(bootstrap_room)
         return (0, 0) if record is None else (record.queued, record.finished)
+
+    def sends_in_worker(self, bootstrap_room: int) -> int:
+        """The room's sends handed to the transfer worker and not finished yet.
+        Sends held for transfer info, or dropped while held, never reach the
+        worker and do not count."""
+        with self._status_lock:
+            record = (self._send_records or {}).get(bootstrap_room)
+            if record is None:
+                return 0
+            return (
+                record.queued
+                - record.finished
+                - len(record.held or ())
+                - record.held_dropped
+            )
 
     def _forget_sends(self, bootstrap_room: int) -> None:
         if self._send_records is not None:
@@ -1282,6 +1356,80 @@ class CommonKVManager(BaseKVManager):
         self.deferred_bootstrap.cancel(room)
         if room in self.request_status and self.request_status[room] != KVPoll.Success:
             self.update_status(room, KVPoll.Failed)
+
+    def notify_prefill_failure(
+        self, bootstrap_room: int, reason: str, *, remember: bool = True
+    ) -> None:
+        """Remember that this prefill failed the room and tell the decode
+        endpoints it already knows (prefill side, failure notice on).
+
+        Under ``early`` allocation decode learns of a prefill failure only from
+        a pushed Failed status; without one it holds its pre-allocated KV until
+        its own waiting timeout. Endpoints whose metadata arrives later are
+        answered by ``answer_failed_room_metadata``. Through the table, this
+        path and that one cover each endpoint once; ``conclude_transfer``
+        reports to its own targets as before. With ``remember`` False (a room
+        whose transfer had succeeded) the room is not added to the table and
+        the known endpoints are told without that bookkeeping.
+        """
+        table = self.failed_rooms
+        if table is None:
+            return
+        if remember:
+            table.add(bootstrap_room, reason)
+        targets = self._room_notify_targets(bootstrap_room)
+        if not targets:
+            return
+        if (
+            not self.enable_deferred_decode_kv_release
+            and self.sends_in_worker(bootstrap_room) > 0
+        ):
+            # A send the worker has may still be writing decode's pages (a send
+            # held for transfer info never reached it); without the deferred
+            # release decode would free them under it, so it is not told and
+            # falls back to its waiting timeout. Telling it once the
+            # write drains is not done: abort() and clear() retire the room's
+            # send record and clear() drops its endpoints before the worker
+            # reports the drain, and the room may belong to a new request by
+            # then. The deferred release is the mechanism for this case.
+            # Claim the endpoints untold, so a later clear() (whose send record
+            # is gone by then) does not tell them either.
+            if remember:
+                table.claim(bootstrap_room, targets)
+            return
+        if remember:
+            targets = table.claim(bootstrap_room, targets)
+            if not targets:
+                return
+        self.send_kv_status_message(
+            targets=targets,
+            bootstrap_room=bootstrap_room,
+            status=KVPoll.Failed,
+            failure_reason=reason,
+        )
+
+    def answer_failed_room_metadata(
+        self, bootstrap_room: int, endpoint: Tuple[str, int], is_dummy: bool
+    ) -> bool:
+        """Decode metadata for ``bootstrap_room`` arrived (bootstrap thread).
+        When this prefill already failed the room, answer that endpoint with
+        Failed (and the room's recorded reason) and return True; the caller
+        then drops the metadata instead of reopening the room."""
+        table = self.failed_rooms
+        if table is None:
+            return False
+        reason = table.reason(bootstrap_room)
+        if reason is None:
+            return False
+        # Mirrors _room_notify_targets: a dummy destination expects no status.
+        if not is_dummy and table.claim(bootstrap_room, [endpoint]):
+            self.send_kv_status_message(
+                targets=[endpoint],
+                bootstrap_room=bootstrap_room,
+                status=KVPoll.Failed,
+                failure_reason=reason,
+            )
+        return True
 
     def record_failure(self, bootstrap_room: int, failure_reason: str):
         with self.failure_lock:
@@ -1491,8 +1639,24 @@ class CommonKVManager(BaseKVManager):
                     bootstrap_room, failure_reason or "KV transfer failed"
                 )
 
+        notice = status == KVPoll.Failed and self.failed_rooms is not None
+        if notice:
+            # Failed before the room enters the table: the bootstrap thread's
+            # re-check reads WaitingForInput as a room no sender owns and pops
+            # it, which must never hit this live sender's room.
+            self.update_status(bootstrap_room, KVPoll.Failed)
+            # Decode metadata arriving later for this room is answered at once.
+            # Added before the targets are collected, as the notice paths do,
+            # so metadata the bootstrap thread records meanwhile is answered
+            # there or collected here.
+            self.failed_rooms.add(bootstrap_room, failure_reason)
         if targets is None:
             targets = self._room_notify_targets(bootstrap_room)
+        if notice:
+            # The notice paths do not tell the endpoints told here again. This
+            # message itself goes to every target, as without the notice, also
+            # when the room concludes more than once (a deferred staging chunk).
+            self.failed_rooms.claim(bootstrap_room, targets)
         self.update_status(bootstrap_room, status)
         # Commit before decode hears it, so a retraction recompute of this room
         # waits for the sender's release (see PrefillBootstrapQueue.add); a
@@ -2846,6 +3010,10 @@ class CommonKVManager(BaseKVManager):
 
 
 class CommonKVSender(BaseKVSender):
+    # Failure notice on: abort() already handled the notice for a room that
+    # had succeeded (told decode, or decided not to), so clear() skips it.
+    _failure_notice_handled: bool = False
+
     def __init__(
         self,
         mgr: CommonKVManager,
@@ -2890,6 +3058,8 @@ class CommonKVSender(BaseKVSender):
                 mgr.update_status(bootstrap_room, KVPoll.Failed)
                 self.conclude_state = KVPoll.Failed
                 return
+        if mgr.failed_rooms is not None:
+            mgr.failed_rooms.discard(bootstrap_room)
         if self.kv_mgr.is_dummy_cp_rank:
             # Non-authoritative CP ranks are dummy participants.
             self.kv_mgr.update_status(self.bootstrap_room, KVPoll.WaitingForInput)
@@ -3197,6 +3367,13 @@ class CommonKVSender(BaseKVSender):
             status = self.kv_mgr.request_status.get(self.bootstrap_room)
             if status in (KVPoll.Success, KVPoll.Failed):
                 self.conclude_state = status
+        if (
+            self.conclude_state == KVPoll.Failed
+            and self.kv_mgr.failed_rooms is not None
+        ):
+            with self.kv_mgr.failure_lock:
+                reason = self.kv_mgr.failure_records.get(self.bootstrap_room)
+            self._notify_decode_of_failure(reason)
         # Serialized with update_status and, under PP, the staging counter's _sync
         # (same lock order), so neither writes the room back after the pop.
         with self.kv_mgr._status_lock:
@@ -3228,10 +3405,31 @@ class CommonKVSender(BaseKVSender):
         # Only a failure: the transfer worker already sent Success.
         self.kv_mgr._notify_bootstrap(self.bootstrap_room, notification)
 
+    def _notify_decode_of_failure(self, reason: Optional[str]) -> None:
+        """Failure notice on: remember the failed room and tell the decode
+        endpoints already known, before clear() drops them.
+
+        A failure another rank reported reaches here also when this rank's own
+        transfer succeeded: the room then enters the table and its endpoints
+        get Failed after this rank's Success. That is harmless, as decode fails
+        the request on the other rank's failure anyway."""
+        if (
+            self.kv_mgr.failed_rooms is None
+            or self._failure_notice_handled
+            or self.bootstrap_room not in self.kv_mgr.request_status
+        ):
+            return
+        self.kv_mgr.notify_prefill_failure(
+            self.bootstrap_room, reason or "Prefill failed the request"
+        )
+
     def failure_exception(self):
         self.conclude_state = KVPoll.Failed
         with self.kv_mgr.failure_lock:
             failure_reason = self.kv_mgr.failure_records.pop(self.bootstrap_room, None)
+        # clear() below no longer finds the record: hand decode the real reason
+        # (a bootstrap timeout, say) here.
+        self._notify_decode_of_failure(failure_reason)
         self.clear()
         self.trace_ctx.trace_req_finish()
         raise KVTransferError(
@@ -3270,8 +3468,45 @@ class CommonKVSender(BaseKVSender):
         ):
             return
         self.kv_mgr.record_failure(self.bootstrap_room, ABORT_REASON_REQUEST)
-        self.kv_mgr.update_status(self.bootstrap_room, KVPoll.Failed)
-        if self.kv_mgr.deferred_bootstrap is None:
+        # The prior status is read and Failed set under one lock, so a worker
+        # Success recorded before this point is seen. This narrows the race
+        # with the worker's Success but does not close it: a worker already
+        # past conclude_transfer's Failed check still sends Success, and decode
+        # then gets both statuses, as without the notice.
+        prior_status = self.kv_mgr.update_status(self.bootstrap_room, KVPoll.Failed)
+        if self.kv_mgr.failed_rooms is None:
+            prior_status = None
+        if prior_status is not None:
+            # Failure notice on (it is never on with deferred_bootstrap). Before
+            # _retire_sends: the notice reads the room's in-flight sends.
+            with self.kv_mgr.failure_lock:
+                reason = self.kv_mgr.failure_records.get(
+                    self.bootstrap_room, ABORT_REASON_REQUEST
+                )
+            if prior_status != KVPoll.Success:
+                # Also remember the room, so late decode metadata is answered
+                # at once, and tell each known endpoint once.
+                self.kv_mgr.notify_prefill_failure(self.bootstrap_room, reason)
+            elif self.kv_mgr.enable_staging:
+                # Success reaches here only while a chunk is still counted.
+                # With staging that chunk can be a deferred one decode still
+                # waits for after the Success, so decode is told, as without
+                # the notice (except while a write is in flight without the
+                # deferred release; see notify_prefill_failure). The room
+                # succeeded here, so this path does not remember it as failed:
+                # decode metadata of a later request reusing it must not be
+                # answered Failed. (A room that succeeded here can still enter
+                # the table through a failure another rank reports; see
+                # _notify_decode_of_failure.)
+                self.kv_mgr.notify_prefill_failure(
+                    self.bootstrap_room, reason, remember=False
+                )
+                self._failure_notice_handled = True
+            else:
+                # Without staging Success is sent after every write landed:
+                # decode holds complete KV and a late Failed could undo it.
+                self._failure_notice_handled = True
+        elif self.kv_mgr.deferred_bootstrap is None:
             # clear() drops the decode targets without telling decode, which would
             # then hold its preallocated KV until the client gives up.
             self.kv_mgr.send_kv_status_message(

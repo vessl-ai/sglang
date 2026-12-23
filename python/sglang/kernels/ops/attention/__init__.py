@@ -409,7 +409,11 @@ _register_op(
     module="msa_v1.decode_plan",
 )
 
-for _fn in ("fp4_index_logits_paged", "finish_paged_indexer_topk"):
+for _fn in (
+    "fp4_index_logits_paged",
+    "fp4_index_logits_prefill",
+    "finish_paged_indexer_topk",
+):
     _register_op(
         f"attention.{_fn}",
         KernelBackend.TRITON,
@@ -417,6 +421,16 @@ for _fn in ("fp4_index_logits_paged", "finish_paged_indexer_topk"):
         capabilities=CUDA_ONLY,
     )
 del _fn
+register_kernel(
+    KernelSpec(
+        op="attention.fp4_index_logits_prefill_keys_major",
+        backend=KernelBackend.TRITON,
+        target="sglang.kernels.ops.attention.dsv4.fp4_indexer_keys_major:fp4_index_logits_prefill_keys_major",
+        capabilities=frozenset(
+            {CapabilityRequirement.cuda(min_sm=(9, 0), max_sm=(9, 0))}
+        ),
+    )
+)
 
 # Muse Spark QK norm (+ RoPE, + KV store), built per layer: inventoried through
 # its class methods.

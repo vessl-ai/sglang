@@ -47,4 +47,5 @@ REASONING_PARSER_NAMES = [
     "gigachat4",
     "response_template",
     "xing4_0",
+    "solar_open2",
 ]

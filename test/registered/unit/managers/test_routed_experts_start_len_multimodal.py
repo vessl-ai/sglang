@@ -49,6 +49,7 @@ def _request():
         token_ids_logprob_rows=None,
         return_routed_experts=True,
         routed_experts_start_len=-1,
+        sampling_params=MagicMock(repetition_detection=None),
     )
 
 

@@ -458,8 +458,8 @@ __global__ __launch_bounds__(1024, 2) void  // maximize occupancy
   }
   const auto work_id = lane_in_row / kWorkThreads;
 
-  const auto input = params.input + token_id * params.hidden_dim * 2;
-  const auto output = params.output + token_id * params.hidden_dim;
+  const auto input = params.input + int64_t(token_id) * params.hidden_dim * 2;
+  const auto output = params.output + int64_t(token_id) * params.hidden_dim;
   [[maybe_unused]]
   const auto output_scale = [&] {
     const auto num_groups = params.hidden_dim / kGroupSize;
@@ -503,7 +503,7 @@ __global__ __launch_bounds__(1024, 2) void  // maximize occupancy
   uint32_t ue8m0_exp;
 
   if constexpr (kScaleUE8M0) {
-    const float raw_scale = absmax / math::FP8_E4M3_MAX;
+    const float raw_scale = absmax * (1.0f / math::FP8_E4M3_MAX);
     ue8m0_exp = cast_to_ue8m0(raw_scale);
     scale = __uint_as_float(ue8m0_exp << 23);
   } else {

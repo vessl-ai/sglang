@@ -25,6 +25,9 @@ logger = logging.getLogger(__name__)
 # MSA raises on a kernel without an AOT object unless this is set (any value);
 # sglang ships no AOT objects, so JIT stays required until it does.
 os.environ.setdefault("FMHA_SM100_ALLOW_JIT", "1")
+# MSA#21 places the Q8KV4 prefill workspace across memory locality domains, a VMM
+# allocation per workspace; the plan below builds a wrapper (so a workspace) per call.
+os.environ.setdefault("MM_SPARSE_PREFILL_Q8KV4_LOCALITY_DOMAINS", "0")
 
 # minimax-msa installs generic top-level packages (inference, datas, msa_v1);
 # name any other distribution that also provides one of them.

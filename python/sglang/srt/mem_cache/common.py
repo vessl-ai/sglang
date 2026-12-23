@@ -26,6 +26,7 @@ from sglang.srt.mem_cache.base_prefix_cache import (
     MatchResult,
     zero_match_result,
 )
+from sglang.srt.mem_cache.cache_policy import get_cache_policy
 from sglang.srt.mem_cache.hicache_storage import PoolTransfer
 from sglang.srt.mem_cache.memory_pool import ReqToTokenPool
 from sglang.srt.mem_cache.radix_cache import RadixKey
@@ -206,10 +207,16 @@ def prefill_load_tokens(
     return uncached
 
 
+def request_token_ids(req: Req) -> array:
+    """origin_input_ids + output_ids, without the copy while the request has no
+    output. The result may be origin_input_ids itself: read it, do not extend it."""
+    if not req.output_ids:
+        return req.origin_input_ids
+    return req.origin_input_ids + req.output_ids
+
+
 def touch_waiting_prefix(req: Req, tree_cache: BasePrefixCache) -> None:
-    tree_cache.touch_prefix(
-        _req_radix_key(tree_cache, req, req.origin_input_ids + req.output_ids)
-    )
+    tree_cache.touch_prefix(_req_radix_key(tree_cache, req, request_token_ids(req)))
 
 
 def match_kv_cache(
@@ -224,7 +231,7 @@ def match_kv_cache(
 ) -> MatchResult:
     """Match token_ids against tree_cache and adopt the hit as req's prefix."""
     if token_ids is None:
-        token_ids = req.origin_input_ids + req.output_ids
+        token_ids = request_token_ids(req)
 
     match_result = tree_cache.match_prefix(
         MatchPrefixParams(
@@ -500,6 +507,11 @@ def release_kv_cache(req: Req, tree_cache: BasePrefixCache, *, checkpoint: bool)
         req, owned_kv_len, req.kv.kv_allocated_len, tree_cache
     )
     tree_cache.on_release(req, checkpointed=checkpoint)
+    # Cache policy: req.last_node is now the node this release's insert ended on,
+    # the end of the inserted span (prompt plus output, cut back to where every
+    # component stores a state), not the prompt end; with nothing inserted, the
+    # node set before (at admission or by an earlier chunk's insert).
+    get_cache_policy().on_release(req)
 
     kv_storage_of(
         tree_cache.req_to_token_pool, tree_cache.token_to_kv_pool_allocator

@@ -44,6 +44,7 @@ from sglang.srt.mem_cache.pool_host.common import (
 from sglang.srt.mem_cache.pool_host.hisparse import HiSparseHostPoolMixin
 from sglang.srt.mem_cache.pool_host.npu_host_memory import reserve_mla_split_host_memory
 from sglang.srt.mem_cache.pool_host.page_unified import PageUnifiedLayout
+from sglang.srt.mem_cache.pool_host.shared_host_kv import is_shared_host_pool
 from sglang.srt.platforms import current_platform
 from sglang.srt.utils import is_cuda, is_hip, is_npu, is_xpu
 
@@ -545,6 +546,18 @@ class MLATokenToKVPoolHost(HiSparseHostPoolMixin, HostKVCache):
         self.layout_dim = self.token_stride_size * self.layer_num
         page_bytes = self.page_bytes
 
+        if is_shared_host_pool(self):
+            # Shared host KV: the ranks compare this before mapping one buffer.
+            self.allocator.layout_tag = (
+                self.pool_label,
+                type(self).__name__,
+                self.layout,
+                self.page_size,
+                self.layer_num,
+                self.size,
+                self.kv_cache_dim,
+                str(self.dtype),
+            )
         alloc_func = ALLOC_MEMORY_FUNCS[self._transfer_device.type]
         if self.page_stride_bytes != page_bytes:
             logger.info(

@@ -9,6 +9,7 @@ from sglang.srt.managers.req_types import FINISH_ABORT
 from sglang.srt.managers.scheduler_components.exit_ledger import record_exit
 from sglang.srt.managers.utils import make_abort_req
 from sglang.srt.mem_cache.base_prefix_cache import CacheRequestOutcome
+from sglang.srt.mem_cache.cache_observer import get_cache_observer
 from sglang.srt.mem_cache.common import (
     backup_kv_cache,
     discard_kv_cache_backup,
@@ -114,6 +115,9 @@ class RequestRetirer:
         # HiSparse clears its mapping of the row before the row is freed.
         if req.kv.holds_kv and self.hisparse_coordinator is not None:
             self.hisparse_coordinator.release_request(req)
+        # SGLANG_CACHE_OBS: every ended request, also one that holds no KV
+        # (aborted while queued for its L3 prefetch).
+        get_cache_observer().on_release(req)
         if req.kv.holds_kv or req.kv.holds_mamba:
             release_kv_cache(req, self.tree_cache, checkpoint=checkpoint)
 
@@ -169,6 +173,8 @@ class RequestRetirer:
         # retract released the KV without a checkpoint.
         self.tree_cache.finish(req.cache_request_handle, CacheRequestOutcome.ABORT)
         self.beam_coordinator.retire_group(req)
+        # Not finished, so no CACHEOBS line; drops its prefetch record.
+        get_cache_observer().on_release(req)
         self.send_abort_output(
             make_abort_req(req, finished_reason=reason.to_json()), req
         )

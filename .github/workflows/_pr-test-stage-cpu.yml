@@ -71,6 +71,11 @@ jobs:
     timeout-minutes: 240
     env:
       HF_HOME: ${{ github.workspace }}/.hf-cache
+      # Every run of this stage has the Rust tree core module (downloaded by
+      # download-rust-ext or built during install). With this, a module that
+      # does not load fails the cache-policy tests instead of turning their
+      # Python/Rust core comparisons into skips.
+      SGLANG_TEST_REQUIRE_RUST_TREE_CORE: "1"
     strategy:
       fail-fast: false
       max-parallel: ${{ fromJson(inputs.partitions)[inputs.self_name].max_parallel }}
