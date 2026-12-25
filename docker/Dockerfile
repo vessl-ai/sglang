@@ -584,7 +584,7 @@ RUN --mount=type=cache,target=/root/.cache/uv \
     uv pip install --upgrade "urllib3>=2.6.3"
 # Magma's daily scan sets this to the published image whose Ubuntu packages have
 # fixes. A new value re-runs the upgrade below instead of reusing its cached layer.
-ARG UBUNTU_UPDATES_SINCE=none
+ARG UBUNTU_UPDATES_SINCE=quay.io/vessl-ai/sglang:v1.0.0-main.a16658aa-cu130-261222-00
 RUN --mount=type=cache,target=/var/cache/apt,id=framework-apt \
     apt-get update && apt-get install -y --only-upgrade \
     apt libapt-pkg6.0t64 login passwd \
@@ -596,6 +596,7 @@ RUN --mount=type=cache,target=/var/cache/apt,id=framework-apt \
     libpam-modules libpam-modules-bin libpam-runtime libpam0g \
     libsqlite3-0 libtasn1-6 \
     dpkg dpkg-dev libdpkg-perl \
+    linux-libc-dev \
     && rm -rf /var/lib/apt/lists/*
 
 # =============================================================================
