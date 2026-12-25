@@ -36,6 +36,7 @@ import torch
 
 from sglang.srt.environ import envs
 from sglang.srt.managers.cache_controller import HICACHE_WRITE_STAGING_POOL_FRACTION
+from sglang.srt.mem_cache.allocator.page_interleave import new_chain_rotation_base
 from sglang.srt.mem_cache.base_prefix_cache import (
     CacheRequestHandle,
     DecLockRefParams,
@@ -67,6 +68,7 @@ from sglang.srt.mem_cache.unified_cache.unified_tree_core_interface import (
     BufferBackupState,
     NodeId,
 )
+from sglang.srt.multimodal.cache.prefix_identity import MediaPrefixIdentity
 from sglang.srt.utils.device import async_d2h
 
 if TYPE_CHECKING:
@@ -149,6 +151,7 @@ class _StagedPrefetch(msgspec.Struct):
     aux_xfers: list[PoolTransfer]
     hash_values: list[str]
     operation_id: int
+    media_identity: MediaPrefixIdentity = MediaPrefixIdentity()
     request_cache_salt: str | None | msgspec.UnsetType = msgspec.UNSET
 
 
@@ -357,7 +360,8 @@ class BufferModePipeline:
         self.pending_hit_allocs: deque = deque()
         self._staged_admission_defers: dict[CacheRequestHandle, int] = {}
         self._prefetch_prefix_ctx: dict[
-            CacheRequestHandle, tuple[list[int], Optional[str], Optional[str]]
+            CacheRequestHandle,
+            tuple[list[int], Optional[str], Optional[str], MediaPrefixIdentity],
         ] = {}
         self.staged_prefetches: dict[CacheRequestHandle, _StagedPrefetch] = {}
         self.ongoing_buffer_load_back: dict[int, _OngoingBufferLoadBack] = {}
@@ -1398,8 +1402,8 @@ class BufferModePipeline:
     def _prefetch_start_owner(self, request: CacheRequestHandle) -> Optional[int]:
         """Logical-page KV sharding: the owner class of the bounce's first page.
         It continues the owner rotation of the device prefix the fetch extends
-        (UnifiedTreeNode.rotation_base); a new chain starts on the least-full
-        host class."""
+        (UnifiedTreeNode.rotation_base); a new chain starts where
+        new_chain_rotation_base puts it, else on the least-full host class."""
         host_pool = self._kv_shard_host_pool()
         if host_pool is None:
             return None
@@ -1409,6 +1413,9 @@ class BufferModePipeline:
             self.prefetch_prefix_key(request)
         )
         base = tree_core.rotation_base_of(node_id) if matched_len else None
+        info = self._cache.ongoing_prefetch.get(request)
+        if base is None and (prefix_tokens or info is not None):
+            base = new_chain_rotation_base(prefix_tokens or info.prefetch_key.token_ids)
         if base is None:
             base = host_pool.least_full_class()
         return base + len(prefix_tokens) // self._cache.page_size
@@ -1475,7 +1482,9 @@ class BufferModePipeline:
         assert request not in self.anchor_locks, (
             f"prefetch anchor already locked: {request.rid}"
         )
-        prefix_tokens, extra_key, cache_salt = self._prefetch_prefix_ctx[request]
+        prefix_tokens, extra_key, cache_salt, media_identity = (
+            self._prefetch_prefix_ctx[request]
+        )
         matched_len = len(prefix_tokens)
         assert matched_len + remaining_full_tokens > 0, (
             f"empty prefetch span: {request.rid}"
@@ -1491,6 +1500,7 @@ class BufferModePipeline:
             extra_key=extra_key,
             is_bigram=cache.tree_core.is_eagle,
             cache_salt=cache_salt,
+            media_identity=media_identity.slice(0, len(full_key_tokens)),
         )
         matched_full, anchor_node, anchor_tokens = (
             cache.tree_core.match_full_device_prefix(full_key)
@@ -1549,7 +1559,7 @@ class BufferModePipeline:
         info = self._cache.ongoing_prefetch.get(request)
         if info is None or span_tokens <= 0:
             return False
-        prefix_tokens, _, _ = self._prefetch_prefix_ctx[request]
+        prefix_tokens, _, _, media_identity = self._prefetch_prefix_ctx[request]
         span_key = info.prefetch_key
         full_tokens = array("q", prefix_tokens)
         full_tokens.extend(span_key[:span_tokens].token_ids)
@@ -1558,6 +1568,7 @@ class BufferModePipeline:
             extra_key=span_key.extra_key,
             is_bigram=self._cache.tree_core.is_eagle,
             cache_salt=span_key.cache_salt,
+            media_identity=media_identity.slice(0, len(full_tokens)),
         )
         match = self._cache.match_prefix(MatchPrefixParams(key=key))
         return match.device_prefix_len >= len(key)
@@ -1568,6 +1579,7 @@ class BufferModePipeline:
         matched_prefix_tokens,
         extra_key: Optional[str] = None,
         cache_salt: Optional[str] = None,
+        media_identity: MediaPrefixIdentity = MediaPrefixIdentity(),
     ) -> None:
         """Record the device-matched prefix (and its tree-key namespace) at
         prefetch enqueue; consumed at staging commit to build the full-span
@@ -1576,18 +1588,22 @@ class BufferModePipeline:
             list(matched_prefix_tokens or []),
             extra_key,
             cache_salt,
+            media_identity,
         )
 
     def pop_prefix_ctx(self, request: CacheRequestHandle) -> None:
         self._prefetch_prefix_ctx.pop(request, None)
 
     def prefetch_prefix_key(self, request: CacheRequestHandle) -> RadixKey:
-        prefix_tokens, extra_key, cache_salt = self._prefetch_prefix_ctx[request]
+        prefix_tokens, extra_key, cache_salt, media_identity = (
+            self._prefetch_prefix_ctx[request]
+        )
         return RadixKey(
             array("q", prefix_tokens),
             extra_key=extra_key,
             is_bigram=self._cache.tree_core.is_eagle,
             cache_salt=cache_salt,
+            media_identity=media_identity.slice(0, len(prefix_tokens)),
         )
 
     def has_staged(self, request: CacheRequestHandle) -> bool:
@@ -1606,9 +1622,13 @@ class BufferModePipeline:
                 self._clear_storage_hit(req)
             return True
         joint_len = req.prefix_len
-        if joint_len >= f.matched_len + f.num_tokens:
+        staged_end = f.matched_len + f.num_tokens
+        if joint_len >= staged_end or (
+            req.bidir_prefix_len >= 0 and staged_end < req.bidir_prefix_len
+        ):
             # The joint match already covers the staged span; a shorter FULL-only
             # prefix would strand the slots recomputed below cache_protected_len.
+            # A bidir state block matches only whole; drop a shorter staged prefix.
             self._resolve_device_covered(req)
             return True
         key = RadixKey(
@@ -1616,6 +1636,7 @@ class BufferModePipeline:
             extra_key=f.extra_key,
             is_bigram=self._cache.tree_core.is_eagle,
             cache_salt=f.cache_salt,
+            media_identity=f.media_identity,
             request_cache_salt=f.request_cache_salt,
         )
         matched_len, node_id = self._match_full_device_anchor(key)
@@ -1825,6 +1846,9 @@ class BufferModePipeline:
             hash_value,
             aux_xfers,
             occupied_tokens,
+            media_identity=(
+                prefix_ctx[3] if prefix_ctx is not None else MediaPrefixIdentity()
+            ),
         )
         if staged is None:
             # Nothing usable fetched: recompute.
@@ -1862,6 +1886,7 @@ class BufferModePipeline:
         hash_values: list[str],
         aux_xfers: list[PoolTransfer],
         occupied_tokens: int,
+        media_identity: MediaPrefixIdentity = MediaPrefixIdentity(),
     ) -> Optional[_StagedPrefetch]:
         has_aux = any(
             t.host_indices is not None and t.host_indices.numel() > 0 for t in aux_xfers
@@ -1885,6 +1910,9 @@ class BufferModePipeline:
             aux_xfers=aux_xfers,
             hash_values=hash_values[: num_tokens // self._cache.page_size],
             operation_id=info.operation.id,
+            media_identity=media_identity.slice(
+                0, len(prefix_tokens) + num_tokens + int(key.is_bigram)
+            ),
         )
 
     def defer_staged_admission(self, req: Req, pool: str) -> None:

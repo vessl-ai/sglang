@@ -190,13 +190,7 @@ class PrefillFailureNoticeTestCase(CustomTestCase):
         while self.wire:
             endpoint, msg = self.wire.popleft()
             self.assertEqual(endpoint, "tcp://decode:2")
-            room, status, rank, reason = self.decode.parse_kv_status_message(msg)
-            self.decode.apply_prefill_status(
-                bootstrap_room=room,
-                status=status,
-                prefill_rank=rank,
-                failure_reason=reason,
-            )
+            self.decode.apply_kv_status(self.decode.parse_legacy_kv_status(msg))
             delivered += 1
         return delivered
 

@@ -40,8 +40,12 @@ import triton.language as tl
 from triton.experimental import gluon
 from triton.experimental.gluon import language as gl
 
-# Measured on GB300 (K=V=128); any BV keeps the fold bit-identical, re-tune freely.
+from sglang.kernels.arch import current_arch
+
+# Measured on GB300 = 8, SM107 (VR200) = 16 (K=V=128); any BV keeps the fold
+# bit-identical, re-tune freely.
 KDA_FOLD_BLOCK_V = 8
+KDA_FOLD_BLOCK_V_SM107 = 16
 
 # SGLANG_HC_KDA_FOLD_GLUON=1: fold with kda_replayssm_fold_gluon_kernel. One
 # CTA owns GLUON_BV V columns over all 128 K, computes each step's normalised
@@ -503,7 +507,10 @@ def commit_kda_replayssm_spec(
     num_slots, HV, V, K = checkpoint_state.shape
     B = ssm_state_indices.shape[0]
     BK = triton.next_power_of_2(K)
-    BV = min(triton.next_power_of_2(V), KDA_FOLD_BLOCK_V)
+    block_v = (
+        KDA_FOLD_BLOCK_V_SM107 if current_arch().is_sm(10, 7) else KDA_FOLD_BLOCK_V
+    )
+    BV = min(triton.next_power_of_2(V), block_v)
     grid = (triton.cdiv(V, BV), B, HV)
     has_track = mamba_track_indices is not None and mamba_steps_to_track is not None
     if has_track:
@@ -587,11 +594,13 @@ def commit_kda_replayssm_spec_all_layers(
     B = ssm_state_indices.shape[0]
     BK = triton.next_power_of_2(K)
     use_gluon = _fold_gluon_ok(K, V)
-    BV = (
-        KDA_FOLD_GLUON_BV
-        if use_gluon
-        else min(triton.next_power_of_2(V), KDA_FOLD_BLOCK_V)
-    )
+    if use_gluon:
+        BV = KDA_FOLD_GLUON_BV
+    else:
+        block_v = (
+            KDA_FOLD_BLOCK_V_SM107 if current_arch().is_sm(10, 7) else KDA_FOLD_BLOCK_V
+        )
+        BV = min(triton.next_power_of_2(V), block_v)
     grid = (triton.cdiv(V, BV), B, HV * num_layers)
     has_track = mamba_track_indices is not None and mamba_steps_to_track is not None
     if has_track:

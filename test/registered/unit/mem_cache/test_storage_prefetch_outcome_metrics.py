@@ -35,6 +35,11 @@ def _cache(policy="timeout", collector=None):
     cache._prefetch_outcome_stats = defaultdict(int)
     cache.ongoing_prefetch = {}
     cache.storage_prefetch_retries = StoragePrefetchRetries()
+    cache._storage_prefetch_wait = {}
+    cache._storage_prefetch_hit_remaining_by_reqid = {}
+    cache.prefetch_timeout_base = 1.0
+    cache.prefetch_timeout_per_page = 0.0
+    cache.components = {}
     cache.revoke_pending_prefetch = Mock()
     cache._handle_prefetch_result = Mock()
     cache._can_terminate_prefetch = Mock(return_value=True)
@@ -200,12 +205,8 @@ class TestHybridAllOrNothing(unittest.TestCase):
         return cache._check_hybrid_prefetch_result(
             _REQ,
             op,
-            op.completed_tokens,
             hash_value,
             host_indices,
-            0,
-            None,
-            cache.ongoing_prefetch[_REQ].prefetch_key,
         )
 
     def test_short_aux_pool_discards_the_whole_hit(self):
