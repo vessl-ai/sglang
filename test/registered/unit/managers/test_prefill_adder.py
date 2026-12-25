@@ -468,6 +468,24 @@ class TestPrefillAdder(CustomTestCase):
                 else:
                     self.assertEqual(req.extend_len, expected)
 
+    def test_sharded_mamba_continuation_aligns_to_both_granules(self):
+        """KV sharding (granule 16) and Mamba prefix sharing (page 64) together:
+        a cut continuation ends on a boundary both accept, their lcm (64)."""
+        self.mock_tree_cache.supports_mamba.return_value = True
+        self.mock_tree_cache.supports_prefix_sharing.return_value = True
+        self.mock_token_allocator.available_size.return_value = 100_000
+        adder = self.create_adder(
+            self.create_running_batch(), page_size=64, rem_chunk_tokens=100
+        )
+        adder.kv_shard_granule = 16
+        req = self.create_shared_req("sharded-mamba")
+        req.prefix_len = 64
+        req.full_untruncated_fill_ids = list(range(1000))
+        self.assertIs(adder.add_chunked_req(req), req)
+        # The sharding granule alone would stop at 160, off the 64 page.
+        self.assertEqual(req.extend_end, 128)
+        self.assertEqual(req.extend_end % 64, 0)
+
     def test_exact_chunk_fill_keeps_mamba_chunks_page_aligned(self):
         # A Mamba checkpoint only lands on a page-aligned chunk end, so an
         # off-grid chunk leaves the rest of the prompt uncacheable. Without
@@ -497,6 +515,73 @@ class TestPrefillAdder(CustomTestCase):
                     req, has_chunked_req=False, truncation_align_size=None
                 )
                 self.assertEqual(req.extend_len, expected)
+
+    def test_mamba_continuation_keeps_page_alignment_and_parks_subpage_budget(self):
+        """Continuing Mamba chunks stay on page boundaries so relative state
+        checkpoints never outrun page-floored radix keys, and park below one page."""
+        cases = (
+            # (supports_mamba, supports_prefix_sharing, available, prompt_len, expected)
+            (True, True, 100, 300, 64),
+            (True, True, 40, 300, None),
+            (True, True, 256, 108, 44),
+            (True, False, 100, 300, 100),
+            (False, True, 100, 300, 100),
+        )
+        for mamba, sharing, available, prompt_len, expected in cases:
+            with self.subTest(
+                mamba=mamba,
+                sharing=sharing,
+                available=available,
+                prompt_len=prompt_len,
+            ):
+                self.mock_tree_cache.supports_mamba.return_value = mamba
+                self.mock_tree_cache.supports_prefix_sharing.return_value = sharing
+                self.mock_token_allocator.available_size.return_value = available
+                adder = self.create_adder(
+                    self.create_running_batch(), page_size=64, rem_chunk_tokens=256
+                )
+                req = self.create_shared_req("mamba-cont")
+                req.prefix_len = 64
+                req.full_untruncated_fill_ids = list(range(prompt_len))
+                result = adder.add_chunked_req(req)
+                if expected is None:
+                    self.assertIs(result, req)
+                    self.assertTrue(adder.chunked_req_waits)
+                    self.assertEqual(adder.can_run_list, [])
+                    self.assertIsNone(req.extend_end)
+                elif prompt_len - 64 <= expected:
+                    self.assertIsNone(result)
+                    self.assertEqual(req.extend_len, expected)
+                else:
+                    self.assertIs(result, req)
+                    self.assertEqual(req.extend_len, expected)
+                    if mamba and sharing:
+                        self.assertEqual(req.extend_end % 64, 0)
+
+    def test_mamba_chunk_that_finishes_the_prompt_is_not_floored(self):
+        """The page floor of a Mamba continuation is for a cut chunk only: the
+        chunk that finishes the prompt starts on the page, so it ends off the
+        page in one pass instead of leaving a page remainder or waiting."""
+        cases = (
+            # (page, chunk budget, available, prefix, remaining)
+            (256, 8191, 1_000_000, 8192, 8000),  # floor would take 7936
+            (64, 256, 40, 64, 30),  # floor would be 0: used to wait
+        )
+        for page, chunk, available, prefix, remaining in cases:
+            with self.subTest(page=page, chunk=chunk, remaining=remaining):
+                self.mock_tree_cache.supports_mamba.return_value = True
+                self.mock_tree_cache.supports_prefix_sharing.return_value = True
+                self.mock_token_allocator.available_size.return_value = available
+                adder = self.create_adder(
+                    self.create_running_batch(), page_size=page, rem_chunk_tokens=chunk
+                )
+                req = self.create_shared_req("mamba-last")
+                req.prefix_len = prefix
+                req.full_untruncated_fill_ids = list(range(prefix + remaining))
+                self.assertIsNone(adder.add_chunked_req(req))
+                self.assertFalse(adder.chunked_req_waits)
+                self.assertEqual(req.extend_len, remaining)
+                self.assertNotEqual(req.extend_end % page, 0)
 
     def test_encoder_replay_rows_share_the_chunk(self):
         # A hit's replay rows run in the same step as its extend, so both must
@@ -1196,6 +1281,7 @@ class TestPrefillAdder(CustomTestCase):
         self.mock_token_allocator.swa_available_size.return_value = rem_swa
         self.mock_token_allocator.full_available_size.return_value = full_available
         self.mock_token_allocator.available_size.return_value = full_available
+        self.mock_tree_cache.supports_mamba.return_value = False
         self.mock_tree_cache.sliding_window_size = 128
         adder = self.create_adder(
             self.create_running_batch(),

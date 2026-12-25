@@ -1164,6 +1164,13 @@ class ScheduleBatch(ScheduleBatchDisaggregationDecodeMixin):
             boundary = prefill_checkpoint_boundary(
                 prefix_len, req.extend_len, checkpoint_grid
             )
+            # The radix insert floors a key to the tree page, so a snapshot off
+            # that page would be filed under a key it ran past: track none. A
+            # prefix off the page (a chunk cut there) puts every boundary of the
+            # extend off it, and any branch point too, as both are whole chunks
+            # past the prefix.
+            if boundary is not None and boundary % self.tree_cache.page_size:
+                boundary = None
             mask = boundary is not None
             mamba_track_seqlen_aligned = prefix_len if boundary is None else boundary
         track_position = req.kv.mamba_next_track_idx
