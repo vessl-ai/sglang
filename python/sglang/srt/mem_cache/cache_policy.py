@@ -2253,6 +2253,22 @@ def get_cache_policy() -> CachePolicyRuntime:
     return _RUNTIME
 
 
+def tick_cache_policy(scheduler) -> None:
+    """Cache policy stage 2: the periodic S1 pin recompute (only with
+    SGLANG_CACHE_POLICY_STATE_PIN=1). Every loop's batch selection calls
+    it once per step, after the HiCache events and before any rank-local
+    decision: normal and overlap (`get_next_batch_to_run`), PD prefill
+    (`get_next_disagg_prefill_batch_to_run` and the PP PD prefill loop)
+    and PD decode (`get_next_disagg_decode_batch_to_run`; a PD decode
+    server never has S1 on, so there it returns at once). Every rank of
+    a loop reaches it at the same step, so the pins agree across ranks.
+    Not from `_process_hicache_events`: the PD prefill loop also pumps
+    those while it waits for a batch result, which is rank-local."""
+    policy = get_cache_policy()
+    if policy.enabled and policy.state_pin:
+        policy.tick(scheduler.tree_cache)
+
+
 def _runtime_from_env() -> CachePolicyRuntime:
     return CachePolicyRuntime(
         bool(envs.SGLANG_CACHE_POLICY_STATS.get()),

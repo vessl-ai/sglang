@@ -112,12 +112,16 @@ def _build(backend, cap=None):
 def _fake_hicache(cache):
     """Write-through HiCache with an L3 backend, faked at the controller."""
     cache.tree_core.set_hicache_enabled()
-    cache.cache_controller = SimpleNamespace(write_policy="write_through")
+    cache.cache_controller = SimpleNamespace(
+        write_policy="write_through", start_writing=lambda: None
+    )
     cache.write_through_threshold = 1
     cache.enable_storage = True
     next_host = iter(range(10_000, 1_000_000))
 
-    def execute_kv_backup(node_id, device_value, comp_xfers, sidecar_xfers):
+    def execute_kv_backup(
+        node_id, device_value, comp_xfers, sidecar_xfers, **batch_kwargs
+    ):
         for transfers in comp_xfers.values():
             for transfer in transfers:
                 n = transfer.device_indices.numel()
@@ -184,6 +188,7 @@ def _finish(cache, allocator, pool, prompt, tracked_len):
     req.finished_reason = FINISH_LENGTH(length=0)
     cache.checkpoint(req, up_to=len(prompt))
     cache.unlock(req.lock)
+    cache.flush_pending_backups()  # the scheduler flushes after each batch
     req.lock = None
     return req
 

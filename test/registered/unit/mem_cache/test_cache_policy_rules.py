@@ -60,7 +60,7 @@ import torch
 from sglang.srt.managers.req import Req
 from sglang.srt.managers.req_types import FINISH_LENGTH
 from sglang.srt.managers.schedule_batch import ScheduleBatch
-from sglang.srt.managers.schedule_policy import (
+from sglang.srt.managers.scheduler_components.prefill_admission import (
     AddReqResult,
     PrefillAdder,
     _PrefillAdmission,
@@ -190,12 +190,16 @@ def _build(backend, cap=None, hicache=True):
 def _fake_hicache(cache):
     """Write-through HiCache with an L3 backend, faked at the controller."""
     cache.tree_core.set_hicache_enabled()
-    cache.cache_controller = SimpleNamespace(write_policy="write_through")
+    cache.cache_controller = SimpleNamespace(
+        write_policy="write_through", start_writing=lambda: None
+    )
     cache.write_through_threshold = 1
     cache.enable_storage = True
     next_host = iter(range(10_000, 1_000_000))
 
-    def execute_kv_backup(node_id, device_value, comp_xfers, sidecar_xfers):
+    def execute_kv_backup(
+        node_id, device_value, comp_xfers, sidecar_xfers, **batch_kwargs
+    ):
         for transfers in comp_xfers.values():
             for transfer in transfers:
                 n = transfer.device_indices.numel()
@@ -211,6 +215,7 @@ def _fake_hicache(cache):
 
 
 def _ack_all(cache):
+    cache.flush_pending_backups()
     while cache.ongoing_write_through:
         ack_id = next(iter(cache.ongoing_write_through))
         cache._finish_write_through_ack(ack_id, back_up_late_states=True)
@@ -342,6 +347,7 @@ def _finish(cache, allocator, pool, prompt, tracked_len=None):
     req.finished_reason = FINISH_LENGTH(length=0)
     cache.checkpoint(req, up_to=len(prompt))
     cache.unlock(req.lock)
+    cache.flush_pending_backups()  # the scheduler flushes after each batch
     req.lock = None
     return req
 
@@ -3051,17 +3057,16 @@ class TestReleaseTail(CustomTestCase):
 
 def _selection_scheduler(cache, calls):
     """The batch selections of the PD prefill and PD decode loops on a bare
-    scheduler: the real selection methods and `_tick_cache_policy`, the
+    scheduler: the real selection methods and `tick_cache_policy`, the
     steps around them recorded with the pin recompute count they saw."""
     from sglang.srt.disaggregation.decode import SchedulerDisaggregationDecodeMixin
     from sglang.srt.disaggregation.prefill import SchedulerDisaggregationPrefillMixin
     from sglang.srt.managers.schedule_batch import NextBatchPlan
-    from sglang.srt.managers.scheduler import Scheduler
 
     class _Selection(
         SchedulerDisaggregationPrefillMixin, SchedulerDisaggregationDecodeMixin
     ):
-        _tick_cache_policy = Scheduler._tick_cache_policy
+        pass
 
     def seen(step):
         calls.append((step, _counters(cache)["pin_recomputes"]))
@@ -3165,11 +3170,11 @@ class TestPinTickInEveryLoop(CustomTestCase):
             with self.subTest(fn=fn.__name__):
                 src = inspect.getsource(fn)
                 events = src.index("self._process_hicache_events(")
-                tick = src.index("self._tick_cache_policy()")
+                tick = src.index("tick_cache_policy(self)")
                 admission = src.index("self.get_new_batch_prefill(")
                 self.assertLess(events, tick)
                 self.assertLess(tick, admission)
-                self.assertEqual(src.count("self._tick_cache_policy()"), 1)
+                self.assertEqual(src.count("tick_cache_policy(self)"), 1)
 
 
 def _pin_script(backend, mode):
@@ -3449,6 +3454,8 @@ class TestBoundaryPositions(CustomTestCase):
                 req = SimpleNamespace(
                     rid=name,
                     policy_bounds=((32, "s"),),
+                    bidir_prefix_len=-1,
+                    shares_history=False,
                     mamba_branching_seqlen=None,
                     origin_input_ids=list(range(64)),
                     kv=SimpleNamespace(
@@ -3512,6 +3519,8 @@ class TestBoundaryPositions(CustomTestCase):
                 req = SimpleNamespace(
                     rid=name,
                     policy_bounds=((32, "s"),),
+                    bidir_prefix_len=-1,
+                    shares_history=False,
                     mamba_branching_seqlen=branching,
                     origin_input_ids=list(range(64)),
                     kv=SimpleNamespace(
@@ -3644,6 +3653,7 @@ def _finish_running(cache, allocator, pool, req):
     req.finished_reason = FINISH_LENGTH(length=0)
     cache.checkpoint(req, up_to=n)
     cache.unlock(req.lock)
+    cache.flush_pending_backups()  # the scheduler flushes after each batch
     req.lock = None
     return req
 
@@ -4307,6 +4317,9 @@ class TestBoundaryTruncation(CustomTestCase):
         from sglang.srt.mem_cache.base_prefix_cache import CacheRequestHandle
 
         req = MagicMock(spec=Req)
+        req.bidir_prefix_len = -1
+        req.pp_linker_verdict_pending = False
+        req.input_embeds = None
         req.kv = ReqKvInfo()
         req.rid = str(rid)
         req.cache_request_handle = CacheRequestHandle(req.rid, 0)
@@ -4519,7 +4532,7 @@ class TestBoundaryTruncation(CustomTestCase):
         """The continuing request's cut keeps the scheduler's
         truncation_align_size, as the new-admission cuts do: the next chunk
         starts at the cut. A cut off the alignment is skipped and counted;
-        the scheduler hands the adder its alignment before add_chunked_req."""
+        the scheduler hands add_chunked_req its alignment."""
         cases = (
             # (align, cut after admission, extend_end, cut, skipped)
             (8, True, 256, 1, 0),  # 56 tokens, a multiple of 8
@@ -4531,8 +4544,7 @@ class TestBoundaryTruncation(CustomTestCase):
                 adder = self._adder()
                 req = self._req(f"align{align}", 300, ((256, "h"),))
                 req.prefix_len = 200
-                adder.continuation_align_size = align
-                self.assertIsNone(adder.add_chunked_req(req))
+                self.assertIsNone(adder.add_chunked_req(req, align))
                 self.assertIs(
                     adder.cut_after_admission(has_chunked_req=False),
                     req if unfinished else None,
@@ -4548,8 +4560,7 @@ class TestBoundaryTruncation(CustomTestCase):
 
         self.assertRegex(
             inspect.getsource(scheduler_module),
-            r"adder\.continuation_align_size = self\.truncation_align_size\n"
-            r"\s*if adder\.add_chunked_req\(resumed_req\) is None:",
+            r"adder\.add_chunked_req\(resumed_req, self\.truncation_align_size\) is None:",
         )
 
     def _scheduler_pass(self, adder, resumed, waiting):
@@ -4584,12 +4595,11 @@ class TestBoundaryTruncation(CustomTestCase):
             move([resumed], s.chunked_reqs)
         s.min_free_slots_delayer = None
         s.invariant_checker = MagicMock()
-        s.policy = MagicMock(
-            _bounded_active=False,
+        s.schedule_planner = MagicMock(
+            bounded_lpm_active=False,
             calc_priority=lambda waiting, *args, **kwargs: list(waiting),
         )
-        s.policy.shortest_prefill_chunk_limit.return_value = None
-        s.policy.prefill_token_budget.return_value = None
+        s.schedule_planner.chunked_req_limit.return_value = None
         s.processed_tokens_counter = 0
         s.chunked_prefill_size = adder.rem_chunk_tokens
         s.dynamic_chunk_sizer = None

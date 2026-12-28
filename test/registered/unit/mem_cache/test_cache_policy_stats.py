@@ -33,7 +33,10 @@ from sglang.srt.managers.io_struct import (
 )
 from sglang.srt.managers.req import Req
 from sglang.srt.managers.req_types import FINISH_LENGTH
-from sglang.srt.managers.schedule_policy import PrefillAdder, _PrefillAdmission
+from sglang.srt.managers.scheduler_components.prefill_admission import (
+    PrefillAdder,
+    _PrefillAdmission,
+)
 from sglang.srt.mem_cache.base_prefix_cache import EvictParams, MatchPrefixParams
 from sglang.srt.mem_cache.cache_observer import reset_cache_observer_for_test
 from sglang.srt.mem_cache.cache_policy import (
