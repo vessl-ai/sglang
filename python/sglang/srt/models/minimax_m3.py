@@ -724,9 +724,7 @@ class MiniMaxM3MoE(nn.Module):
                 m=hidden_states.shape[0],
                 reduce=sum_post_experts_output,
             )
-        if shared_output is not None:
-            final_hidden_states = final_hidden_states + shared_output
-        return final_hidden_states
+        return self._add_shared(final_hidden_states, shared_output, forked=False)
 
     def _forward_router_experts(
         self,
@@ -735,13 +733,24 @@ class MiniMaxM3MoE(nn.Module):
         defer_finalize: bool = False,
         pre_quant: Optional[Tuple] = None,
     ):
-        router_logits = self._compute_router_logits(hidden_states)
-        topk_output = self.topk(hidden_states, router_logits)
+        return self._forward_selected_experts(
+            hidden_states,
+            self._select_experts(hidden_states),
+            defer_finalize=defer_finalize,
+            pre_quant=pre_quant,
+        )
+
+    def _forward_selected_experts(
+        self, hidden_states, topk_output, *, defer_finalize=False, pre_quant=None
+    ):
         if defer_finalize:
             return self.experts.forward_deferred_finalize(
                 hidden_states, topk_output, pre_quant_input=pre_quant
             )
         return self.experts(hidden_states, topk_output, pre_quant_input=pre_quant)
+
+    def _select_experts(self, hidden_states: torch.Tensor):
+        return self.topk(hidden_states, self._compute_router_logits(hidden_states))
 
     def forward_deepep(
         self, hidden_states: torch.Tensor, forward_batch: ForwardBatch
@@ -1797,6 +1806,7 @@ class MiniMaxM3DecoderLayer(nn.Module):
         super().__init__()
         self.hidden_size = config.hidden_size
         self.layer_id = layer_id
+        self._is_layer_to_capture = False
 
         sparse_attention_config = getattr(config, "sparse_attention_config", None)
         if sparse_attention_config is not None:
@@ -1914,6 +1924,23 @@ class MiniMaxM3DecoderLayer(nn.Module):
         captured_last_layer_outputs: Optional[AuxHiddenStateAccumulator] = None,
         **kwargs,
     ) -> torch.Tensor:
+        hidden_states = self.forward_attention(
+            positions,
+            hidden_states,
+            forward_batch,
+            captured_last_layer_outputs,
+            **kwargs,
+        )
+        return self.forward_ffn(hidden_states, forward_batch)
+
+    def forward_attention(
+        self,
+        positions,
+        hidden_states,
+        forward_batch,
+        captured_last_layer_outputs,
+        **kwargs,
+    ):
         if self._norm_quant is not None:
             kwargs["quant_format"] = self._norm_quant.attn_quant_format(
                 positions.shape[-1]
@@ -1932,7 +1959,9 @@ class MiniMaxM3DecoderLayer(nn.Module):
                 forward_batch=forward_batch,
             )
 
-        hidden_states = self.attn_boundary.finish(hidden_states, forward_batch)
+        return self.attn_boundary.finish(hidden_states, forward_batch)
+
+    def forward_ffn(self, hidden_states, forward_batch):
         hidden_states = self.ffn_boundary.prepare(hidden_states, forward_batch)
 
         with self.ffn_boundary.exit(forward_batch) as ffn_exit:
@@ -1958,6 +1987,13 @@ class MiniMaxM3Model(nn.Module):
         self.vocab_size = config.vocab_size
         self.pp_group = get_parallel().pp_group
         self.use_gemma_norm = getattr(config, "use_gemma_norm", False)
+        self.enable_prefill_tbo = (
+            get_exec().overlap.enable_two_batch_overlap and _uses_push_plane_fusion()
+        )
+        # The children's non-padded row counts the prefill graph reads at replay.
+        self._graph_tbo_counts = None
+        if self.enable_prefill_tbo:
+            log_info_on_rank0(logger, "MiniMax M3 TP prefill two-batch overlap enabled")
 
         if self.pp_group.is_first_rank:
             self.embed_tokens = VocabParallelEmbedding(
@@ -2006,6 +2042,30 @@ class MiniMaxM3Model(nn.Module):
     def get_input_embeddings(self) -> torch.Tensor:
         return self.embed_tokens
 
+    def prepare_forward_batch(self, forward_batch: ForwardBatch) -> None:
+        if self.enable_prefill_tbo and not get_is_capture_mode():
+            from sglang.srt.models.minimax_common.tbo import prepare_prefill_batch
+
+            prepare_prefill_batch(forward_batch)
+
+    def prepare_prefill_graph_tbo(
+        self, forward_batch: ForwardBatch, static_num_tokens: int
+    ) -> bool:
+        if not self.enable_prefill_tbo:
+            return False
+        from sglang.srt.models.minimax_common.tbo import prepare_prefill_graph_batch
+
+        if self._graph_tbo_counts is None:
+            self._graph_tbo_counts = torch.zeros(
+                2, dtype=torch.int32, device=forward_batch.input_ids.device
+            )
+        prepare_prefill_graph_batch(
+            forward_batch,
+            static_num_tokens=static_num_tokens,
+            counts=self._graph_tbo_counts,
+        )
+        return True
+
     def forward(
         self,
         input_ids: torch.Tensor,
@@ -2028,14 +2088,23 @@ class MiniMaxM3Model(nn.Module):
             )
 
         aux_hidden_states = AuxHiddenStateList()
-        if forward_batch.can_run_tbo:
+        if (
+            self.enable_prefill_tbo
+            and forward_batch.tbo_children is not None
+            and forward_batch.forward_mode.is_extend()
+        ):
             hidden_states = model_forward_stages(
                 layers=self.layers,
                 enable_tbo=True,
                 positions=positions,
                 forward_batch=forward_batch,
                 hidden_states=hidden_states,
+                aux_hidden_states=aux_hidden_states,
             )
+            # Graph warmup and capture run the same batch again.
+            if not is_in_breakable_cuda_graph():
+                forward_batch.tbo_children = None
+                forward_batch.tbo_split_seq_index = None
         else:
             for i in range(self.start_layer, self.end_layer):
                 # NOTE: torch dynamo does not support graph break in context manager
@@ -2054,7 +2123,7 @@ class MiniMaxM3Model(nn.Module):
                         forward_batch=forward_batch,
                         hidden_states=hidden_states,
                         captured_last_layer_outputs=aux_hidden_states
-                        if getattr(layer, "_is_layer_to_capture", False)
+                        if layer._is_layer_to_capture
                         else None,
                     )
 
@@ -2198,6 +2267,14 @@ class MiniMaxM3SparseForCausalLM(nn.Module):
 
             # Decode and verify batches up to 341 rows at hidden 6144.
             register_fused_all_reduce_comm(max_push_size=4 * 1024 * 1024)
+
+    def prepare_forward_batch(self, forward_batch: ForwardBatch) -> None:
+        self.model.prepare_forward_batch(forward_batch)
+
+    def prepare_prefill_graph_tbo(
+        self, forward_batch: ForwardBatch, static_num_tokens: int
+    ) -> bool:
+        return self.model.prepare_prefill_graph_tbo(forward_batch, static_num_tokens)
 
     @torch.no_grad()
     def forward(

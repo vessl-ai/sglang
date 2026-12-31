@@ -2,6 +2,7 @@ from __future__ import annotations
 
 from contextlib import nullcontext
 from dataclasses import dataclass, replace
+from functools import partial
 from typing import (
     TYPE_CHECKING,
     Any,
@@ -134,7 +135,8 @@ class _StageExecutor:
         self._global_dp_buffer_len = forward_batch.global_dp_buffer_len
         self._local_dp_buffer_len = forward_batch.tbo_padded_len
         self._global_num_tokens = forward_batch.global_num_tokens_cpu
-        self._is_dp_max_padding = forward_batch.dp_padding_mode.is_max_len()
+        padding = forward_batch.dp_padding_mode
+        self._is_dp_max_padding = padding.is_max_len() if padding is not None else None
 
     def next(self):
         assert not self.done
@@ -144,12 +146,13 @@ class _StageExecutor:
         # TODO: We currently always call set_dp_buffer_len here because sub-batches
         # may have different padded lengths. It can likely be removed after TBO slice &
         # pad logic is refactored.
-        set_dp_buffer_len(
-            self._global_dp_buffer_len,
-            self._local_dp_buffer_len,
-            self._is_dp_max_padding,
-            self._global_num_tokens,
-        )
+        if self._is_dp_max_padding is not None:
+            set_dp_buffer_len(
+                self._global_dp_buffer_len,
+                self._local_dp_buffer_len,
+                self._is_dp_max_padding,
+                self._global_num_tokens,
+            )
 
         ctx_mgr = (
             forward_context(self._child_ctx)
@@ -257,8 +260,9 @@ def _decorate_operations(operations: List[Operation], debug_name_prefix: str = "
 def _decorate_operation(operation: Operation, debug_name_prefix: str):
     if isinstance(operation, YieldOperation):
         return operation
+    named_operation = operation.func if isinstance(operation, partial) else operation
     return ExecutionOperation(
         debug_name=debug_name_prefix
-        + getattr(operation, "__name__", "unknown").replace("op_", ""),
+        + getattr(named_operation, "__name__", "unknown").replace("op_", ""),
         fn=operation,
     )

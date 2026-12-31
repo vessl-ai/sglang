@@ -63,6 +63,16 @@ class OperationsStrategy:
                     for layer in layers
                 ]
             )
+        elif layer_name == "MiniMaxM3DecoderLayer":
+            from sglang.srt.models.minimax_common.tbo import prefill_operations
+
+            if forward_mode != ForwardMode.EXTEND:
+                raise NotImplementedError(
+                    f"MiniMax M3 TBO requires EXTEND, got {forward_mode=}"
+                )
+            return OperationsStrategy(
+                operations=prefill_operations(layers), tbo_delta_stages=0
+            )
         # Other model families do not need to import the V4 implementation.
         from sglang.srt.models.deepseek_v4 import DeepseekV4DecoderLayerBase
 

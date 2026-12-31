@@ -40,6 +40,7 @@ logger = logging.getLogger(__name__)
 class MiniMaxMSAV1AttnBackend(MiniMaxSparseBaseBackend):
     """MSA-v1 Q8KV4 attention with a K-only sparse index."""
 
+    tbo_supports_cuda_graph = False
     needs_cpu_seq_lens: bool = False
     skips_prefill_metadata_on_idle_dp_rank: bool = True
 

@@ -41,6 +41,7 @@ import copy
 import dataclasses
 import inspect
 import logging
+import os
 import time
 from collections.abc import Sequence
 from contextlib import contextmanager, nullcontext
@@ -1925,7 +1926,10 @@ class PrefillCudaGraphRunner(BaseCudaGraphRunner):
                     req_lens=shape_inputs["extend_seq_lens"],
                 )
             forward_batch = self.model_runner.prepare_dummy_forward_batch(forward_batch)
-            self.tbo_plugin.capture_one_batch_size(forward_batch, num_tokens=num_tokens)
+            if not self._prepare_model_graph_tbo(forward_batch, num_tokens):
+                self.tbo_plugin.capture_one_batch_size(
+                    forward_batch, num_tokens=num_tokens
+                )
         return forward_batch, self.model_runner.attn_backend
 
     def capture(self) -> None:
@@ -1951,6 +1955,12 @@ class PrefillCudaGraphRunner(BaseCudaGraphRunner):
         # Warm up + autotune kernels once before capture (run-once across the
         # decode + prefill runners; see BaseRunner.warmup).
         self.warmup()
+        # The rounded MoE kernel must be compiled before CUDA graph capture.
+        if os.environ.get("HC_MINIMAX_ROUNDED_MOE") == "1":
+            from hc_moe_rounded import rounded_module
+
+            rounded_module()
+            logger.info("hc-minimax-prefill-rounded-moe: extension ready")
         dp_flags = get_flags().dp
         dp_flags.capturing_prefill_graph = True
         try:
@@ -2475,11 +2485,25 @@ class PrefillCudaGraphRunner(BaseCudaGraphRunner):
             )
 
         shape_key = self._shape_key(static_num_tokens, forward_batch)
+        graph_tbo = self._prepare_model_graph_tbo(forward_batch, static_num_tokens)
+        if graph_tbo:
+            static_forward_batch.tbo_children = forward_batch.tbo_children
         shared_read_ends = self._prepare_forward_metadata_for_replay(
             metadata_forward_batch, static_forward_batch, shape_key
         )
+        if graph_tbo:
+            # The children belong to this replay; later passes over the batch are not TBO.
+            forward_batch.tbo_children = None
+            forward_batch.tbo_split_seq_index = None
 
         return static_forward_batch, shared_read_ends
+
+    def _prepare_model_graph_tbo(
+        self, forward_batch: ForwardBatch, static_num_tokens: int
+    ) -> bool:
+        """Let a model that runs prefill TBO inside the graph split the batch."""
+        prepare = getattr(self.model_runner.model, "prepare_prefill_graph_tbo", None)
+        return prepare is not None and prepare(forward_batch, static_num_tokens)
 
     def _zero_stale_cp_pp_proxy_rows(
         self, pp_proxy_tensors: Optional[PPProxyTensors], static_num_tokens: int

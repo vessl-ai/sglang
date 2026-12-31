@@ -671,6 +671,7 @@ class TboForwardBatchPreparer:
         end_seq_index: int,
         out_num_token_non_padded: torch.Tensor,
         out_num_token_non_padded_cpu: Optional[int] = None,
+        pad_to_attn_tp: bool = True,
     ):
         assert end_token_index >= start_token_index, (
             f"{end_token_index=}, {start_token_index=}, batch={batch}"
@@ -709,7 +710,7 @@ class TboForwardBatchPreparer:
                 batch.iteration_cols, slice(start_token_index, end_token_index)
             )
 
-        attention_tp_size = get_parallel().attn_tp_size
+        attention_tp_size = get_parallel().attn_tp_size if pad_to_attn_tp else 1
         _tbo_padded_len = (
             (end_token_index - start_token_index - 1) // attention_tp_size + 1
         ) * attention_tp_size
@@ -752,6 +753,9 @@ class TboForwardBatchPreparer:
                 f"{key=} {old_value=} {num_seqs=} {batch=}"
             )
             output_dict[key] = old_value[start_seq_index:end_seq_index]
+        extend_start_loc = output_dict.get("extend_start_loc")
+        if extend_start_loc is not None:
+            output_dict["extend_start_loc"] = extend_start_loc - start_token_index
 
         spec_info = getattr(batch, "spec_info")
         output_spec_info = split_spec_info(
@@ -958,10 +962,12 @@ def model_forward_stages(
     forward_batch: ForwardBatch,
     hidden_states: torch.Tensor,
     zero_allocator: Optional[BumpAllocator] = None,
+    aux_hidden_states=None,
 ):
     """Run stage operations with an independent residual stream per microbatch."""
+    mode = forward_batch.global_forward_mode
     strategy = OperationsStrategy.init_new_tbo(
-        layers, forward_batch.global_forward_mode
+        layers, forward_batch.forward_mode if mode is None else mode
     )
     inputs = dict(
         positions=positions,
@@ -1006,6 +1012,17 @@ def model_forward_stages(
         )
     for output in outputs:
         output["residual"] = residual_batch.stream_of(output["forward_batch"])
+    if aux_hidden_states is not None:
+        left, right = outputs
+        start_a, end_a = left["forward_batch"].tbo_parent_token_range
+        start_b, end_b = right["forward_batch"].tbo_parent_token_range
+        for rows_a, rows_b in zip(
+            left["aux_hidden_states"], right["aux_hidden_states"], strict=True
+        ):
+            aux_hidden_states.capture(
+                torch.cat((rows_a[: end_a - start_a], rows_b[: end_b - start_b])),
+                owned=True,
+            )
     hidden_states, forward_batch.residual_stream = _model_forward_tbo_merge_outputs(
         *outputs, original_len
     )
@@ -1092,7 +1109,7 @@ def _model_forward_filter_inputs(
     token_slice = slice(*output_forward_batch.tbo_parent_token_range)
     hidden_states = hidden_states[token_slice]
     residual = None if residual is None else residual[token_slice]
-    positions = positions[token_slice]
+    positions = positions[..., token_slice]
 
     assert output_forward_batch.tbo_padded_len is not None
     padded_len = output_forward_batch.tbo_padded_len
@@ -1107,10 +1124,14 @@ def _model_forward_filter_inputs(
         res[: x.shape[0]] = x
         return res
 
+    if positions.shape[-1] != padded_len:
+        positions = torch.nn.functional.pad(
+            positions, (0, padded_len - positions.shape[-1])
+        )
     return dict(
         hidden_states=_pad(hidden_states),
         residual=_pad(residual),
-        positions=_pad(positions),
+        positions=positions,
         forward_batch=output_forward_batch,
         tbo_subbatch_index=tbo_subbatch_index,
     )

@@ -18,6 +18,7 @@ from typing import Callable, Optional, Union
 import msgspec
 import torch
 
+from sglang.srt.layers.layer_boundary.fp8_sum import maybe_fp8_all_reduce
 from sglang.srt.layers.layer_boundary.layout import SumGroup, _sum_group
 from sglang.srt.layers.layer_boundary.output import DeferredFinalize, UnreducedOutput
 from sglang.srt.layers.layer_boundary.residual import ResidualUpdate
@@ -34,7 +35,9 @@ class DeclaredSum(msgspec.Struct, frozen=True):
     def complete(self, value):
         if self.complete_sum is not None:
             return self.complete_sum(value)
-        return _sum_group(self.group).all_reduce(value)
+        group = _sum_group(self.group)
+        reduced = maybe_fp8_all_reduce(group, value)
+        return reduced if reduced is not None else group.all_reduce(value)
 
 
 class Contribution(msgspec.Struct):

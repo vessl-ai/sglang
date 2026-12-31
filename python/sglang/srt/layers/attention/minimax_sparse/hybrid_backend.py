@@ -26,6 +26,8 @@ class MiniMaxHybridAttnBackend(AttentionBackend):
         self.dense = dense_backend
         self.sparse = sparse_backend
         self.runner_ids = dense_backend.runner_ids
+        self.token_to_kv_pool = sparse_backend.token_to_kv_pool
+        self.req_to_token_pool = sparse_backend.req_to_token_pool
         self.sparse_layer_ids = sparse_layer_ids
         # Let the sparse decode reuse the dense paged backend (page table + workspace).
         self.sparse.dense_backend = dense_backend

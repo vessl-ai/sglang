@@ -19,6 +19,7 @@ import msgspec
 import torch
 
 from sglang.srt.distributed import GroupCoordinator
+from sglang.srt.layers.layer_boundary.fp8_sum import maybe_fp8_all_reduce
 
 
 class OutputTransform(msgspec.Struct, frozen=True):
@@ -93,7 +94,8 @@ class UnreducedOutput(msgspec.Struct, frozen=True):
             return self.complete_sum(self.partial)
         if self.reduce_to_dp_local is not None:
             return self.reduce_to_dp_local(self.partial)
-        return self.group.all_reduce(self.partial)
+        reduced = maybe_fp8_all_reduce(self.group, self.partial)
+        return reduced if reduced is not None else self.group.all_reduce(self.partial)
 
 
 class DeferredFinalize(msgspec.Struct, frozen=True):

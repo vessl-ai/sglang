@@ -22,6 +22,7 @@ from sglang.srt.arg_groups.choices import (
 )
 from sglang.srt.arg_groups.model_override_base import (
     ep_offset_joiner_of,
+    model_config_of,
     resolved_view,
     resolving_view,
 )
@@ -1129,8 +1130,20 @@ def check_two_batch_overlap(server_args: Any):
         and cfg.moe_a2a_backend == "none"
         and not attn_dp_enabled_of(cfg)
     ):
+        from sglang.srt.configs.model_config import is_minimax_sparse
+
+        if (
+            cfg.disaggregation_mode == "prefill"
+            and cfg.device == "cuda"
+            and cfg.tp_size > 1
+            and (cfg.attn_cp_size, cfg.dcp_size, cfg.pp_size, cfg.ep_size) == (1, 1, 1, 1)
+            and cfg.moe_dense_tp_size is None
+            and not cfg.enable_quant_communications
+            and is_minimax_sparse(model_config_of(server_args).hf_config)
+        ):
+            return
         raise ValueError(
             "When enabling two batch overlap without an EP a2a backend "
             "(moe_a2a_backend='none'), attention DP (--attn-dp-size) is required "
-            "(DeepSeek-V4 non-EP DP TBO path)."
+            "outside MiniMax M3 TP-only disaggregated prefill."
         )

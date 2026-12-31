@@ -292,6 +292,14 @@ class MiniMaxM3SparseForConditionalGeneration(nn.Module):
             raise ValueError("MiniMax DFlash capture taps must be unique and sorted")
         self.set_dspark_layers_to_capture(layer_ids)
 
+    def prepare_forward_batch(self, forward_batch: ForwardBatch) -> None:
+        self.model.prepare_forward_batch(forward_batch)
+
+    def prepare_prefill_graph_tbo(
+        self, forward_batch: ForwardBatch, static_num_tokens: int
+    ) -> bool:
+        return self.model.prepare_prefill_graph_tbo(forward_batch, static_num_tokens)
+
     def forward(
         self,
         input_ids: torch.Tensor,
