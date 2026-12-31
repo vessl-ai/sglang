@@ -692,7 +692,55 @@ class MiniMaxM3MoE(nn.Module):
             if y_sf is not None:
                 output = deepgemm_mxfp8_linear_input(output, y_sf)
             return output, residual
+        if (
+            fork_shared
+            and forward_batch.forward_mode.is_extend()
+            and next_attn_mxfp8_layout == "swizzled"
+            and self._fusable_post_moe_add_norm(output, residual, shared, next_norm)
+        ):
+            # Prefill graphs keep shared experts on alt_stream beside MegaMoE (no combine
+            # epilogue); fold `output + shared`, the next layer's residual add + RMSNorm and
+            # its MXFP8 quantization into one kernel.
+            from sglang.kernels.ops.layernorm.add_rmsnorm_mxfp8 import (
+                add_rmsnorm_mxfp8,
+            )
+
+            torch.cuda.current_stream().wait_stream(self.alt_stream)
+            _, q, sf = add_rmsnorm_mxfp8(
+                output,
+                residual,
+                next_norm.weight,
+                float(next_norm.variance_epsilon),
+                x2=shared,
+                weight_offset=(1.0 if isinstance(next_norm, GemmaRMSNorm) else 0.0),
+            )
+            if not getattr(self, "_post_moe_fused_logged", False):
+                self._post_moe_fused_logged = True
+                logger.info(
+                    "layer %s: fused post-MegaMoE add+RMSNorm+MXFP8 kernel in use (%s rows)",
+                    self.layer_id,
+                    output.shape[0],
+                )
+            return Mxfp8SwizzledInput(q, sf), residual
         return self._add_shared(output, shared, fork_shared), None
+
+    def _fusable_post_moe_add_norm(self, output, residual, shared, next_norm) -> bool:
+        if residual is None or next_norm is None or shared is None:
+            return False
+        if output.shape[0] == 0 or self.config.hidden_size % 128 != 0:
+            return False
+        aligned = lambda t: (  # noqa: E731
+            t.dtype == torch.bfloat16
+            and t.is_contiguous()
+            and t.data_ptr() % 16 == 0
+        )
+        return (
+            aligned(output)
+            and aligned(shared)
+            and aligned(residual)
+            and aligned(next_norm.weight)
+            and output.shape == shared.shape == residual.shape
+        )
 
     def _build_combine_epilogue(
         self,
